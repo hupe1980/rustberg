@@ -52,6 +52,9 @@ use uuid::Uuid;
 /// not a bump: a consumer ignores what it does not know.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Where the JSON Schema of this version is published.
+pub const SCHEMA_ID: &str = "https://hupe1980.github.io/rustberg/schemas/audit/v1.json";
+
 // ============================================================================
 // Audit Event Types
 // ============================================================================
@@ -62,6 +65,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// streams differently, not to classify events finely. [`AuditAction`] is the
 /// field that says what happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AuditCategory {
     /// A caller presented a credential.
@@ -79,6 +83,7 @@ pub enum AuditCategory {
 /// One variant per event this server actually emits. See the module docs for
 /// why the list is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AuditAction {
     /// A credential was presented and accepted, or rejected.
@@ -95,6 +100,7 @@ pub enum AuditAction {
 
 /// How the audited event turned out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOutcome {
     /// It was permitted, and it worked.
@@ -114,6 +120,7 @@ pub enum AuditOutcome {
 /// Derived from the outcome rather than chosen, so two records describing the
 /// same kind of event never disagree about how serious it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AuditSeverity {
     /// Something permitted happened.
@@ -143,6 +150,8 @@ impl AuditSeverity {
 ///
 /// Serialises to a single JSON object; the sink writes one per line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(title = "Rustberg audit record", extend("$id" = SCHEMA_ID)))]
 pub struct AuditEvent {
     /// The record format's version. A consumer that sees a version it does not
     /// know can stop, rather than read a renamed field as an absent one.
@@ -267,6 +276,18 @@ pub struct AuditEvent {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub referenced_by: Vec<String>,
 
+    /// The `User-Agent` the client sent, verbatim and cut at 512 bytes: which
+    /// engines actually call this catalog. **A claim**, like
+    /// [`referenced_by`](Self::referenced_by) — the REST spec says a server
+    /// must not authorize on it, and no policy can read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+
+    /// Why the caller read: the purpose its credential attests, as policy saw it
+    /// in `context.purpose`. Absent when the credential states none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+
     /// Anything else the recording site wanted to carry.
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub details: HashMap<String, String>,
@@ -312,6 +333,8 @@ impl AuditEvent {
             resource_id: None,
             matched_policies: Vec::new(),
             referenced_by: Vec::new(),
+            user_agent: None,
+            purpose: None,
             policy_set_version: None,
             details: HashMap::new(),
             error: None,
@@ -529,6 +552,27 @@ impl AuditEvent {
         self
     }
 
+    /// Records the client's `User-Agent`, cut at 512 bytes on a character
+    /// boundary.
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: Option<&str>) -> Self {
+        self.user_agent = user_agent.map(|ua| {
+            let mut end = ua.len().min(512);
+            while !ua.is_char_boundary(end) {
+                end -= 1;
+            }
+            ua[..end].to_string()
+        });
+        self
+    }
+
+    /// Records the purpose the request acted for.
+    #[must_use]
+    pub fn with_purpose(mut self, purpose: Option<&str>) -> Self {
+        self.purpose = purpose.map(str::to_string);
+        self
+    }
+
     /// Sets what was acted on.
     #[must_use]
     pub fn with_resource<S1: Into<String>, S2: Into<String>>(
@@ -577,6 +621,92 @@ impl AuditEvent {
 
 #[cfg(test)]
 mod tests {
+
+    /// The published schema is generated from this type, so it cannot describe
+    /// a record the server does not write. Regenerate with
+    /// `RUSTBERG_WRITE_SCHEMA=1 cargo test --lib audit_schema`.
+    #[test]
+    fn the_published_audit_schema_is_generated_from_the_record() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/site/static/schemas/audit/v1.json"
+        );
+        let generated =
+            serde_json::to_string_pretty(&schemars::schema_for!(AuditEvent)).unwrap() + "\n";
+        if std::env::var_os("RUSTBERG_WRITE_SCHEMA").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, &generated).unwrap();
+        }
+        let published = std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!(
+            crate::utils::normalize_newlines(&published),
+            generated,
+            "site/static/schemas/audit/v1.json is stale; regenerate it (see this test's doc)"
+        );
+    }
+
+    /// Every record kind validates against the published schema's required
+    /// fields and enums — the property a consumer relies on.
+    #[test]
+    fn every_record_kind_matches_the_published_schema() {
+        let schema = serde_json::to_value(schemars::schema_for!(AuditEvent)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let grade = crate::auth::filter_alignment::Enforcement::Architectural;
+        for event in [
+            AuditEvent::authentication("api_key", true),
+            AuditEvent::decision("Read", "table", "db.t", true)
+                .with_purpose(Some("analytics"))
+                .with_user_agent(Some("Trino/480 (iceberg-rest)")),
+            AuditEvent::credential_vend("read", "db.t", AuditOutcome::Success),
+            AuditEvent::request_sign("read", "db.t", true),
+            AuditEvent::plan_presign("db.t", 3, &grade),
+            AuditEvent::rate_limit("ip"),
+        ] {
+            let json = serde_json::to_value(&event).unwrap();
+            for key in json.as_object().unwrap().keys() {
+                assert!(properties.contains_key(key), "`{key}` is not in the schema");
+            }
+            for required in schema["required"].as_array().unwrap() {
+                assert!(
+                    json.get(required.as_str().unwrap()).is_some(),
+                    "{required} missing"
+                );
+            }
+        }
+    }
+
+    /// The documented Iceberg table has exactly the record's columns.
+    #[test]
+    fn the_documented_audit_table_has_every_field() {
+        let doc = include_str!("../../site/content/docs/security.md");
+        let ddl = doc
+            .split("CREATE TABLE audit.rustberg (")
+            .nth(1)
+            .and_then(|rest| rest.split(") USING iceberg").next())
+            .expect("security.md documents the audit table");
+        let mut columns: Vec<&str> = ddl
+            .split(',')
+            .filter_map(|c| c.split_whitespace().next())
+            .filter(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'))
+            .collect();
+        columns.sort_unstable();
+        let schema = serde_json::to_value(schemars::schema_for!(AuditEvent)).unwrap();
+        let mut fields: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(columns, fields);
+    }
+
+    #[test]
+    fn a_user_agent_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(400);
+        let cut = AuditEvent::rate_limit("ip").with_user_agent(Some(&long));
+        assert!(cut.user_agent.unwrap().len() <= 512);
+    }
 
     /// A consumer can tell a renamed field from an absent one only if every
     /// record says which format it is.

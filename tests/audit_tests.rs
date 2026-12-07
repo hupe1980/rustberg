@@ -953,3 +953,63 @@ async fn a_record_names_a_key_and_its_kind() {
     assert_eq!(decision["principal_id"], "admin", "record: {decision}");
     assert_eq!(decision["principal_type"], "api_key", "record: {decision}");
 }
+
+/// A relabel is the change an audit of masking asks about first, so it is
+/// recorded as a `Manage` decision on the table, with the purpose the
+/// credential attested and the engine that sent it.
+#[tokio::test]
+async fn a_label_write_is_recorded_with_its_purpose() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let (steward, secret) = ApiKeyBuilder::new("steward", "acme")
+        .with_role("admin")
+        .with_purposes(["stewardship"])
+        .build();
+    let app = App::builder()
+        .with_warehouse_location("memory://labels-audit")
+        .with_default_tenant_id("acme")
+        .with_policies(POLICIES)
+        .with_api_keys(vec![steward])
+        .with_auditor(Arc::new(Auditor::new(
+            Box::new(FileSink::open(&path).unwrap()),
+            true,
+        )))
+        .build_with_api_keys()
+        .await
+        .expect("build app")
+        .0;
+    let secret = secret.to_string();
+    let schema = serde_json::json!({ "type": "struct", "fields": [
+        { "id": 1, "name": "id", "required": true, "type": "long" }
+    ]});
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/v1/namespaces",
+            serde_json::json!({ "namespace": ["crm"] }),
+        ),
+        (
+            Method::POST,
+            "/v1/namespaces/crm/tables",
+            serde_json::json!({ "name": "people", "schema": schema }),
+        ),
+        (
+            Method::PUT,
+            "/management/v1/namespaces/crm/tables/people/labels",
+            serde_json::json!({ "fields": [{ "field-id": 1, "labels": { "classification": "pii" } }] }),
+        ),
+    ] {
+        assert_eq!(
+            send(&app, method, uri, &secret, Some(body)).await,
+            StatusCode::OK
+        );
+    }
+
+    let records = records_at(&path);
+    let relabel = records
+        .iter()
+        .find(|r| r["operation"] == "Manage" && r["resource_type"] == "table")
+        .unwrap_or_else(|| panic!("no Manage decision on the table in {records:?}"));
+    assert_eq!(relabel["outcome"], "success");
+    assert_eq!(relabel["purpose"], "stewardship");
+}

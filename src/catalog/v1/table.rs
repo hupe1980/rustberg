@@ -29,6 +29,7 @@ use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, Obligations, RequestFacts};
 use crate::credentials::{StorageCredential, StorageCredentialRequest};
 use crate::error::{AppError, Result};
+use crate::labels::Labels;
 use crate::names::{validate_namespace, validate_properties, validate_table_name};
 
 /// Outcome of deciding what storage access to hand a client.
@@ -464,6 +465,13 @@ pub struct CreateTablePayload {
     pub stage_create: Option<bool>,
     /// Table properties.
     pub properties: Option<HashMap<String, String>>,
+    /// Labels to create the table with, in the spec's `Labels` shape, field-ids
+    /// as the request schema numbers them.
+    ///
+    /// An extension: the spec serves `labels` on a load and says nothing of
+    /// writing them. Accepted here so a classification is in place before the
+    /// table can be read; a client that does not send it loses nothing.
+    pub labels: Option<Labels>,
 }
 
 /// Schema definition for table creation.
@@ -530,6 +538,10 @@ pub struct LoadTableResponse {
     /// deployment offers it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_signing_config: Option<super::sign::RemoteSigningConfig>,
+    /// The table's labels, for the fields the returned schema has. Omitted when
+    /// there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Labels>,
     /// The row filter and column projections a conforming reader must apply.
     ///
     /// Present only when policy attaches obligations to this table for this
@@ -555,6 +567,7 @@ impl LoadTableResponse {
             config: self.config.clone(),
             storage_credentials: None,
             remote_signing_config: self.remote_signing_config.clone(),
+            labels: self.labels.clone(),
             read_restrictions: self.read_restrictions.clone(),
         }
     }
@@ -989,6 +1002,16 @@ pub async fn create_table(
     let mut properties = payload.properties.unwrap_or_default();
     let format_version = take_format_version(&mut properties)?;
 
+    let requested_labels = payload.labels.unwrap_or_default();
+    if staged && !requested_labels.is_empty() {
+        return Err(AppError::BadRequest(
+            "A staged create cannot carry labels: the table does not exist until its \
+             commit. Create it unstaged, or set labels once the commit has landed."
+                .to_string(),
+        ));
+    }
+    let request_schema = schema.clone();
+
     // Only an explicit client-supplied location is passed through. When it is
     // absent the catalog derives one from the warehouse *and the namespace* —
     // computing `{warehouse}/{table}` here dropped the namespace, so two tables
@@ -1009,18 +1032,54 @@ pub async fn create_table(
     // TABLE AS SELECT. A staged table is invisible until that commit lands and
     // reserves nothing in the meantime.
     let created_ident = TableIdent::new(namespace.clone(), table_name.clone());
+    // Field-ids are the request's until the catalog renumbers them, so the
+    // labels are moved onto the ids the table will have — computed by the same
+    // builder the store runs — and checked against that schema.
+    let labels = if requested_labels.is_empty() {
+        Labels::default()
+    } else {
+        // The location does not affect id assignment; any one will do.
+        let probe = TableCreation {
+            name: table_creation.name.clone(),
+            location: Some("memory://label-probe".to_string()),
+            schema: table_creation.schema.clone(),
+            partition_spec: table_creation.partition_spec.clone(),
+            sort_order: table_creation.sort_order.clone(),
+            properties: table_creation.properties.clone(),
+            format_version: table_creation.format_version,
+        };
+        let assigned = iceberg::spec::TableMetadataBuilder::from_table_creation(probe)?
+            .build()?
+            .metadata;
+        requested_labels
+            .remapped(&request_schema, assigned.current_schema())?
+            .validated(assigned.current_schema())?
+    };
+
     let created = if staged {
         state
             .catalog
             .stage_create_table(&namespace, table_creation)
             .await
     } else {
-        state.catalog.create_table(&namespace, table_creation).await
+        state
+            .catalog
+            .create_labelled_table(&namespace, table_creation, labels.clone())
+            .await
     };
     let table = match created {
         Ok(table) => table,
         Err(e) => return Err(name_conflict(&state, &created_ident, e.into()).await),
     };
+    if !staged {
+        notify(
+            &state,
+            "createTable",
+            &authorized.owner,
+            &created_ident,
+            table.metadata_location(),
+        );
+    }
 
     // A caller that just created a table is writing to it, so the credential
     // carries write access without needing a second decision.
@@ -1046,6 +1105,11 @@ pub async fn create_table(
         &authorized.obligations,
     );
 
+    // Authorized before the table existed, so before it had labels: the masks
+    // its own classification selects are resolved now.
+    let mut obligations = authorized.obligations.clone();
+    obligations.settle_labels(&labels);
+
     let response_body = LoadTableResponse {
         // A staged table has no committed metadata location, and the spec says
         // to omit the field in exactly that case. The location is still recorded
@@ -1061,10 +1125,8 @@ pub async fn create_table(
         config: signing_config,
         storage_credentials,
         remote_signing_config,
-        read_restrictions: super::restrictions::for_table(
-            table.metadata(),
-            &authorized.obligations,
-        )?,
+        labels: (!labels.is_empty()).then(|| labels.clone()),
+        read_restrictions: super::restrictions::for_table(table.metadata(), &obligations)?,
     };
 
     // Build response
@@ -1088,7 +1150,8 @@ pub async fn create_table(
             table.metadata_location(),
             SnapshotScope::All,
             delegation,
-            &authorized.obligations,
+            &obligations,
+            &labels,
         )
     {
         insert_etag(&mut response, &tag);
@@ -1177,6 +1240,7 @@ pub async fn load_table(
             scope,
             delegation,
             &authorized.obligations,
+            &authorized.labels,
         ) && freshness::matches(&headers, &tag)
         {
             state.metrics.catalog_load_table_not_modified.inc();
@@ -1192,6 +1256,7 @@ pub async fn load_table(
         scope,
         delegation,
         &authorized.obligations,
+        &authorized.labels,
     );
 
     // How strongly this caller's restrictions hold, graded against the files
@@ -1236,6 +1301,7 @@ pub async fn load_table(
     // Resolved against the metadata actually being returned, so a snapshot-scoped
     // load and a full one cannot disagree about which columns exist.
     let read_restrictions = super::restrictions::for_table(&metadata, &authorized.obligations)?;
+    let labels = authorized.labels.for_schema(metadata.current_schema());
 
     let body = LoadTableResponse {
         metadata_location: table.metadata_location().map(|s| s.to_string()),
@@ -1243,6 +1309,7 @@ pub async fn load_table(
         config: signing_config,
         storage_credentials,
         remote_signing_config,
+        labels: (!labels.is_empty()).then_some(labels),
         read_restrictions,
     };
 
@@ -1423,7 +1490,7 @@ pub async fn drop_table(
     let namespace = table_ident.namespace().clone();
     let table_name = table_ident.name().to_string();
 
-    guard::authorize(
+    let authorized = guard::authorize(
         &state,
         &principal,
         &request,
@@ -1469,6 +1536,7 @@ pub async fn drop_table(
         state.catalog.drop_table(&table_ident).await?;
         tracing::info!(table = %table_ident, "Dropped table (data left in place)");
     }
+    notify(&state, "dropTable", &authorized.owner, &table_ident, None);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1549,6 +1617,19 @@ pub async fn rename_table(
             other => other,
         });
     }
+    let renamed = state
+        .catalog
+        .metadata_pointer(&dst_ident)
+        .await
+        .ok()
+        .flatten();
+    notify(
+        &state,
+        "renameTable",
+        &dst.owner,
+        &dst_ident,
+        renamed.as_deref(),
+    );
 
     Ok(StatusCode::OK)
 }
@@ -1664,6 +1745,14 @@ pub async fn commit_table(
         Err(e) => return Err(name_conflict(&state, &table_ident, e.into()).await),
     };
 
+    notify(
+        &state,
+        "updateTable",
+        &authorized.owner,
+        &table_ident,
+        updated_table.metadata_location(),
+    );
+
     let metadata_location = updated_table
         .metadata_location()
         .map(|s| s.to_string())
@@ -1685,6 +1774,7 @@ pub async fn commit_table(
         SnapshotScope::All,
         AccessDelegation::default(),
         &authorized.obligations,
+        &authorized.labels,
     ) {
         insert_etag(&mut response, &tag);
     }
@@ -1819,6 +1909,7 @@ pub async fn register_table(
         config: signing_config,
         storage_credentials,
         remote_signing_config,
+        labels: None,
         read_restrictions: super::restrictions::for_table(
             table.metadata(),
             &authorized.obligations,
@@ -1830,6 +1921,14 @@ pub async fn register_table(
     response.headers_mut().insert(
         CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
+    );
+
+    notify(
+        &state,
+        "registerTable",
+        &authorized.owner,
+        table.identifier(),
+        table.metadata_location(),
     );
 
     // Credential-free, for the reason given in `create_table`.
@@ -1917,6 +2016,7 @@ pub async fn commit_transaction(
     }
 
     // Collect all tables and verify authorization for each
+    let mut owners: HashMap<TableIdent, String> = HashMap::new();
     let mut table_commits = Vec::with_capacity(payload.table_changes.len());
 
     for commit_req in &payload.table_changes {
@@ -1939,7 +2039,7 @@ pub async fn commit_transaction(
         // Every table in the transaction is authorized before any of them is
         // committed, so a transaction touching one forbidden table applies to
         // none of them.
-        guard::authorize(
+        let authorized = guard::authorize(
             &state,
             &principal,
             &request,
@@ -1950,6 +2050,7 @@ pub async fn commit_transaction(
         .await?;
 
         let table_ident = TableIdent::new(namespace, ident.name.clone());
+        owners.insert(table_ident.clone(), authorized.owner);
 
         // Two entries for one table cannot both be applied: the second is
         // written against a version the first has already superseded, so the
@@ -1986,7 +2087,18 @@ pub async fn commit_transaction(
     // Either every table advances or none does; the backend guarantees that and
     // this handler only has to report it.
     match state.catalog.commit_tables_atomic(table_commits).await {
-        Ok(_tables) => {
+        Ok(tables) => {
+            for table in &tables {
+                if let Some(owner) = owners.get(table.identifier()) {
+                    notify(
+                        &state,
+                        "updateTable",
+                        owner,
+                        table.identifier(),
+                        table.metadata_location(),
+                    );
+                }
+            }
             // Cache success if idempotency key was provided
             if let Some(key) = idempotency_key
                 && let Some(cached) = CachedResponse::from_json(StatusCode::NO_CONTENT, &())
@@ -2076,6 +2188,25 @@ fn build_sort_order(write_order: &Option<WriteOrder>) -> Result<Option<SortOrder
 /// either collision as `TableAlreadyExists`. A client is told which: "View with
 /// same name already exists" when a view holds it, the table's full name
 /// otherwise.
+/// Posts a table-change CloudEvent, when `[events]` is configured.
+fn notify(
+    state: &AppState,
+    kind: &'static str,
+    owner: &str,
+    table: &TableIdent,
+    metadata_location: Option<&str>,
+) {
+    if let Some(events) = &state.events {
+        events.table_changed(crate::events::TableChange {
+            kind,
+            tenant: owner,
+            namespace: table.namespace().as_ref(),
+            name: table.name(),
+            metadata_location,
+        });
+    }
+}
+
 async fn name_conflict(state: &AppState, table: &TableIdent, error: AppError) -> AppError {
     match error {
         AppError::TableAlreadyExists(_) | AppError::ViewAlreadyExists(_) => {

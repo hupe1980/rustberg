@@ -1275,6 +1275,81 @@ pub async fn a_lost_commit_leaves_no_metadata_file(catalog: &dyn CatalogStore, w
     );
 }
 
+/// Labels live beside the table, not in its metadata, so each backend has to
+/// carry them itself: through a commit, through a rename, and not past a drop.
+pub async fn labels_follow_the_table_and_not_its_name(catalog: &dyn CatalogStore) {
+    use iceberg::TableUpdate;
+    use rustberg::labels::{FieldLabels, Labels};
+
+    let ns = given_namespace(catalog, &["labels_ns"]).await;
+    let labels = Labels {
+        object_labels: [("domain".to_string(), "sales".to_string())].into(),
+        fields: vec![FieldLabels {
+            field_id: 1,
+            labels: [("pii".to_string(), "id".to_string())].into(),
+        }],
+    };
+    let creation = TableCreation::builder()
+        .name("people".to_string())
+        .schema(simple_schema())
+        .build();
+    catalog
+        .create_labelled_table(&ns, creation, labels.clone())
+        .await
+        .expect("labelled create");
+    let table = TableIdent::new(ns.clone(), "people".to_string());
+    assert_eq!(catalog.table_labels(&table).await.unwrap(), labels);
+
+    catalog
+        .commit_table(
+            &table,
+            vec![],
+            vec![TableUpdate::SetProperties {
+                updates: HashMap::from([("owner".to_string(), "x".to_string())]),
+            }],
+        )
+        .await
+        .expect("commit");
+    assert_eq!(
+        catalog.table_labels(&table).await.unwrap(),
+        labels,
+        "a commit kept them"
+    );
+
+    let renamed = TableIdent::new(ns.clone(), "persons".to_string());
+    catalog
+        .rename_table(&table, &renamed)
+        .await
+        .expect("rename");
+    assert_eq!(
+        catalog.table_labels(&renamed).await.unwrap(),
+        labels,
+        "a rename kept them"
+    );
+
+    catalog
+        .set_table_labels(&renamed, Labels::default())
+        .await
+        .expect("replace");
+    assert!(catalog.table_labels(&renamed).await.unwrap().is_empty());
+    catalog
+        .set_table_labels(&renamed, labels.clone())
+        .await
+        .expect("replace");
+
+    catalog.drop_table(&renamed).await.expect("drop");
+    assert_kind(
+        catalog.set_table_labels(&renamed, labels).await,
+        ErrorKind::TableNotFound,
+        "labelling a dropped table",
+    );
+    given_table(catalog, &ns, "persons").await;
+    assert!(
+        catalog.table_labels(&renamed).await.unwrap().is_empty(),
+        "a table created under a dropped one's name starts unlabelled"
+    );
+}
+
 /// Every contract test, in one call.
 ///
 /// The fixture hands back a catalog handle per case. Cases never share a
@@ -1341,6 +1416,8 @@ where
         committing_a_stage_over_an_existing_table_conflicts,
         staging_over_an_existing_table_is_already_exists,
         a_staged_table_does_not_block_or_outlive_its_namespace,
+        // Labels
+        labels_follow_the_table_and_not_its_name,
     );
 
     check_in_warehouse!(

@@ -4,7 +4,8 @@
   import Symbol from "../components/Symbol.svelte";
   import CodeView from "../components/CodeView.svelte";
   import type { Selection } from "../components/Outline.svelte";
-  import { ApiError, explain, loadTableGraded, tableAccess, type AccessRow, loadView, type Explain, type LoadTable, type LoadView, type Schema, type Subject } from "../lib/api";
+  import { ApiError, explain, loadTableGraded, putLabels, tableAccess, type AccessRow, loadView, type Explain, type LoadTable, type LoadView, type Schema, type Subject } from "../lib/api";
+  import { fieldLabels, formatPairs, toLabels } from "../lib/labels";
   import { strength, type Grade } from "../lib/grade";
   import { ago, ident, typeName, when } from "../lib/format";
   import { describe } from "../lib/predicate";
@@ -59,6 +60,7 @@
     loading = true;
     allSnapshots = false;
     ownGrade = undefined;
+    editingLabels = false;
     const load =
       s.kind === "table"
         ? loadTableGraded(s.namespace, s.name).then((r) => {
@@ -104,6 +106,35 @@
   });
   const told = $derived(grade && grade.grade !== "none" ? strength(grade) : undefined);
   const remedy = $derived(previewing ? preview?.enforcement?.remedy : undefined);
+
+  // Labels: shown always, edited in place. Whether the caller may write them is the server's answer.
+  let editingLabels = $state(false);
+  let objectDraft = $state("");
+  let fieldDrafts = $state(new Map<number, string>());
+  let labelError = $state<ApiError | null>(null);
+  let savingLabels = $state(false);
+  const objectLabels = $derived(Object.entries(table?.labels?.["object-labels"] ?? {}).sort());
+
+  function editLabels() {
+    objectDraft = formatPairs(table?.labels?.["object-labels"]);
+    fieldDrafts = new Map((schema?.fields ?? []).map((f) => [f.id, formatPairs(fieldLabels(table?.labels, f.id))]));
+    labelError = null;
+    editingLabels = true;
+  }
+
+  async function saveLabels() {
+    if (selection.kind !== "table" || !table) return;
+    savingLabels = true;
+    labelError = null;
+    try {
+      table = { ...table, labels: await putLabels(selection.namespace, selection.name, toLabels(objectDraft, fieldDrafts)) };
+      editingLabels = false;
+    } catch (e) {
+      labelError = e as ApiError;
+    } finally {
+      savingLabels = false;
+    }
+  }
 
   async function copyReference(reference: string) {
     copiedReference = await copy(reference);
@@ -228,10 +259,27 @@
         <CodeView text={sql} cedar={false} label="View SQL" />
       {/if}
 
-      <h2 class="section-title">Schema</h2>
+      <div class="section-head">
+        <h2 class="section-title">Schema</h2>
+        {#if table && !previewing}
+          {#if editingLabels}
+            <button class="btn plain" onclick={() => (editingLabels = false)} disabled={savingLabels}>Cancel</button>
+            <button class="btn primary" onclick={saveLabels} disabled={savingLabels}><Symbol name="check" size={14} />Save labels</button>
+          {:else}
+            <button class="btn plain" onclick={editLabels}><Symbol name="pencil" size={13} />Edit labels</button>
+          {/if}
+        {/if}
+      </div>
+      {#if editingLabels}
+        <label class="label-edit">
+          <span class="small muted">Table labels — read by policy as tags</span>
+          <input type="text" class="mono" bind:value={objectDraft} placeholder="training=allowed, owner=crm" />
+        </label>
+        {#if labelError}<p class="state denied small" role="alert">{labelError.message}</p>{/if}
+      {/if}
       <div class="card flush">
         <table class="grid">
-          <thead><tr><th class="num">ID</th><th>Column</th><th>Type</th><th>Required</th></tr></thead>
+          <thead><tr><th class="num">ID</th><th>Column</th><th>Type</th><th>Required</th>{#if table}<th>Labels</th>{/if}</tr></thead>
           <tbody>
             {#each schema?.fields ?? [] as f (f.id)}
               <tr>
@@ -243,6 +291,24 @@
                 </td>
                 <td class="mono">{typeName(f.type).replace(/, /g, ",\u00a0")}</td>
                 <td>{f.required ? "Required" : "Optional"}</td>
+                {#if table}
+                  <td>
+                    {#if editingLabels}
+                      <input
+                        type="text"
+                        class="mono label-input"
+                        aria-label={`Labels on ${f.name}`}
+                        placeholder="classification=pii"
+                        value={fieldDrafts.get(f.id) ?? ""}
+                        oninput={(e) => fieldDrafts.set(f.id, e.currentTarget.value)}
+                      />
+                    {:else}
+                      {#each Object.entries(fieldLabels(table.labels, f.id)).sort() as [k, v] (k)}
+                        <span class="chip mono">{v ? `${k}=${v}` : k}</span>
+                      {/each}
+                    {/if}
+                  </td>
+                {/if}
               </tr>
             {/each}
           </tbody>
@@ -332,6 +398,15 @@
         </ol>
       {/if}
 
+      {#if table}
+        <h2 class="section-title">Labels</h2>
+        {#if objectLabels.length}
+          <dl class="facts">
+            {#each objectLabels as [k, v] (k)}<dt class="mono small">{k}</dt><dd class="mono small wrap">{v}</dd>{/each}
+          </dl>
+        {:else}<p class="muted small">None</p>{/if}
+      {/if}
+
       <h2 class="section-title">Properties</h2>
       {#if properties.length}
         <dl class="facts">
@@ -343,6 +418,35 @@
 </div>
 
 <style>
+  .section-head {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+  .section-head > :global(.section-title) {
+    margin-right: auto;
+  }
+  .content > .section-head {
+    margin-top: var(--s5);
+  }
+  .label-edit {
+    display: grid;
+    gap: var(--s1);
+    margin-bottom: var(--s3);
+  }
+  .label-input {
+    width: 100%;
+    min-width: 12rem;
+  }
+  .chip {
+    display: inline-block;
+    padding: 0 var(--s2);
+    margin: 0 var(--s1) var(--s1) 0;
+    border-radius: 999px;
+    background: var(--surface-2);
+    font-size: 12px;
+    line-height: 20px;
+  }
   .split {
     display: grid;
     grid-template-columns: minmax(0, 1fr);

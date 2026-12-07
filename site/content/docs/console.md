@@ -54,8 +54,10 @@ administrator: it is the `request_id` of the decision in the audit trail.
 
 {{ <shot name="table-unrestricted" alt="The same orders table seen by an administrator: Unrestricted." caption="alice, an administrator, opens the same table: unrestricted." /> }}
 
-Below: schema (masked columns marked), partition specs, snapshots and
-properties. The inspector (⌘I) shows location, UUID and format version.
+Below: schema (masked columns marked, each field's labels beside it), partition
+specs, snapshots and properties. **Edit labels** changes table and field labels
+in place (`Manage` on the table). The inspector (⌘I) shows location, UUID,
+format version and the table's labels.
 
 **Policies** (⌘2): the Cedar policy set in force.
 

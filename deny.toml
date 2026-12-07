@@ -17,6 +17,10 @@ unmaintained = "all"
 # updating. Each names the crate, the path in, and why it is tolerable here —
 # an ignore with no reason is one nobody can re-evaluate later.
 ignore = [
+    # pin-utils, via aws-smithy-http in the AWS SDK (STS for vended
+    # credentials). Unmaintained since its repository was archived, not
+    # vulnerable, and no AWS SDK release drops it yet (checked 2026-12-07).
+    "RUSTSEC-2026-0441",
     # rsa, via reqsign's Azure storage signer. A timing side channel in RSA
     # decryption; reqsign uses it to sign requests with a key the operator
     # configured, not to decrypt attacker-supplied ciphertext. Removed with

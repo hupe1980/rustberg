@@ -6,6 +6,66 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, a minor bump may carry breaking changes.
 
+## [0.6.0] - 2026-12-07
+
+Classification under policy: labels that masks follow through a rename, a purpose
+the credential attests, an audit trail with a published schema, and an event on
+every table change.
+
+### Added
+
+- **Labels.** `createTable` takes `labels` in the REST spec's shape (field ids
+  are the request's and follow the columns the catalog renumbers); `loadTable`
+  serves them; `GET|PUT /management/v1/namespaces/{ns}/tables/{table}/labels`
+  reads and replaces them. A write is `Manage` on the table and moves the
+  `loadTable` ETag. Stored by redb and Postgres; a mount keeps none.
+- **Masking by label:** `@mask_label("classification=pii")` beside
+  `@column_mask`. Object labels are Cedar tags on `Table`
+  (`resource.hasTag("training")`).
+- **Purpose:** `context.purpose`, from a JWT claim (`purpose_claim`) or an API
+  key's `purposes`. `Rustberg-Purpose` selects among them; naming any other is
+  `403`.
+- **Events:** `[events]` posts a CloudEvent (Lakekeeper's shape) on every table
+  create, commit, register, rename and drop. At most once; never delays a commit.
+- **Audit:** `purpose` and `user_agent` on every record; a JSON Schema at
+  `/schemas/audit/v1.json`; DDL for landing the trail as an Iceberg table.
+- **Console:** labels in the schema view, editable in place.
+
+### Changed
+
+- **Breaking:** masks from several permits intersect over field ids, so a name
+  mask and a label mask selecting one field both withhold it.
+- **Breaking (library):** `Obligations::column_masks` is `Vec<Mask>`.
+- **Breaking (Postgres):** schema version 2 adds `rustberg_tables.labels`; create
+  a fresh database.
+
+### Fixed
+
+- **A pre-signed scan plan no longer brings deleted rows back.** Pre-signing
+  turned every `file-path` into a URL, while a position delete names its data
+  file by the original location, so a reader matched nothing and returned
+  deleted rows — erasures included. Every delete file now carries
+  `referenced-data-file` (from the manifest, or from its `file_path` bounds when
+  it targets one file), and a restricted plan carrying a partition-scoped
+  position delete is refused with `501` instead of answered wrong. Deletion
+  vectors, which cannot be applied without that field, were affected on every
+  plan, restricted or not.
+
+### Security
+
+- `url` 2.5.9 (RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested
+  `blob:` URLs).
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650: `RawValue`
+  validation and nesting depth); yanked `pin-project-lite` 0.2.17 replaced.
+- The crates.io `publish` job pins every action by commit; the release job
+  downloads only the binaries it packages.
+- `SECURITY.md`: how to report, what counts, which versions are fixed.
+
+### Documentation
+
+- A **Status** section on the documentation index: release policy, conformance,
+  formats, what is not built.
+
 ## [0.5.0] - 2026-11-20
 
 Enforcement you can see: how strongly each restriction holds, what any principal

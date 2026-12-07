@@ -184,6 +184,12 @@ pub struct ApiKeyConfig {
     #[serde(default)]
     pub roles: Vec<String>,
 
+    /// Purposes the key acts for — why its caller reads, which policy sees as
+    /// `context.purpose`. A request with more than one names its purpose in the
+    /// `Rustberg-Purpose` header.
+    #[serde(default)]
+    pub purposes: Vec<String>,
+
     /// Environment variable holding the secret.
     pub key_env: String,
 }
@@ -266,8 +272,15 @@ impl ApiKeyConfig {
             }
         }
 
+        for purpose in &self.purposes {
+            crate::names::validate_purpose(purpose).map_err(|e| {
+                ConfigError::ValidationError(format!("API key '{}': {e}", self.name))
+            })?;
+        }
+
         Ok(crate::auth::ApiKeyBuilder::new(&self.name, &self.tenant)
             .with_roles(self.roles.clone())
+            .with_purposes(self.purposes.clone())
             .build_with_key(&secret))
     }
 }
@@ -320,6 +333,10 @@ pub struct JwtConfigSerde {
     #[serde(default = "default_roles_claim")]
     pub roles_claim: String,
 
+    /// Claim naming the purposes the token attests (default: "purpose").
+    #[serde(default = "default_purpose_claim")]
+    pub purpose_claim: String,
+
     /// JWKS cache TTL in seconds (default: 3600)
     #[serde(default = "default_jwks_cache_ttl")]
     pub jwks_cache_ttl_seconds: u64,
@@ -349,6 +366,7 @@ impl From<JwtConfigSerde> for JwtConfig {
             default_tenant_id: config.default_tenant_id,
             tenant_claim: config.tenant_claim,
             roles_claim: config.roles_claim,
+            purpose_claim: config.purpose_claim,
             jwks_cache_ttl: Duration::from_secs(config.jwks_cache_ttl_seconds),
             ..Default::default()
         }
@@ -421,6 +439,10 @@ fn default_roles_claim() -> String {
     "roles".to_string()
 }
 
+fn default_purpose_claim() -> String {
+    "purpose".to_string()
+}
+
 fn default_jwks_cache_ttl() -> u64 {
     3600
 }
@@ -487,6 +509,10 @@ pub struct RustbergConfig {
     /// Storage credential vending.
     #[serde(default)]
     pub credentials: CredentialsConfig,
+
+    /// A CloudEvent on every table change, posted to a URL.
+    #[serde(default)]
+    pub events: Option<crate::events::EventsConfig>,
 
     /// Federated mounts, keyed by top-level namespace.
     ///
@@ -1192,6 +1218,7 @@ impl RustbergConfig {
             // The sample ships vending off. It needs a real role ARN or key
             // file, and a sample that looks configured but names a role nobody
             // owns fails at startup for a reason the operator did not choose.
+            events: None,
             credentials: CredentialsConfig::default(),
             // No mounts in the sample: federation is opt-in, and a sample
             // naming catalogs nobody has would fail at startup.
@@ -1296,6 +1323,7 @@ mod tests {
             default_tenant_id: "test-tenant".to_string(),
             tenant_claim: "custom_tenant".to_string(),
             roles_claim: "custom_roles".to_string(),
+            purpose_claim: "purpose".to_string(),
             jwks_cache_ttl_seconds: 7200,
             oauth2_server_uri: None,
         };
@@ -1327,6 +1355,7 @@ mod tests {
                     default_tenant_id: "default".to_string(),
                     tenant_claim: "tenant_id".to_string(),
                     roles_claim: "roles".to_string(),
+                    purpose_claim: "purpose".to_string(),
                     jwks_cache_ttl_seconds: 3600,
                     oauth2_server_uri: None,
                 }),
@@ -1452,6 +1481,7 @@ key_env = "RUSTBERG_KEY_CI"
     #[test]
     fn key_is_built_from_the_environment() {
         let cfg = ApiKeyConfig {
+            purposes: Vec::new(),
             name: "ci".into(),
             tenant: "acme".into(),
             roles: vec!["reader".into()],
@@ -1474,6 +1504,7 @@ key_env = "RUSTBERG_KEY_CI"
     #[test]
     fn missing_secret_is_rejected() {
         let cfg = ApiKeyConfig {
+            purposes: Vec::new(),
             name: "ci".into(),
             tenant: "acme".into(),
             roles: vec![],
@@ -1492,6 +1523,7 @@ key_env = "RUSTBERG_KEY_CI"
         config.server.auth.api_keys = entries
             .iter()
             .map(|(name, tenant, roles)| ApiKeyConfig {
+                purposes: Vec::new(),
                 name: (*name).into(),
                 tenant: (*tenant).into(),
                 roles: roles.iter().map(|r| (*r).to_string()).collect(),
@@ -1554,6 +1586,7 @@ key_env = "RUSTBERG_KEY_CI"
     #[test]
     fn a_key_name_is_held_to_the_principal_rule() {
         let cfg = ApiKeyConfig {
+            purposes: Vec::new(),
             name: "svc\u{7}etl".into(),
             tenant: "acme".into(),
             roles: vec![],
@@ -1571,6 +1604,7 @@ key_env = "RUSTBERG_KEY_CI"
     #[test]
     fn a_secret_that_could_never_authenticate_fails_startup() {
         let cfg = ApiKeyConfig {
+            purposes: Vec::new(),
             name: "ci".into(),
             tenant: "acme".into(),
             roles: vec![],
@@ -1588,6 +1622,7 @@ key_env = "RUSTBERG_KEY_CI"
     #[test]
     fn empty_secret_is_rejected() {
         let cfg = ApiKeyConfig {
+            purposes: Vec::new(),
             name: "ci".into(),
             tenant: "acme".into(),
             roles: vec![],

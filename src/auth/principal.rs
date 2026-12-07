@@ -31,6 +31,11 @@ pub struct Principal {
     /// Custom attributes for ABAC policies
     attributes: std::collections::HashMap<String, String>,
 
+    /// Purposes the credential attests the caller acts for — the token's
+    /// purpose claim, or an API key's configured `purposes`. A request selects
+    /// one of these; it can never name one its credential does not carry.
+    purposes: std::collections::BTreeSet<String>,
+
     /// When this principal's authentication expires
     expires_at: Option<DateTime<Utc>>,
 
@@ -57,6 +62,7 @@ impl Principal {
             tenant_id: tenant_id.into(),
             roles: HashSet::new(),
             attributes: std::collections::HashMap::new(),
+            purposes: std::collections::BTreeSet::new(),
             expires_at: None,
             authenticated_at: Utc::now(),
             auth_method,
@@ -155,6 +161,12 @@ impl Principal {
         self.roles.contains(role)
     }
 
+    /// Purposes this credential attests.
+    #[inline]
+    pub fn purposes(&self) -> &std::collections::BTreeSet<String> {
+        &self.purposes
+    }
+
     /// Returns the custom attributes.
     #[inline]
     pub fn attributes(&self) -> &std::collections::HashMap<String, String> {
@@ -212,6 +224,7 @@ pub struct PrincipalBuilder {
     tenant_id: String,
     roles: HashSet<String>,
     attributes: std::collections::HashMap<String, String>,
+    purposes: std::collections::BTreeSet<String>,
     expires_at: Option<DateTime<Utc>>,
     auth_method: AuthMethod,
 }
@@ -232,9 +245,16 @@ impl PrincipalBuilder {
             tenant_id: tenant_id.into(),
             roles: HashSet::new(),
             attributes: std::collections::HashMap::new(),
+            purposes: std::collections::BTreeSet::new(),
             expires_at: None,
             auth_method,
         }
+    }
+
+    /// Sets the purposes the credential attests.
+    pub fn with_purposes(mut self, purposes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.purposes.extend(purposes.into_iter().map(Into::into));
+        self
     }
 
     /// Adds a role to the principal.
@@ -270,6 +290,7 @@ impl PrincipalBuilder {
             tenant_id: self.tenant_id,
             roles: self.roles,
             attributes: self.attributes,
+            purposes: self.purposes,
             expires_at: self.expires_at,
             authenticated_at: Utc::now(),
             auth_method: self.auth_method,

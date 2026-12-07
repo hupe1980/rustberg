@@ -390,6 +390,22 @@ async fn main() {
         }
     };
 
+    // A CloudEvent per table change, when `[events]` is configured. Started
+    // before the app so a misconfigured token stops startup, not delivery.
+    let events = match file_config.as_ref().and_then(|c| c.events.as_ref()) {
+        Some(config) => match rustberg::events::Events::spawn(config) {
+            Ok(events) => {
+                tracing::info!(url = %config.url, "posting a CloudEvent for every table change");
+                Some(events)
+            }
+            Err(e) => {
+                tracing::error!("{e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     // Build the application
     // Authentication is ENABLED BY DEFAULT for security
     let app = if cli.no_auth {
@@ -399,6 +415,9 @@ async fn main() {
         let mut builder = App::builder()
             .with_default_tenant_id(&cli.tenant_id)
             .with_auditor(build_auditor(file_config.as_ref().map(|c| &c.audit)));
+        if let Some(events) = events.clone() {
+            builder = builder.with_events(events);
+        }
         if let Some(ref url) = catalog_url {
             builder = builder.with_catalog_url(url);
         }
@@ -422,6 +441,9 @@ async fn main() {
             let mut builder = App::builder()
                 .with_default_tenant_id(&cli.tenant_id)
                 .with_auditor(build_auditor(file_config.as_ref().map(|c| &c.audit)));
+            if let Some(events) = events.clone() {
+                builder = builder.with_events(events);
+            }
             if let Some(ref url) = catalog_url {
                 builder = builder.with_catalog_url(url);
             }
@@ -1287,6 +1309,7 @@ mod tests {
             "RUSTBERG_STS_",
             "RUSTBERG_AZURE_",
             "RUSTBERG_PARTNER_",
+            "RUSTBERG_EVENTS_",
             "RUSTBERG_TEST_",
             // `[storage.properties]` values written as `env:NAME`.
             "RUSTBERG_S3_",

@@ -56,18 +56,18 @@
 {
   "@context": "https://schema.org",
   "@type": "TechArticle",
-  "headline": {{ page.title | json_encode }},
-  "description": {{ page.description | default(value=config.description) | json_encode }},
-  "url": {{ page.permalink | json_encode }},
+  "headline": {{ page.title | json_encode | safe }},
+  "description": {{ page.description | default(value=config.description) | json_encode | safe }},
+  "url": {{ page.permalink | json_encode | safe }},
   "inLanguage": "en",
-  "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode }}, "url": {{ config.base_url | json_encode }} },
+  "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode | safe }}, "url": {{ config.base_url | json_encode | safe }} },
   "about": { "@type": "SoftwareApplication", "name": "Rustberg", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS, Windows" },
   "breadcrumb": {
     "@type": "BreadcrumbList",
     "itemListElement": [
-      { "@type": "ListItem", "position": 1, "name": "Rustberg", "item": {{ config.base_url | json_encode }} },
-      { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ config.base_url | json_encode }} },
-      { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode }} }
+      { "@type": "ListItem", "position": 1, "name": "Rustberg", "item": {{ config.base_url | json_encode | safe }} },
+      { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ config.base_url | json_encode | safe }} },
+      { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }} }
     ]
   }
 }
@@ -78,18 +78,29 @@
     {
       "@type": "SoftwareSourceCode",
       "name": "Rustberg",
-      "description": {{ config.description | json_encode }},
-      "codeRepository": {{ config.extra.repo | json_encode }},
+      "description": {{ config.description | json_encode | safe }},
+      "codeRepository": {{ config.extra.repo | json_encode | safe }},
       "programmingLanguage": "Rust",
-      "license": "https://spdx.org/licenses/Apache-2.0.html",
-      "url": {{ config.base_url | json_encode }}
+      "license": ["https://spdx.org/licenses/Apache-2.0.html", "https://spdx.org/licenses/MIT.html"],
+      "url": {{ config.base_url | json_encode | safe }}
     },
     {
       "@type": "WebSite",
-      "name": {{ config.title | json_encode }},
-      "url": {{ config.base_url | json_encode }},
-      "description": {{ config.description | json_encode }}
+      "name": {{ config.title | json_encode | safe }},
+      "url": {{ config.base_url | json_encode | safe }},
+      "description": {{ config.description | json_encode | safe }}
     }
+    {%- if section and section.extra.faq %},
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- for item in section.extra.faq %}
+        { "@type": "Question", "name": {{ item.q | json_encode | safe }},
+          "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} } }{% if not loop.last %},{% endif %}
+        {%- endfor %}
+      ]
+    }
+    {%- endif %}
   ]
 }
 {%- endif %}

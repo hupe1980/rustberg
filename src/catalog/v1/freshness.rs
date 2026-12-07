@@ -92,6 +92,7 @@ pub fn etag_for(
     scope: SnapshotScope,
     delegation: AccessDelegation,
     restrictions: &crate::auth::Obligations,
+    labels: &crate::labels::Labels,
 ) -> Option<String> {
     // A table with no recorded metadata location has no version to name, so it
     // gets no tag rather than a fabricated one. Staged tables are the case.
@@ -126,6 +127,9 @@ pub fn etag_for(
     // would let a client multiplexing identities revalidate as the second and
     // keep the first's filter.
     hasher.update(restrictions.fingerprint().as_bytes());
+    hasher.update([0u8]);
+    // Labels change without a metadata commit, and the response carries them.
+    hasher.update(labels.fingerprint().as_bytes());
 
     let digest = hasher.finalize();
     // 128 bits of a SHA-256 digest. A collision is what would matter here — a
@@ -192,13 +196,19 @@ mod tests {
             row_filters: vec![serde_json::json!({
                 "type": "eq", "term": "region", "value": region
             })],
-            column_masks: std::collections::HashSet::new(),
+            column_masks: Vec::new(),
         }
     }
 
     fn tag(location: &str, scope: SnapshotScope) -> String {
-        etag_for(Some(location), scope, AccessDelegation::default(), &none())
-            .expect("a located table has a tag")
+        etag_for(
+            Some(location),
+            scope,
+            AccessDelegation::default(),
+            &none(),
+            &crate::labels::Labels::default(),
+        )
+        .expect("a located table has a tag")
     }
 
     fn if_none_match(value: &str) -> HeaderMap {
@@ -255,7 +265,8 @@ mod tests {
                 None,
                 SnapshotScope::All,
                 AccessDelegation::default(),
-                &none()
+                &none(),
+                &crate::labels::Labels::default(),
             )
             .is_none()
         );
@@ -275,7 +286,8 @@ mod tests {
                 Some("s3://b/t/1.json"),
                 SnapshotScope::All,
                 delegation,
-                &none()
+                &none(),
+                &crate::labels::Labels::default(),
             )
             .is_none()
         );
@@ -295,12 +307,14 @@ mod tests {
             SnapshotScope::All,
             AccessDelegation::default(),
             &none(),
+            &crate::labels::Labels::default(),
         );
         let signed = etag_for(
             Some("s3://b/t/1.json"),
             SnapshotScope::All,
             signing,
             &none(),
+            &crate::labels::Labels::default(),
         );
         assert!(plain.is_some() && signed.is_some());
         assert_ne!(plain, signed);
@@ -318,8 +332,20 @@ mod tests {
         };
         let location = Some("s3://b/t/1.json");
 
-        let unrestricted = etag_for(location, SnapshotScope::All, signing, &none());
-        let restricted = etag_for(location, SnapshotScope::All, signing, &restricted("EU"));
+        let unrestricted = etag_for(
+            location,
+            SnapshotScope::All,
+            signing,
+            &none(),
+            &crate::labels::Labels::default(),
+        );
+        let restricted = etag_for(
+            location,
+            SnapshotScope::All,
+            signing,
+            &restricted("EU"),
+            &crate::labels::Labels::default(),
+        );
 
         assert!(unrestricted.is_some() && restricted.is_some());
         assert_ne!(
@@ -342,8 +368,20 @@ mod tests {
         };
         let location = Some("s3://b/t/1.json");
 
-        let eu = etag_for(location, SnapshotScope::All, signing, &restricted("EU"));
-        let us = etag_for(location, SnapshotScope::All, signing, &restricted("US"));
+        let eu = etag_for(
+            location,
+            SnapshotScope::All,
+            signing,
+            &restricted("EU"),
+            &crate::labels::Labels::default(),
+        );
+        let us = etag_for(
+            location,
+            SnapshotScope::All,
+            signing,
+            &restricted("US"),
+            &crate::labels::Labels::default(),
+        );
 
         assert!(eu.is_some() && us.is_some());
         assert_ne!(
@@ -359,8 +397,20 @@ mod tests {
         let signing = AccessDelegation::default();
         let location = Some("s3://b/t/1.json");
         assert_eq!(
-            etag_for(location, SnapshotScope::All, signing, &restricted("EU")),
-            etag_for(location, SnapshotScope::All, signing, &restricted("EU"))
+            etag_for(
+                location,
+                SnapshotScope::All,
+                signing,
+                &restricted("EU"),
+                &crate::labels::Labels::default()
+            ),
+            etag_for(
+                location,
+                SnapshotScope::All,
+                signing,
+                &restricted("EU"),
+                &crate::labels::Labels::default()
+            )
         );
     }
 

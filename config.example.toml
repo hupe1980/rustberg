@@ -31,6 +31,7 @@ api_key_enabled = true
 # tenant  = "acme"
 # roles   = ["writer"]
 # key_env = "RUSTBERG_KEY_CI"
+# purposes = ["etl"]                      # context.purpose; Rustberg-Purpose picks one of several
 
 # OIDC / JWT: the path for people and workloads, and for revocation without a restart.
 # jwt_enabled = true
@@ -40,6 +41,7 @@ api_key_enabled = true
 # jwks_url  = "https://auth.example.com/.well-known/jwks.json"   # skips discovery
 # tenant_claim = "tenant_id"               # dotted paths reach nested claims
 # roles_claim  = "realm_access.roles"
+# purpose_claim = "purpose"               # string or array; the default
 # oauth2_server_uri = "https://auth.example.com/oauth/token"     # advertised in /v1/config
 
 # Cedar policy file. Replaces the built-in defaults; they are not merged.
@@ -110,6 +112,11 @@ sink = "stdout"           # stdout | file | none — stdout carries audit record
 # path = "/var/log/rustberg/audit.jsonl"   # required for "file"
 # Refuse a permitted mutation, credential or signature that could not be recorded.
 fail_closed = true
+
+# ── Events (a CloudEvent per table change, for a maintenance daemon) ───────
+# [events]
+# url       = "http://bergman:9090/events?catalog=lake"
+# token_env = "RUSTBERG_EVENTS_TOKEN"   # sent as a bearer token; unset is a startup failure
 
 # ── Storage access for engines ───────────────────────────────────────────────
 # Engines ask with X-Iceberg-Access-Delegation: vended-credentials (a short-lived

@@ -60,6 +60,7 @@ use iceberg::{
 use super::capabilities::{Capabilities, Capability};
 use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus};
 use crate::catalog::v1::ownership;
+use crate::labels::Labels;
 
 /// One mounted catalog.
 pub struct Mount {
@@ -739,6 +740,47 @@ impl CatalogStore for FederatedCatalog {
                     .await?;
                 Self::prefixed_table(mount, table)
             }
+        }
+    }
+
+    // Labels are this catalog's enrichment and are never forwarded upstream: a
+    // mount serves none and refuses a write rather than dropping one.
+    async fn create_labelled_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+        labels: Labels,
+    ) -> Result<Table> {
+        match self.route(namespace) {
+            Routed::Default => {
+                self.default
+                    .create_labelled_table(namespace, creation, labels)
+                    .await
+            }
+            Routed::Mounted { .. } if labels.is_empty() => {
+                self.create_table(namespace, creation).await
+            }
+            Routed::Mounted { .. } => Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Labels are this catalog's own and are not forwarded to a mount.",
+            )),
+        }
+    }
+
+    async fn table_labels(&self, table: &TableIdent) -> Result<Labels> {
+        match self.route(table.namespace()) {
+            Routed::Default => self.default.table_labels(table).await,
+            Routed::Mounted { .. } => Ok(Labels::default()),
+        }
+    }
+
+    async fn set_table_labels(&self, table: &TableIdent, labels: Labels) -> Result<()> {
+        match self.route(table.namespace()) {
+            Routed::Default => self.default.set_table_labels(table, labels).await,
+            Routed::Mounted { .. } => Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Labels are this catalog's own and are not forwarded to a mount.",
+            )),
         }
     }
 

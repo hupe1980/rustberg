@@ -108,10 +108,11 @@ roles   = ["writer"]
 key_env = "RUSTBERG_KEY_CI"
 
 [[server.auth.api_keys]]
-name    = "analytics-readonly"
-tenant  = "acme"
-roles   = ["reader"]
-key_env = "RUSTBERG_KEY_ANALYTICS"
+name     = "analytics-readonly"
+tenant   = "acme"
+roles    = ["reader"]
+purposes = ["analytics"]   # optional: why this key reads, for policy
+key_env  = "RUSTBERG_KEY_ANALYTICS"
 ```
 
 ```bash
@@ -221,9 +222,10 @@ issuer    = "https://auth.example.com"
 audiences = ["rustberg-catalog"]
 jwks_url  = "https://auth.example.com/.well-known/jwks.json"
 
-# Claims carrying tenant and roles. Shown with their defaults.
+# Claims carrying tenant, roles and purposes. Shown with their defaults.
 tenant_claim = "tenant_id"
 roles_claim = "roles"
+purpose_claim = "purpose"
 jwks_cache_ttl_seconds = 3600
 ```
 
@@ -293,6 +295,7 @@ the same JWKS are skipped.
 | `sub` | ✅ | User/service identifier |
 | `tenant_id` | ⚠️ | Required for multi-tenant; renameable with `tenant_claim` |
 | `roles` | ⚠️ | Optional; become Cedar groups. Renameable with `roles_claim` |
+| `purpose` | ⚠️ | Optional; the [purposes](@/docs/authorization.md#purpose) the token acts for. Renameable with `purpose_claim` |
 
 The `Authorization` scheme is case-insensitive: `bearer` and `Bearer` both work.
 

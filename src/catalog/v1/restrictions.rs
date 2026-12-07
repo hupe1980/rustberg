@@ -495,7 +495,11 @@ mod tests {
     fn obs(filters: Vec<Value>, masks: &[&str]) -> Obligations {
         Obligations {
             row_filters: filters,
-            column_masks: masks.iter().map(|m| (*m).to_string()).collect(),
+            column_masks: if masks.is_empty() {
+                Vec::new()
+            } else {
+                vec![crate::auth::Mask::columns(masks.iter().copied())]
+            },
         }
     }
 

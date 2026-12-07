@@ -52,6 +52,8 @@ use iceberg::{
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
+use crate::labels::Labels;
+
 use super::store::{
     CatalogStore, Entry, NAME_SEPARATOR, PART_SEPARATOR, Page, PageRequest, StorageHealthStatus,
 };
@@ -132,6 +134,10 @@ struct TableRecord {
     metadata_location: String,
     /// Incremented on every commit; re-checked before a pointer swap.
     version: u64,
+    /// Classification, beside the pointer and never in the metadata. Carried
+    /// by every rewrite of the record; written only by a label write.
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    labels: Labels,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +873,16 @@ impl CatalogStore for RedbCatalog {
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
+        self.create_labelled_table(namespace, creation, Labels::default())
+            .await
+    }
+
+    async fn create_labelled_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+        labels: Labels,
+    ) -> Result<Table> {
         if self.get_namespace_record(namespace).await?.is_none() {
             return Err(Error::new(
                 ErrorKind::NamespaceNotFound,
@@ -909,6 +925,7 @@ impl CatalogStore for RedbCatalog {
             name: ident.name().to_string(),
             metadata_location: metadata_location.clone(),
             version: 0,
+            labels,
         };
         let value = serde_json::to_vec(&record).map_err(json_err)?;
 
@@ -976,6 +993,7 @@ impl CatalogStore for RedbCatalog {
             name: ident.name().to_string(),
             metadata_location: metadata_location.clone(),
             version: 0,
+            labels: Labels::default(),
         };
         let value = serde_json::to_vec(&record).map_err(json_err)?;
         let key = Self::table_key(&ident);
@@ -1003,6 +1021,36 @@ impl CatalogStore for RedbCatalog {
             .get_table_record(table)
             .await?
             .map(|record| record.metadata_location))
+    }
+
+    async fn table_labels(&self, table: &TableIdent) -> Result<Labels> {
+        Ok(self
+            .get_table_record(table)
+            .await?
+            .map(|record| record.labels)
+            .unwrap_or_default())
+    }
+
+    async fn set_table_labels(&self, table: &TableIdent, labels: Labels) -> Result<()> {
+        let key = Self::table_key(table);
+        let display = table.to_string();
+        self.blocking(move |db| {
+            let txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut tables = txn.open_table(TABLES).map_err(db_err)?;
+                let mut record: TableRecord = match tables.get(key.as_str()).map_err(db_err)? {
+                    Some(v) => serde_json::from_slice(v.value()).map_err(json_err)?,
+                    None => return Err(Error::new(ErrorKind::TableNotFound, display)),
+                };
+                record.labels = labels;
+                let value = serde_json::to_vec(&record).map_err(json_err)?;
+                tables
+                    .insert(key.as_str(), value.as_slice())
+                    .map_err(db_err)?;
+            }
+            txn.commit().map_err(db_err)
+        })
+        .await
     }
 
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {
@@ -1141,6 +1189,7 @@ impl CatalogStore for RedbCatalog {
             name: table.name.clone(),
             metadata_location: metadata_location.clone(),
             version: 0,
+            labels: Labels::default(),
         };
         let value = serde_json::to_vec(&record).map_err(json_err)?;
         let key = Self::table_key(table);
@@ -1676,6 +1725,7 @@ impl RedbCatalog {
                         name: ident.name().to_string(),
                         metadata_location: new_location.clone(),
                         version: expected.as_ref().map_or(0, |e| e.version + 1),
+                        labels: Labels::default(),
                     },
                     ident.to_string(),
                 )
@@ -1723,6 +1773,11 @@ impl RedbCatalog {
                             Some(v) => Some(serde_json::from_slice(v.value()).map_err(json_err)?),
                             None => None,
                         };
+
+                        let current_labels = current
+                            .as_ref()
+                            .map(|c| c.labels.clone())
+                            .unwrap_or_default();
 
                         match expected {
                             // Updating: the pointer must still be exactly what was
@@ -1780,7 +1835,12 @@ impl RedbCatalog {
                             }
                         }
 
-                        let value = serde_json::to_vec(next).map_err(json_err)?;
+                        // Labels are read here, inside the swap, so a label
+                        // write that landed after this commit read its base
+                        // is kept rather than reverted.
+                        let mut next = next.clone();
+                        next.labels = current_labels;
+                        let value = serde_json::to_vec(&next).map_err(json_err)?;
                         tables
                             .insert(key.as_str(), value.as_slice())
                             .map_err(db_err)?;

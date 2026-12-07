@@ -34,7 +34,7 @@
 //! resource would silently match another. Name validation rejects `␟`, so the
 //! encoding is injective and truncation is exact.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -45,7 +45,7 @@ use cedar_policy::{
 };
 
 use super::authz::{
-    Action, Authorizer, AuthzContext, AuthzDecision, AuthzOutcome, Obligations, ResourceType,
+    Action, Authorizer, AuthzContext, AuthzDecision, AuthzOutcome, Mask, Obligations, ResourceType,
 };
 use super::error::{AuthError, Result};
 use super::principal::PrincipalType;
@@ -56,6 +56,7 @@ use super::principal::PrincipalType;
 /// and it has to be: an entity id a policy names is built from the same parts a
 /// request builds one from, so two spellings of this would make a policy cover a
 /// resource nobody can reach and miss the one it was written for.
+use crate::labels::LabelSelector;
 use crate::names::PART_SEPARATOR as SEP;
 
 /// Cedar schema for the catalog's entities and actions.
@@ -84,7 +85,8 @@ namespace Rustberg {
 
   entity Tenant { tenant: String };
   entity Namespace in [Namespace, Tenant] { tenant: String };
-  entity Table in [Namespace] { tenant: String };
+  // A table's object labels are its tags: `resource.hasTag("k")`.
+  entity Table in [Namespace] { tenant: String } tags String;
   entity View in [Namespace] { tenant: String };
 
   // The tenant's policy set: read with Read, changed with Manage. Policy is a
@@ -95,7 +97,7 @@ namespace Rustberg {
     appliesTo {
       principal: [User, ApiKey],
       resource: [Tenant, Namespace, Table, View, PolicySet],
-      context: { utc_hour: Long, source_ip?: ipaddr }
+      context: { utc_hour: Long, source_ip?: ipaddr, purpose?: String }
     };
 }
 "#;
@@ -140,6 +142,11 @@ pub const ROW_FILTER_ANNOTATION: &str = "row_filter";
 
 /// Annotation naming a column a permit withholds.
 pub const COLUMN_MASK_ANNOTATION: &str = "column_mask";
+
+/// Annotation selecting the fields a permit withholds by label: `key` or
+/// `key=value`, comma-separated. One restriction with [`COLUMN_MASK_ANNOTATION`]:
+/// a permit carrying either is a masking permit.
+pub const MASK_LABEL_ANNOTATION: &str = "mask_label";
 
 /// Authorizer backed by a Cedar policy set.
 /// How deep a policy's expressions may nest. Generous for anything a person
@@ -334,7 +341,10 @@ impl CedarAuthorizer {
                     if policy.effect() != cedar_policy::Effect::Permit {
                         continue;
                     }
-                    if policy.annotation(restriction).is_some() {
+                    let annotated_here = policy.annotation(restriction).is_some()
+                        || (restriction == COLUMN_MASK_ANNOTATION
+                            && policy.annotation(MASK_LABEL_ANNOTATION).is_some());
+                    if annotated_here {
                         annotated += 1;
                     } else {
                         unannotated.push(policy.id().to_string());
@@ -482,7 +492,21 @@ impl CedarAuthorizer {
                 path.push(SEP);
                 path.push_str(name);
                 let uid = Self::uid(leaf_type, &path)?;
-                entities.push(build(uid.clone(), HashSet::from([parent.clone()]))?);
+                let entity = if leaf_type == "Table" {
+                    Entity::new_with_tags(
+                        uid.clone(),
+                        attrs(),
+                        [parent.clone()],
+                        ctx.resource
+                            .tags
+                            .iter()
+                            .map(|(k, v)| (k.clone(), RestrictedExpression::new_string(v.clone()))),
+                    )
+                    .map_err(|e| AuthError::Internal(format!("Invalid resource entity: {e}")))?
+                } else {
+                    build(uid.clone(), HashSet::from([parent.clone()]))?
+                };
+                entities.push(entity);
                 uid
             }
             (None, _) => parent,
@@ -550,6 +574,15 @@ impl CedarAuthorizer {
             pairs.push((
                 "source_ip".to_string(),
                 RestrictedExpression::new_ip(ip.to_string()),
+            ));
+        }
+
+        // Absent, never empty, when the credential states no purpose: a policy
+        // testing `context.purpose` then reads `context has purpose` first.
+        if let Some(purpose) = &ctx.request.purpose {
+            pairs.push((
+                "purpose".to_string(),
+                RestrictedExpression::new_string(purpose.clone()),
             ));
         }
 
@@ -748,7 +781,7 @@ impl CedarAuthorizer {
         resource: &str,
     ) -> Obligations {
         let mut row_filters = Vec::new();
-        let mut mask_sets: Vec<HashSet<String>> = Vec::new();
+        let mut mask_sets: Vec<Mask> = Vec::new();
         // Recorded as flags and lists rather than by clearing as we go, because
         // Cedar does not promise an order for matched policies: clearing would
         // make the result depend on whether the unannotated permit happened to
@@ -784,36 +817,39 @@ impl CedarAuthorizer {
                 None => unfiltered_permits.push(id.to_string()),
             }
 
-            match self.policies.annotation(id, COLUMN_MASK_ANNOTATION) {
-                Some(mask) => {
-                    // Empty entries are dropped rather than becoming a column
-                    // named "". `@column_mask("")` and a trailing comma are both
-                    // things an operator writes, and a mask on a column no table
-                    // has would make every table look restricted — refused a
-                    // credential and a signature — for no reason anyone could
-                    // find in the policy file.
-                    let columns: HashSet<String> = mask
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|column| !column.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    if columns.is_empty() {
-                        unmasked_permits.push(id.to_string());
-                        mask_sets.push(HashSet::new());
-                        continue;
-                    }
-                    any_mask = true;
-                    mask_sets.push(columns);
-                }
-                // A permit that withholds nothing grants every column, and
-                // the intersection with the empty set is empty — exactly as
-                // voiding as the row-filter case, and quieter.
-                None => {
-                    unmasked_permits.push(id.to_string());
-                    mask_sets.push(HashSet::new());
-                }
+            // Empty entries are dropped rather than becoming a column named "".
+            // `@column_mask("")` and a trailing comma are both things an
+            // operator writes, and a mask on a column no table has would make
+            // every table look restricted — refused a credential and a
+            // signature — for no reason anyone could find in the policy file.
+            let mask = Mask {
+                columns: self
+                    .policies
+                    .annotation(id, COLUMN_MASK_ANNOTATION)
+                    .into_iter()
+                    .flat_map(|mask| mask.split(','))
+                    .map(str::trim)
+                    .filter(|column| !column.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                labels: self
+                    .policies
+                    .annotation(id, MASK_LABEL_ANNOTATION)
+                    .into_iter()
+                    .flat_map(|mask| mask.split(','))
+                    .filter_map(LabelSelector::parse)
+                    .collect(),
+                field_ids: BTreeSet::new(),
+            };
+            // A permit that withholds nothing grants every column, and the
+            // intersection with the empty set is empty — exactly as voiding as
+            // the row-filter case, and quieter.
+            if mask.is_empty() {
+                unmasked_permits.push(id.to_string());
+            } else {
+                any_mask = true;
             }
+            mask_sets.push(mask);
         }
 
         // Each condition below is the *fact* that a restriction was voided, not
@@ -827,12 +863,9 @@ impl CedarAuthorizer {
             self.warn_voided(resource, "@column_mask", &unmasked_permits);
         }
 
-        // Intersection: a column is withheld only if every matching permit
+        // Intersection: a field is withheld only if every matching permit
         // withholds it.
-        let column_masks = mask_sets
-            .into_iter()
-            .reduce(|acc, next| acc.intersection(&next).cloned().collect())
-            .unwrap_or_default();
+        let column_masks = Obligations::intersect_masks(mask_sets);
 
         Obligations {
             row_filters,
@@ -1464,7 +1497,7 @@ mod tests {
 
         assert_eq!(
             obligations.column_masks,
-            HashSet::from(["ssn".to_string()]),
+            vec![Mask::columns(["ssn".to_string()])],
             "email is granted by the second permit and must not be withheld"
         );
     }
@@ -1538,7 +1571,7 @@ mod tests {
                 .unwrap()
                 .obligations
                 .column_masks,
-            HashSet::from(["ssn".to_string()])
+            vec![Mask::columns(["ssn".to_string()])]
         );
     }
 
@@ -2084,6 +2117,19 @@ mod tests {
         assert_eq!(
             obligations.row_filters,
             vec![serde_json::json!({ "type": "eq", "term": "region", "value": "EU" })]
+        );
+    }
+
+    /// The client's `User-Agent` is recorded and never consulted — the REST spec
+    /// says a server must not authorize on it — so no policy can even name it.
+    #[test]
+    fn no_policy_can_read_the_user_agent() {
+        let refused = CedarAuthorizer::new(
+            r#"permit(principal, action, resource) when { context.user_agent == "Trino" };"#,
+        );
+        assert!(
+            refused.is_err(),
+            "a policy reading the user agent must not install"
         );
     }
 }

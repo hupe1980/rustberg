@@ -1,6 +1,6 @@
 +++
 title = "Security"
-description = "Rustberg's threat model, what it enforces, where enforcement stops, and what a deployment must guarantee itself."
+description = "Rustberg's threat model, what it enforces, where enforcement stops, the audit record and its JSON Schema, and what a deployment must guarantee itself."
 weight = 5
 +++
 ## Security Model
@@ -599,7 +599,34 @@ One JSON object per line:
 
 `schema_version` names the record format. It changes when a field is renamed,
 removed or changes meaning — never when one is added — so a consumer that sees a
-version it does not know can stop instead of misreading.
+version it does not know can stop instead of misreading. Each version has a
+**JSON Schema**, generated from the code that writes the record:
+[`schemas/audit/v1.json`](https://hupe1980.github.io/rustberg/schemas/audit/v1.json).
+
+`purpose` is the [purpose](@/docs/authorization.md#purpose) the request acted
+for. `user_agent` is the client's `User-Agent`, cut at 512 bytes — a claim,
+recorded and never read by policy.
+
+#### The trail as an Iceberg table
+
+The sink writes JSON lines, so any JSON loader lands it. Partition by day and
+cluster by tenant; `details` stays a map:
+
+```sql
+CREATE TABLE audit.rustberg (
+  schema_version INT, event_id STRING, timestamp TIMESTAMP, timestamp_ms BIGINT,
+  category STRING, action STRING, outcome STRING, severity STRING,
+  operation STRING, principal_id STRING, principal_type STRING, tenant_id STRING,
+  client_ip STRING, request_id STRING, client_request_id STRING,
+  enforcement STRING, resource_type STRING, resource_id STRING,
+  matched_policies ARRAY<STRING>, policy_set_version STRING,
+  referenced_by ARRAY<STRING>, user_agent STRING, purpose STRING,
+  details MAP<STRING, STRING>, error STRING
+) USING iceberg
+PARTITIONED BY (days(timestamp), tenant_id);
+```
+
+`event_id` is a UUIDv7, so a `MERGE … ON event_id` makes re-ingestion idempotent.
 
 `principal_type` says what `principal_id` names — `api_key` (a key, by its
 configured name) or `user` (a token's subject) — because the two may share a
@@ -806,7 +833,9 @@ Use `--dev` flag or `RUSTBERG_DEV=1` to relax security for local development:
 
 Report privately through [GitHub security
 advisories](https://github.com/hupe1980/rustberg/security/advisories/new) rather
-than a public issue. Include reproduction steps.
+than a public issue. Include reproduction steps. What counts as a vulnerability
+and which versions receive fixes is in
+[`SECURITY.md`](https://github.com/hupe1980/rustberg/blob/main/SECURITY.md).
 
 ---
 

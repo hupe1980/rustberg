@@ -100,7 +100,8 @@
           table is refused a broad credential, pinned to server-side planning, and
           handed pre-signed URLs for exactly the files the filter selected — and
           every response says whether that is <em>architectural</em> or
-          <em>cooperative</em>.
+          <em>cooperative</em>. Mask by label, <code>classification=pii</code>,
+          and the mask follows the field through any rename.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/authorization.md') }}#row-filters-and-column-masks">How restrictions work →</a>
       </article>
@@ -111,7 +112,8 @@
           Every decision — permit and deny alike — names the policy that made it and
           the version of the policy set it came from. An empty rule list on a denial
           is itself the answer: nothing forbade the request and nothing permitted it.
-          When the sink fails, mutations fail with it.
+          Each record carries the caller's attested purpose, against a published
+          JSON Schema. When the sink fails, mutations fail with it.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/security.md') }}#audit">What is recorded →</a>
       </article>
@@ -235,6 +237,20 @@ forbid(
 );
 let table = session.load_table(&amp;events).await?;</code></pre>
       </article>
+    </div>
+  </div>
+</section>
+
+<section class="section" aria-labelledby="faq-title">
+  <div class="wrap">
+    <h2 class="section__title" id="faq-title">Questions</h2>
+    <div class="faq">
+      {%- for item in section.extra.faq %}
+      <details class="faq__item"{% if loop.first %} open{% endif %}>
+        <summary>{{ item.q }}</summary>
+        <p>{{ item.a }}</p>
+      </details>
+      {%- endfor %}
     </div>
   </div>
 </section>

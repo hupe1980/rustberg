@@ -466,6 +466,7 @@ mod tests {
             idempotency_cache: Arc::new(IdempotencyCache::new(Duration::from_secs(3600))),
             metrics: Arc::new(crate::observability::MetricsRegistry::new()),
             auditor: Arc::new(crate::auth::Auditor::disabled()),
+            events: None,
             default_warehouse: crate::app::DefaultWarehouse::new(warehouse.clone()),
             default_tenant_id: "default".to_string(),
             oauth2_server_uri: None,

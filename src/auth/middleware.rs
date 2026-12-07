@@ -211,6 +211,10 @@ pub async fn auth_middleware(
             // The address comes from the same resolution the rate limiter used,
             // so a policy and a rate limit can never disagree about who the
             // caller is.
+            let purpose = match resolve_purpose(request.headers(), principal.purposes()) {
+                Ok(purpose) => purpose,
+                Err(refused) => return refused.into_response(),
+            };
             request.extensions_mut().insert(principal);
 
             let mut facts = match client_ip {
@@ -221,6 +225,12 @@ pub async fn auth_middleware(
                 facts = facts.with_request_id(id);
             }
             facts.client_request_id = client_request_id;
+            facts.purpose = purpose;
+            facts.user_agent = request
+                .headers()
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             request.extensions_mut().insert(facts);
 
             // Continue to the next handler
@@ -501,6 +511,44 @@ where
             .unwrap_or_default();
 
         Ok(RequestFacts(context.with_referenced_by(chain)))
+    }
+}
+
+/// Header naming why the caller reads, among the purposes its credential attests.
+pub const PURPOSE_HEADER: &str = "rustberg-purpose";
+
+/// The purpose a request acts for: one its credential attests, never one it
+/// merely claims.
+///
+/// The header **selects**; the credential **attests**. A purpose a caller could
+/// name freely would let it pick whichever one escapes a `forbid`, so a header
+/// naming a purpose the credential does not carry is refused. A credential with
+/// exactly one purpose acts for it without the header; with several, a request
+/// must say which, because acting for none would slip past every policy that
+/// tests one.
+fn resolve_purpose(
+    headers: &axum::http::HeaderMap,
+    attested: &std::collections::BTreeSet<String>,
+) -> Result<Option<String>, AuthError> {
+    let asked = headers
+        .get(PURPOSE_HEADER)
+        .map(|v| v.to_str().map(str::trim).unwrap_or(""));
+    match asked {
+        Some(asked) if attested.contains(asked) => Ok(Some(asked.to_string())),
+        Some(asked) => Err(AuthError::Forbidden(format!(
+            "This credential does not attest the purpose {asked:?}. It acts for: {}.",
+            if attested.is_empty() {
+                "no purpose".to_string()
+            } else {
+                attested.iter().cloned().collect::<Vec<_>>().join(", ")
+            }
+        ))),
+        None if attested.len() > 1 => Err(AuthError::Forbidden(format!(
+            "This credential acts for several purposes ({}); name one in the \
+             `Rustberg-Purpose` header.",
+            attested.iter().cloned().collect::<Vec<_>>().join(", ")
+        ))),
+        None => Ok(attested.iter().next().cloned()),
     }
 }
 

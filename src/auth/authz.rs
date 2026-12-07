@@ -10,8 +10,10 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::net::IpAddr;
+
+use crate::labels::{LabelSelector, Labels};
 
 use super::error::{AuthError, Result};
 use super::principal::Principal;
@@ -131,6 +133,8 @@ pub struct Resource {
     pub namespace: Option<Vec<String>>,
     /// Table or view name, absent for a namespace or the catalog root.
     pub name: Option<String>,
+    /// A table's object labels, which policy reads as entity tags.
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 impl Resource {
@@ -141,6 +145,7 @@ impl Resource {
             tenant_id: tenant_id.into(),
             namespace: None,
             name: None,
+            tags: std::collections::BTreeMap::new(),
         }
     }
 
@@ -156,6 +161,7 @@ impl Resource {
             tenant_id: tenant_id.into(),
             namespace: None,
             name: None,
+            tags: std::collections::BTreeMap::new(),
         }
     }
 
@@ -169,6 +175,7 @@ impl Resource {
             tenant_id: tenant_id.into(),
             namespace: Some(namespace.into_iter().map(|s| s.into()).collect()),
             name: None,
+            tags: std::collections::BTreeMap::new(),
         }
     }
 
@@ -183,6 +190,7 @@ impl Resource {
             tenant_id: tenant_id.into(),
             namespace: Some(namespace.into_iter().map(|s| s.into()).collect()),
             name: Some(table_name.into()),
+            tags: std::collections::BTreeMap::new(),
         }
     }
 
@@ -197,7 +205,15 @@ impl Resource {
             tenant_id: tenant_id.into(),
             namespace: Some(namespace.into_iter().map(|s| s.into()).collect()),
             name: Some(view_name.into()),
+            tags: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// The same resource carrying `tags`.
+    #[must_use]
+    pub fn with_tags(mut self, tags: std::collections::BTreeMap<String, String>) -> Self {
+        self.tags = tags;
+        self
     }
 
     /// Returns the full resource path as a string, for logs and audit records.
@@ -260,6 +276,13 @@ pub struct RequestContext {
     /// here*. Same standing as [`request_id`](Self::request_id) — recorded,
     /// never consulted.
     pub referenced_by: Vec<String>,
+    /// Why the caller reads: a purpose its credential attests, selected by the
+    /// `Rustberg-Purpose` header when it attests several. Policy reads it as
+    /// `context.purpose`; absent when the credential states none.
+    pub purpose: Option<String>,
+    /// The client's `User-Agent`. Recorded, never consulted: the REST spec says a
+    /// server must not authorize on it, so it is not in Cedar's context.
+    pub user_agent: Option<String>,
 }
 
 impl RequestContext {
@@ -270,6 +293,8 @@ impl RequestContext {
             request_id: None,
             client_request_id: None,
             referenced_by: Vec::new(),
+            purpose: None,
+            user_agent: None,
         }
     }
 
@@ -427,12 +452,52 @@ pub struct Obligations {
     /// permits allow. An empty set means unrestricted — which is why a single
     /// unannotated permit voids the filters of every other matching permit.
     pub row_filters: Vec<serde_json::Value>,
-    /// Columns withheld, as the **intersection** across matching permits.
+    /// What each matching permit withholds; a field is withheld only if
+    /// **every** entry selects it.
     ///
-    /// A column is withheld only if every matching permit withholds it: a permit
-    /// that does not mask a column is granting it, and unioning masks would
-    /// withhold something the caller was granted.
-    pub column_masks: HashSet<String>,
+    /// Intersected, because a permit that does not mask a field is granting it,
+    /// and a union would withhold something the caller was granted. Kept per
+    /// permit rather than pre-intersected, because a label selects field-ids that
+    /// only the table knows: `ssn` from one permit and `classification=pii` from
+    /// another both withhold `ssn` when it carries that label, and the two
+    /// selectors share no element. Empty means no column is withheld.
+    pub column_masks: Vec<Mask>,
+}
+
+/// One permit's column mask: columns by name, fields by label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Mask {
+    /// Column paths from `@column_mask`, resolved against the table's schema.
+    pub columns: BTreeSet<String>,
+    /// Selectors from `@mask_label`, until [`Obligations::settle_labels`]
+    /// resolves them.
+    pub labels: BTreeSet<LabelSelector>,
+    /// Field-ids the labels selected on the table being decided.
+    pub field_ids: BTreeSet<i32>,
+}
+
+impl Mask {
+    /// A mask naming these columns.
+    pub fn columns<I: IntoIterator<Item = S>, S: Into<String>>(columns: I) -> Self {
+        Self {
+            columns: columns.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// True when this permit withholds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.labels.is_empty() && self.field_ids.is_empty()
+    }
+
+    fn render(&self) -> Vec<String> {
+        self.columns
+            .iter()
+            .cloned()
+            .chain(self.labels.iter().map(|l| format!("label {l}")))
+            .chain(self.field_ids.iter().map(|id| format!("field-id {id}")))
+            .collect()
+    }
 }
 
 impl Obligations {
@@ -448,6 +513,61 @@ impl Obligations {
     /// caller may see every row.
     pub fn rows_unrestricted(&self) -> bool {
         self.row_filters.is_empty()
+    }
+
+    /// Builds the mask list from each matching permit's mask, in Cedar's order.
+    ///
+    /// Any permit withholding nothing voids every mask. Without label selectors
+    /// the names are intersected here, so the common case stays one set.
+    pub fn intersect_masks(per_permit: Vec<Mask>) -> Vec<Mask> {
+        if per_permit.is_empty() || per_permit.iter().any(Mask::is_empty) {
+            return Vec::new();
+        }
+        if per_permit
+            .iter()
+            .all(|m| m.labels.is_empty() && m.field_ids.is_empty())
+        {
+            let columns = per_permit
+                .into_iter()
+                .map(|m| m.columns)
+                .reduce(|acc, next| acc.intersection(&next).cloned().collect())
+                .unwrap_or_default();
+            return if columns.is_empty() {
+                Vec::new()
+            } else {
+                vec![Mask {
+                    columns,
+                    ..Mask::default()
+                }]
+            };
+        }
+        let mut masks = per_permit;
+        masks.sort();
+        masks.dedup();
+        masks
+    }
+
+    /// Resolves every `@mask_label` selector against the table's field labels.
+    ///
+    /// Called once the table is known, before anything reads the masks. A label
+    /// mask that selects no field of this table withholds nothing here, so it
+    /// voids the intersection exactly as an unmasked permit would — and a table
+    /// none of whose fields is labelled stays unrestricted rather than being
+    /// refused a credential for a classification it does not carry.
+    pub fn settle_labels(&mut self, labels: &Labels) {
+        if self.column_masks.iter().all(|m| m.labels.is_empty()) {
+            return;
+        }
+        let masks = std::mem::take(&mut self.column_masks)
+            .into_iter()
+            .map(|mut mask| {
+                for selector in std::mem::take(&mut mask.labels) {
+                    mask.field_ids.extend(labels.select(&selector));
+                }
+                mask
+            })
+            .collect();
+        self.column_masks = Self::intersect_masks(masks);
     }
 
     /// A stable digest of *which* restrictions apply, for cache validators.
@@ -472,8 +592,11 @@ impl Obligations {
             .map(|filter| filter.to_string())
             .collect();
         filters.sort_unstable();
-        let mut masks: Vec<&str> = self.column_masks.iter().map(String::as_str).collect();
-        masks.sort_unstable();
+        let masks: Vec<String> = self
+            .column_masks
+            .iter()
+            .map(|mask| mask.render().join("\u{1}"))
+            .collect();
 
         let mut hasher = Sha256::new();
         for filter in &filters {
@@ -511,9 +634,12 @@ impl Obligations {
             parts.push(format!("{} row filter(s)", self.row_filters.len()));
         }
         if !self.column_masks.is_empty() {
-            let mut columns: Vec<&str> = self.column_masks.iter().map(String::as_str).collect();
-            columns.sort_unstable();
-            parts.push(format!("masked column(s): {}", columns.join(", ")));
+            let alternatives: Vec<String> = self
+                .column_masks
+                .iter()
+                .map(|mask| mask.render().join(", "))
+                .collect();
+            parts.push(format!("masked column(s): {}", alternatives.join(" ∩ ")));
         }
         if parts.is_empty() {
             "no restrictions".to_string()
@@ -791,7 +917,7 @@ mod tests {
     #[test]
     fn a_column_mask_alone_makes_obligations_non_empty() {
         let obligations = Obligations {
-            column_masks: HashSet::from(["ssn".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns(["ssn".to_string()])],
             ..Default::default()
         };
         assert!(!obligations.is_empty());
@@ -810,7 +936,10 @@ mod tests {
                 serde_json::json!({ "type": "eq", "term": "region", "value": "EU" }),
                 serde_json::json!({ "type": "eq", "term": "tier", "value": "gold" }),
             ],
-            column_masks: HashSet::from(["ssn".to_string(), "email".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns([
+                "ssn".to_string(),
+                "email".to_string(),
+            ])],
         };
 
         let text = obligations.describe();

@@ -47,6 +47,10 @@ pub struct ApiKey {
     /// Roles granted to this key.
     pub roles: Vec<String>,
 
+    /// Purposes this key acts for, which policy reads as `context.purpose`.
+    #[serde(default)]
+    pub purposes: Vec<String>,
+
     /// Whether this key is enabled.
     pub enabled: bool,
 
@@ -75,6 +79,7 @@ impl std::fmt::Debug for ApiKey {
             .field("key_hash", &"[REDACTED]")
             .field("tenant_id", &self.tenant_id)
             .field("roles", &self.roles)
+            .field("purposes", &self.purposes)
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
@@ -112,6 +117,7 @@ pub struct ApiKeyBuilder {
     name: String,
     tenant_id: String,
     roles: Vec<String>,
+    purposes: Vec<String>,
     expires_at: Option<DateTime<Utc>>,
     description: Option<String>,
 }
@@ -123,6 +129,7 @@ impl ApiKeyBuilder {
             name: name.into(),
             tenant_id: tenant_id.into(),
             roles: Vec::new(),
+            purposes: Vec::new(),
             expires_at: None,
             description: None,
         }
@@ -137,6 +144,12 @@ impl ApiKeyBuilder {
     /// Adds multiple roles to the key.
     pub fn with_roles(mut self, roles: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.roles.extend(roles.into_iter().map(|r| r.into()));
+        self
+    }
+
+    /// Sets the purposes the key acts for.
+    pub fn with_purposes(mut self, purposes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.purposes.extend(purposes.into_iter().map(Into::into));
         self
     }
 
@@ -172,6 +185,7 @@ impl ApiKeyBuilder {
             key_hash,
             tenant_id: self.tenant_id,
             roles: self.roles,
+            purposes: self.purposes,
             enabled: true,
             created_at: Utc::now(),
             expires_at: self.expires_at,
@@ -198,6 +212,7 @@ impl ApiKeyBuilder {
             key_hash,
             tenant_id: self.tenant_id,
             roles: self.roles,
+            purposes: self.purposes,
             enabled: true,
             created_at: Utc::now(),
             expires_at: self.expires_at,

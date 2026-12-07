@@ -1,6 +1,6 @@
 +++
 title = "Authorization"
-description = "Cedar policies over a resource hierarchy: path-scoped grants, tenant isolation, row filters and column masks."
+description = "Cedar policies over a resource hierarchy: path-scoped grants, tenant isolation, row filters, column masks by name or by field label, and the purpose a request is made for."
 weight = 4
 +++
 ## Overview
@@ -71,7 +71,8 @@ namespace Rustberg {
 
   entity Tenant { tenant: String };
   entity Namespace in [Namespace, Tenant] { tenant: String };
-  entity Table in [Namespace] { tenant: String };
+  // A table's object labels are its tags: `resource.hasTag("k")`.
+  entity Table in [Namespace] { tenant: String } tags String;
   entity View in [Namespace] { tenant: String };
 
   // The tenant's policy set: read with Read, changed with Manage. Policy is a
@@ -82,7 +83,7 @@ namespace Rustberg {
     appliesTo {
       principal: [User, ApiKey],
       resource: [Tenant, Namespace, Table, View, PolicySet],
-      context: { utc_hour: Long, source_ip?: ipaddr }
+      context: { utc_hour: Long, source_ip?: ipaddr, purpose?: String }
     };
 }
 ```
@@ -116,6 +117,7 @@ can rename its own tables.
 |-----------|------|-------|
 | `utc_hour` | `Long` | Hour of day, 0–23, **always UTC** |
 | `source_ip` | `ipaddr` | Address the request came from. **Optional** — see below |
+| `purpose` | `String` | Why the caller reads, as its credential attests. **Optional** — see [Purpose](#purpose) |
 
 `utc_hour` is UTC, so a policy's meaning does not change with region or daylight
 saving.
@@ -153,6 +155,51 @@ forbid(
 > balancer, list its subnet in `[server] trusted_proxies`; the forwarding chain
 > is then walked from the right, so a client cannot prepend an address of its
 > own choosing. See [Trusted proxies](@/docs/authentication.md#trusted-proxies).
+
+### Purpose
+
+A purpose says **why** a caller reads, so a policy can decide by intent as well
+as identity. It comes from the credential, never from the caller alone:
+
+- a token's `purpose` claim (a string or a list; renamed with `purpose_claim`);
+- an API key's `purposes = [...]`.
+
+A credential with one purpose acts for it. A credential with several names one
+per request in the `Rustberg-Purpose` header; without it the request is `403`,
+because acting for none would slip past every policy that tests one. A header
+naming a purpose the credential does not carry is `403`. The purpose is written
+into every audit record.
+
+A model-training job may read only tables labelled for training:
+
+```cedar
+forbid(principal, action == Rustberg::Action::"Read", resource is Rustberg::Table)
+  when { context has purpose && context.purpose == "model-training" }
+  unless { resource.hasTag("training") && resource.getTag("training") == "allowed" };
+```
+
+`resource.hasTag` reads the table's [labels](#labels). A purpose is 1–64
+characters of `a–z`, `0–9`, `.`, `_`, `-`.
+
+---
+
+## Labels
+
+A table carries **labels**: flat key-value pairs on the table, and per field by
+**field id**. They are the REST spec's `labels`, served on every `loadTable`,
+and they are how a classification reaches policy without a policy per table.
+
+| Labels on | Policy reads them as | Example |
+|---|---|---|
+| The table (`object-labels`) | Cedar **tags** on `Rustberg::Table` | `resource.hasTag("training")` |
+| A field (`fields`) | The fields a `@mask_label` withholds | `@mask_label("classification=pii")` |
+
+Set them when the table is created — `labels` on `createTable`, with the field
+ids the request schema uses — or later with
+[`PUT …/labels`](@/docs/api.md#labels). A label write is `Manage` on the table —
+labels decide what is masked, so a writer cannot declassify a column — audited,
+and moves the `loadTable` ETag. Labels are not table metadata and are
+not forwarded to a mount.
 
 ---
 
@@ -365,8 +412,25 @@ current name.
 The table's **schema history** tells the two cases apart.
 
 **Renaming a masked column breaks reads of that table until the policy is
-updated.** Change the annotation in the same commit as the rename, or address
-the column by field id.
+updated.** Change the annotation in the same commit as the rename, or mask by
+label.
+
+### Masking by label
+
+`@mask_label` withholds every field carrying a label: `key=value`, or `key` for
+any value, comma-separated. One policy covers every table, and a rename cannot
+escape it, because labels are on field ids:
+
+```cedar
+@mask_label("classification=pii")
+permit(principal in Rustberg::Group::"analysts",
+       action == Rustberg::Action::"Read",
+       resource in Rustberg::Tenant::"acme");
+```
+
+A table with no `pii` field is unrestricted for this permit — it keeps its
+credentials. `@column_mask` and `@mask_label` are one restriction: a permit
+carrying either masks, and both may sit on one permit.
 
 ### How they compose
 
@@ -375,7 +439,7 @@ A caller receives the **union of what the matching permits allow**:
 | Annotation | Composition | Why |
 |------------|-------------|-----|
 | `@row_filter` | **OR** | Each permit grants rows; the caller sees all of them |
-| `@column_mask` | **AND** (intersection) | A column is withheld only if *every* matching permit withholds it |
+| `@column_mask`, `@mask_label` | **AND** (intersection, by field id) | A field is withheld only if *every* matching permit withholds it — by name or by label |
 
 If one permit masks `ssn` and another does not, the second **grants** `ssn`, so
 it is not masked.

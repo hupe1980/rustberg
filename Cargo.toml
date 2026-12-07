@@ -1,6 +1,6 @@
 [package]
 name = "rustberg"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "A policy-first Apache Iceberg REST catalog: Cedar authorization on every request, scoped storage access, and an audit trail — in a single binary or as a library"
@@ -244,6 +244,8 @@ google-cloud-auth = { version = "1.15", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 
 [dev-dependencies]
+# Generates the published audit-record JSON Schema from the type, in a test.
+schemars = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util", "macros"] }
 http = "1.1"

@@ -14,7 +14,7 @@ rule that decided it. Cedar policy on every request; one Rust binary.
 [API reference](https://hupe1980.github.io/rustberg/docs/api/) ·
 [Security](https://hupe1980.github.io/rustberg/docs/security/)
 
-<img src="https://img.shields.io/badge/tests-1207%20%2B%2095%20console%20%2B%2072%20client-brightgreen" alt="1207 Rust tests, 95 console tests, 72 client conformance tests">
+<img src="https://img.shields.io/badge/tests-1239%20%2B%2099%20console%20%2B%2073%20client-brightgreen" alt="1239 Rust tests, 99 console tests, 73 client conformance tests">
 <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden">
 <img src="https://img.shields.io/badge/binary-~24%20MB-blue" alt="~24 MB binary">
 <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="Apache-2.0 OR MIT">
@@ -153,6 +153,9 @@ cargo build --release --all-features
 - **Row filters and column masks, enforced.** A restricted table gets no broad
   credential: it is planned server-side and handed pre-signed URLs for exactly
   the files its filter selects. The spec's `read-restrictions` are published too.
+- **Mask by classification.** Label fields `classification=pii` at creation and
+  `@mask_label("classification=pii")` follows them through any rename. Table
+  labels are Cedar tags; a credential's attested **purpose** is `context.purpose`.
 - **Listings filter, they do not deny.** What you cannot see is `404`, never `403`.
 - **Storage access only narrows.** Vended credentials scoped to one table (STS,
   GCS access boundaries, Azure user-delegation SAS), or remote signing, where the
@@ -161,8 +164,11 @@ cargo build --release --all-features
   `<warehouse>/<namespace>/<name>`, so the storage boundary is the policy boundary.
 - **Identity from your provider.** OIDC with discovered keys (RS256, ES256,
   EdDSA); API keys are configuration, named in policy as `ApiKey::"<name>"`.
-- **An audit trail that names the rule.** Every decision records the policy and
-  policy-set version behind it; if the sink fails, mutations fail with it.
+- **An audit trail that names the rule.** Every decision records the policy,
+  policy-set version and purpose behind it, against a published JSON Schema; if
+  the sink fails, mutations fail with it.
+- **Events, not polling.** A CloudEvent on every table change, for a maintenance
+  daemon to react to.
 - **A console that shows what you may see**, built in at `/ui`.
 - **Federation, a binary or a crate.** Mount other catalogs under one endpoint,
   or embed the same operations in-process behind the same guard.
@@ -237,7 +243,8 @@ Each is declined with a status code, never a silent partial success.
 - **Asynchronous and incremental scan planning**: plans are answered inline; an
   incremental scan is `501`.
 - **Table maintenance** (compaction, orphan cleanup): a data-path job for an
-  external system. Snapshot expiry and purge-on-drop work.
+  external system, which `[events]` notifies. Snapshot expiry and purge-on-drop
+  work.
 - **Glue, Hive Metastore and S3 Tables mounts**; **SQL UDFs**.
 - **Token issuance**: that belongs to your identity provider.
 

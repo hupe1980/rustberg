@@ -1,5 +1,27 @@
 +++
 title = "Rustberg — a policy-first Apache Iceberg REST catalog"
-description = "An Apache Iceberg REST catalog with Cedar policy on every request. Embedded redb or Postgres, storage access scoped to what policy allows, a real audit trail, and read-only mounts over the catalogs you already run — in a single Rust binary, or as an embeddable crate."
+description = "An Apache Iceberg REST catalog with Cedar policy on every request: row filters and column masks enforced through server-side planning, masks driven by field labels, storage access scoped to what policy allows, and an audit trail with a published schema. Embedded redb or Postgres, in one Rust binary or an embeddable crate."
 template = "index.html"
+
+[extra]
+# Rendered as the visible FAQ and as FAQPage structured data, from this one list.
+[[extra.faq]]
+q = "What is Rustberg?"
+a = "An Apache Iceberg REST catalog written in Rust that authorizes every request with Cedar policy. It stores tables in an embedded redb file or in Postgres, and works with PyIceberg, Spark, Trino and DuckDB."
+
+[[extra.faq]]
+q = "How does Rustberg enforce row filters and column masks?"
+a = "A restricted reader gets no storage credential. Rustberg plans the scan itself and hands back pre-signed URLs for only the files the row filter selects, and the Rustberg-Enforcement header says whether that holds against any engine or only one that applies the published read-restrictions."
+
+[[extra.faq]]
+q = "Can a column mask follow a classification instead of a column name?"
+a = "Yes. Label a field classification=pii when the table is created, and a policy annotated @mask_label(\"classification=pii\") masks it — through any later rename, because labels are kept by field id."
+
+[[extra.faq]]
+q = "How is Rustberg different from Apache Polaris, Lakekeeper or Unity Catalog?"
+a = "It is policy-first: Cedar decides every request, restrictions are enforced through server-side planning rather than only advertised, and each response grades how strongly they hold. It can also mount those catalogs read-only behind the same policy."
+
+[[extra.faq]]
+q = "Does Rustberg need a database or other services?"
+a = "No. The single binary runs with an embedded catalog file. Postgres is for running several replicas."
 +++

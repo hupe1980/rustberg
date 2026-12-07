@@ -794,7 +794,7 @@ mod alignment_tests {
         let metadata = metadata(Some("region"));
         let obligations = crate::auth::Obligations {
             row_filters: vec![json!({ "type": "eq", "term": "region", "value": "EU" })],
-            column_masks: ["email".to_string()].into(),
+            column_masks: vec![crate::auth::Mask::columns(["email".to_string()])],
         };
 
         assert_eq!(

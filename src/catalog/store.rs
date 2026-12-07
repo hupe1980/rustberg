@@ -34,6 +34,8 @@
 //! [`TableMetadata`]: iceberg::spec::TableMetadata
 
 use std::collections::HashMap;
+
+use crate::labels::Labels;
 use std::fmt::Debug;
 
 /// Joins namespace levels inside a stored key, and separates a namespace from a
@@ -302,6 +304,14 @@ impl StorageHealthStatus {
     }
 }
 
+/// What a store that keeps no labels answers a label write with.
+fn labels_unsupported() -> iceberg::Error {
+    iceberg::Error::new(
+        iceberg::ErrorKind::FeatureUnsupported,
+        "Labels are kept by this catalog's own backends; this mount does not store them.",
+    )
+}
+
 /// The catalog Rustberg serves: namespaces, tables, views, and commits.
 ///
 /// Errors are [`iceberg::Error`], because its `ErrorKind` already names exactly
@@ -380,6 +390,33 @@ pub trait CatalogStore: Debug + Send + Sync {
 
     /// Loads a table's current metadata.
     async fn load_table(&self, table: &TableIdent) -> Result<Table>;
+
+    /// Creates a table carrying `labels`, keyed by the ids the created schema
+    /// will have, in one write: a table is never readable unlabelled.
+    ///
+    /// The default serves only an empty set — a store that cannot keep labels
+    /// refuses them rather than dropping a classification a policy relies on.
+    async fn create_labelled_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+        labels: Labels,
+    ) -> Result<Table> {
+        if labels.is_empty() {
+            return self.create_table(namespace, creation).await;
+        }
+        Err(labels_unsupported())
+    }
+
+    /// The labels stored for `table`; empty when it has none or does not exist.
+    async fn table_labels(&self, _table: &TableIdent) -> Result<Labels> {
+        Ok(Labels::default())
+    }
+
+    /// Replaces the labels stored for `table`. Not a metadata commit.
+    async fn set_table_labels(&self, _table: &TableIdent, _labels: Labels) -> Result<()> {
+        Err(labels_unsupported())
+    }
 
     /// The table's current metadata *pointer*, without reading the file.
     ///

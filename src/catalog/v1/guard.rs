@@ -40,13 +40,14 @@
 //! The extra decision costs one more Cedar evaluation on the failure path only,
 //! and evaluation is microseconds against an in-memory entity set.
 
-use iceberg::NamespaceIdent;
+use iceberg::{NamespaceIdent, TableIdent};
 
 use super::ownership::owner_of;
 use crate::app::AppState;
 use crate::auth::{Action, AuthzContext, AuthzDecision, Obligations, Principal, RequestContext};
 use crate::auth::{Resource, ResourceType};
 use crate::error::{AppError, Result};
+use crate::labels::Labels;
 
 /// What a request is aimed at, for building the resource and the not-found error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +90,12 @@ impl<'a> Target<'a> {
 pub struct Authorized {
     /// Tenant that owns the namespace, as recorded in its properties.
     pub owner: String,
-    /// Restrictions the matching policies attached to the grant.
+    /// Restrictions the matching policies attached to the grant, with every
+    /// `@mask_label` already resolved against [`labels`](Self::labels).
     pub obligations: Obligations,
+    /// The table's labels, read once for the decision and reused by the
+    /// response. Empty for anything but an existing table.
+    pub labels: Labels,
     /// The context the decision was made from, reusable for a follow-up question.
     ///
     /// Handlers use this to ask a *second* question without rebuilding the entity
@@ -123,7 +128,9 @@ impl Authorized {
             self.context.resource.clone(),
             self.context.action.clone(),
         );
-        state.authorizer.decide(&context).await
+        let mut outcome = state.authorizer.decide(&context).await;
+        outcome.obligations.settle_labels(&self.labels);
+        outcome
     }
 
     /// Who the caller is.
@@ -200,14 +207,29 @@ pub async fn authorize(
         None => return Err(target.not_found(namespace)),
     };
 
+    // Read before the decision, because policy reads them: object labels are
+    // the table's Cedar tags, and field labels resolve `@mask_label`.
+    let labels = match target {
+        Target::Table(name) => {
+            state
+                .catalog
+                .table_labels(&TableIdent::new(namespace.clone(), name.to_string()))
+                .await?
+        }
+        _ => Labels::default(),
+    };
+
     let context = AuthzContext::new(
         principal.clone(),
-        target.resource(&owner, namespace),
+        target
+            .resource(&owner, namespace)
+            .with_tags(labels.object_labels.clone()),
         action.clone(),
     )
     .with_request(request.clone());
 
-    let outcome = state.authorizer.decide(&context).await;
+    let mut outcome = state.authorizer.decide(&context).await;
+    outcome.obligations.settle_labels(&labels);
     let allowed = outcome.is_allowed();
 
     record_decision(state, &context, &outcome)?;
@@ -260,6 +282,7 @@ pub async fn authorize(
     Ok(Authorized {
         owner,
         obligations: outcome.obligations,
+        labels,
         context,
     })
 }
@@ -308,6 +331,8 @@ pub(super) fn record_decision(
     // How the request said it got here. Recorded, never consulted: see
     // `RequestContext::referenced_by`.
     .with_referenced_by(&context.request.referenced_by)
+    .with_purpose(context.request.purpose.as_deref())
+    .with_user_agent(context.request.user_agent.as_deref())
     // Which rule decided, and which policy set it came from. Without these the
     // record says what happened but never why, which is the half an operator
     // actually needs.

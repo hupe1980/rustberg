@@ -231,6 +231,8 @@ pub struct AppState {
     pub metrics: Arc<MetricsRegistry>,
     /// Where authorization decisions are recorded.
     pub auditor: Arc<crate::auth::Auditor>,
+    /// Where table-change CloudEvents go, when configured.
+    pub events: Option<crate::events::Events>,
     /// Fallback warehouse, for a namespace whose catalog declares none.
     ///
     /// **Prefer [`warehouse_for`](Self::warehouse_for).** Under federation this
@@ -695,6 +697,8 @@ pub struct AppBuilder {
     api_keys: Vec<crate::auth::ApiKey>,
     /// Where authorization decisions are recorded.
     auditor: Option<Arc<crate::auth::Auditor>>,
+    /// Where table-change CloudEvents go.
+    events: Option<crate::events::Events>,
     /// The identity provider's token endpoint, advertised to clients.
     oauth2_server_uri: Option<String>,
     /// Credential vending, from the `[credentials]` config section.
@@ -898,6 +902,12 @@ impl AppBuilder {
     /// through its own pipeline. The binary configures a real sink.
     pub fn with_auditor(mut self, auditor: Arc<crate::auth::Auditor>) -> Self {
         self.auditor = Some(auditor);
+        self
+    }
+
+    /// Sends a CloudEvent for every table change to `events`.
+    pub fn with_events(mut self, events: crate::events::Events) -> Self {
+        self.events = Some(events);
         self
     }
 
@@ -1535,6 +1545,7 @@ impl AppBuilder {
             auditor: self
                 .auditor
                 .unwrap_or_else(|| Arc::new(crate::auth::Auditor::disabled())),
+            events: self.events,
             default_warehouse: DefaultWarehouse::new(warehouse_location),
             location_scope: self.location_scope,
             default_tenant_id,

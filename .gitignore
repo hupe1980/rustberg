@@ -23,3 +23,6 @@ concepts/
 .claude/
 
 .DS_Store
+
+# Upstream bug reports and feature requests, kept until filed or fixed.
+FEEDBACK_*.md

@@ -40,6 +40,10 @@ const orders = {
     "default-spec-id": 0,
     properties: { owner: "sales-eng" },
   },
+  labels: {
+    "object-labels": { owner: "sales-eng" },
+    fields: [{ "field-id": 3, labels: { classification: "pii" } }],
+  },
   "read-restrictions": {
     "required-row-filter": { type: "eq", term: "region", value: "EU" },
     "required-column-projections": [{ action: "mask", "field-id": 3 }],
@@ -54,6 +58,10 @@ const puts: unknown[] = [];
 function route(method: string, path: string, body?: string, signedIn = true): [number, unknown] {
   if (!signedIn) return [401, { error: { message: "Sign in first.", type: "NotAuthorized", code: 401 } }];
   if (path === "/auth/context") return [200, who];
+  if (method === "PUT" && path === "/management/v1/namespaces/sales/tables/orders/labels") {
+    puts.push(JSON.parse(body ?? "{}"));
+    return [200, JSON.parse(body ?? "{}")];
+  }
   if (path === "/v1/namespaces") return [200, { namespaces: [["sales"]] }];
   if (path.startsWith("/v1/namespaces?parent=")) return [200, { namespaces: [] }];
   if (path === "/v1/namespaces/sales/tables") return [200, { identifiers: [{ namespace: ["sales"], name: "orders" }] }];
@@ -215,6 +223,30 @@ describe("accessibility (axe, every place and sheet)", () => {
     await click(/Go to/);
     expect(document.querySelector('[role="combobox"]')).not.toBeNull();
     expect(await violations()).toEqual([]);
+  });
+});
+
+describe("labels", () => {
+  it("shows each field's labels, edits them in place, and sends the spec's shape", async () => {
+    await start(identity("alice", ["admin"]));
+    await open("#/catalog/table/sales/orders");
+    expect(document.body.textContent).toContain("classification=pii");
+
+    await click(/Edit labels/);
+    const region = document.querySelector<HTMLInputElement>('input[aria-label="Labels on region"]')!;
+    region.value = "classification=internal";
+    region.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(await violations()).toEqual([]);
+    await click(/Save labels/);
+
+    expect(puts.at(-1)).toEqual({
+      "object-labels": { owner: "sales-eng" },
+      fields: [
+        { "field-id": 2, labels: { classification: "internal" } },
+        { "field-id": 3, labels: { classification: "pii" } },
+      ],
+    });
+    expect(document.body.textContent).toContain("classification=internal");
   });
 });
 

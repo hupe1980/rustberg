@@ -105,10 +105,16 @@ export type ReadRestrictions = {
   "required-column-projections"?: { action: string; "field-id": number }[];
   "required-row-filter"?: unknown;
 };
+/** The REST spec's `Labels`: on the table, and per field by id. */
+export type Labels = {
+  "object-labels"?: Record<string, string>;
+  fields?: { "field-id": number; labels: Record<string, string> }[];
+};
 export type LoadTable = {
   "metadata-location"?: string;
   metadata: TableMetadata;
   config?: Record<string, string>;
+  labels?: Labels;
   "read-restrictions"?: ReadRestrictions;
 };
 export type ViewVersion = {
@@ -174,6 +180,10 @@ export async function loadTableGraded(ns: string[], name: string): Promise<{ tab
   const { data, headers } = await call<LoadTable>("GET", `/v1/namespaces/${nsPath(ns)}/tables/${encodeURIComponent(name)}`);
   return { table: data, grade: parseGrade(headers.get("rustberg-enforcement")) };
 }
+
+/** Replaces a table's labels; the server checks `Manage` and the field ids. */
+export const putLabels = async (ns: string[], name: string, labels: Labels) =>
+  (await call<Labels>("PUT", `/management/v1/namespaces/${nsPath(ns)}/tables/${encodeURIComponent(name)}/labels`, labels)).data;
 
 /** Who a preview is about. Always in the signed-in person's own tenant. */
 export type Subject = { id: string; kind: "user" | "api_key"; roles: string[] };

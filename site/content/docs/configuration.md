@@ -319,6 +319,25 @@ fail_closed = true
 Every authorization decision is one JSON object per line. See
 [security](@/docs/security.md#audit).
 
+### Events
+
+A [CloudEvent](https://cloudevents.io) on every table change — create, commit,
+register, rename, drop — so a maintenance daemon reacts instead of polling:
+
+```toml
+[events]
+url       = "http://bergman:9090/events?catalog=lake"
+token_env = "RUSTBERG_EVENTS_TOKEN"   # optional; sent as a Bearer token
+source    = "rustberg"                # the CloudEvents `source`
+```
+
+Structured mode, shaped like Lakekeeper's: `type` is `createTable`,
+`updateTable`, `registerTable`, `renameTable` or `dropTable`; the table is in
+`namespace` (levels joined by U+001F) and `name`; `tenant` names the owner;
+`data` carries the new `metadata-location`. Delivery is **at most once** and
+never delays a commit: a full queue or a failed post drops the event. Keep a
+schedule beside it.
+
 ### Credentials
 
 Storage credential vending. Omitted (the default): nothing is vended and engines

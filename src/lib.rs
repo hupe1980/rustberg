@@ -11,6 +11,8 @@ pub mod catalog;
 pub mod config;
 pub mod credentials;
 pub mod error;
+pub mod events;
+pub mod labels;
 pub mod location;
 pub mod management;
 pub mod names;

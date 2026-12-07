@@ -8,6 +8,7 @@
 
 pub mod explain;
 pub mod impact;
+mod labels;
 mod policies;
 
 use axum::Router;
@@ -36,6 +37,10 @@ pub fn create_routes(app_state: AppState) -> Router {
         .route(
             "/v1/namespaces/{namespace}/tables/{table}/access",
             get(impact::access),
+        )
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}/labels",
+            get(labels::get_labels).put(labels::put_labels),
         )
         .with_state(app_state)
 }

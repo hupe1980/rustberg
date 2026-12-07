@@ -53,6 +53,8 @@ use iceberg::{
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
+use crate::labels::Labels;
+
 use super::store::{CatalogStore, Entry, PART_SEPARATOR, Page, PageRequest, StorageHealthStatus};
 
 /// The catalog schema this binary knows how to read.
@@ -63,7 +65,7 @@ use super::store::{CatalogStore, Entry, PART_SEPARATOR, Page, PageRequest, Stora
 /// by a different build is refused with a sentence naming both versions, rather
 /// than served with relations that are silently not there. See
 /// [`PostgresCatalog::reject_a_schema_this_build_does_not_know`].
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// Maximum attempts for a commit losing its compare-and-swap.
 const COMMIT_MAX_RETRIES: u32 = 10;
@@ -225,6 +227,9 @@ impl PostgresCatalog {
                  name                       TEXT COLLATE \"C\" NOT NULL,
                  metadata_location          TEXT NOT NULL,
                  previous_metadata_location TEXT,
+                 -- Classification beside the pointer, never in the metadata.
+                 -- Commits update the pointer columns only, so they keep it.
+                 labels                     JSONB NOT NULL DEFAULT '{}'::jsonb,
                  PRIMARY KEY (namespace, name),
                  FOREIGN KEY (namespace, name)
                      REFERENCES rustberg_object_names (namespace, name)
@@ -928,6 +933,16 @@ impl CatalogStore for PostgresCatalog {
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
+        self.create_labelled_table(namespace, creation, Labels::default())
+            .await
+    }
+
+    async fn create_labelled_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+        labels: Labels,
+    ) -> Result<Table> {
         // Not checked here: the foreign key on `rustberg_tables.namespace` is
         // what decides, so a namespace dropped concurrently loses the race
         // instead of falling through a check-then-act window.
@@ -969,12 +984,13 @@ impl CatalogStore for PostgresCatalog {
         }
 
         sqlx::query(
-            "INSERT INTO rustberg_tables (namespace, name, metadata_location)
-             VALUES ($1, $2, $3)",
+            "INSERT INTO rustberg_tables (namespace, name, metadata_location, labels)
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(&namespace_key)
         .bind(ident.name())
         .bind(&metadata_location)
+        .bind(sqlx::types::Json(&labels))
         .execute(&mut *tx)
         .await
         .map_err(sql_err)?;
@@ -1051,6 +1067,33 @@ impl CatalogStore for PostgresCatalog {
 
     async fn metadata_pointer(&self, table: &TableIdent) -> Result<Option<String>> {
         self.table_pointer(table).await
+    }
+
+    async fn table_labels(&self, table: &TableIdent) -> Result<Labels> {
+        let row: Option<(sqlx::types::Json<Labels>,)> =
+            sqlx::query_as("SELECT labels FROM rustberg_tables WHERE namespace = $1 AND name = $2")
+                .bind(Self::namespace_key(&table.namespace))
+                .bind(table.name())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(sql_err)?;
+        Ok(row.map(|(labels,)| labels.0).unwrap_or_default())
+    }
+
+    async fn set_table_labels(&self, table: &TableIdent, labels: Labels) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE rustberg_tables SET labels = $3 WHERE namespace = $1 AND name = $2",
+        )
+        .bind(Self::namespace_key(&table.namespace))
+        .bind(table.name())
+        .bind(sqlx::types::Json(&labels))
+        .execute(&self.pool)
+        .await
+        .map_err(sql_err)?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::new(ErrorKind::TableNotFound, format!("{table}")));
+        }
+        Ok(())
     }
 
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {

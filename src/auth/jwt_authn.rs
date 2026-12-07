@@ -257,6 +257,10 @@ pub struct JwtConfig {
     /// Claim name for roles (default: "roles")
     pub roles_claim: String,
 
+    /// Claim name for the purposes the token attests (default: "purpose"). A
+    /// string or a list; absent means the token states no purpose.
+    pub purpose_claim: String,
+
     /// JWKS cache TTL (default: 1 hour)
     pub jwks_cache_ttl: Duration,
 
@@ -280,6 +284,7 @@ impl Default for JwtConfig {
             default_tenant_id: "default".to_string(),
             tenant_claim: "tenant_id".to_string(),
             roles_claim: "roles".to_string(),
+            purpose_claim: "purpose".to_string(),
             jwks_cache_ttl: Duration::from_secs(3600),
             allowed_algorithms: vec![Algorithm::RS256, Algorithm::ES256, Algorithm::EdDSA],
         }
@@ -759,6 +764,14 @@ impl JwtAuthenticator {
             AuthMethod::Bearer,
         )
         .with_roles(roles)
+        // An unusable purpose is dropped, like a role: the caller cannot fix
+        // the claim, and a purpose no policy can name grants nothing.
+        .with_purposes(
+            claims
+                .strings_at(&self.config.purpose_claim)
+                .into_iter()
+                .filter(|p| crate::names::validate_purpose(p).is_ok()),
+        )
         .build())
     }
 

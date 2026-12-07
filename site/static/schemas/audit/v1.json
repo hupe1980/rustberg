@@ -1,0 +1,276 @@
+{
+  "$id": "https://hupe1980.github.io/rustberg/schemas/audit/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rustberg audit record",
+  "description": "One line of the audit trail.\n\nSerialises to a single JSON object; the sink writes one per line.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "The record format's version. A consumer that sees a version it does not\nknow can stop, rather than read a renamed field as an absent one.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "event_id": {
+      "description": "Unique event identifier. UUIDv7, so records sort by time.",
+      "type": "string"
+    },
+    "timestamp_ms": {
+      "description": "Timestamp in milliseconds since the Unix epoch.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "timestamp": {
+      "description": "The same instant, RFC 3339.",
+      "type": "string"
+    },
+    "category": {
+      "description": "Which subsystem produced this.",
+      "$ref": "#/$defs/AuditCategory"
+    },
+    "action": {
+      "description": "What happened.",
+      "$ref": "#/$defs/AuditAction"
+    },
+    "outcome": {
+      "description": "How it turned out.",
+      "$ref": "#/$defs/AuditOutcome"
+    },
+    "severity": {
+      "description": "How loudly it reads.",
+      "$ref": "#/$defs/AuditSeverity"
+    },
+    "operation": {
+      "description": "What was being done, in the vocabulary of the subsystem that recorded it.\n\nThe Cedar action on a decision (`Read`, `Update`, …), whether a vended\ncredential could write, whether a signed request read or wrote. A\nfirst-class field rather than a `details` entry, because it is half of\nwhat every query against this trail filters on — the other half being\n[`resource_id`](Self::resource_id).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "principal_id": {
+      "description": "Principal the request authenticated as.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "principal_type": {
+      "description": "What kind of principal that is (`api_key`, `user`, …): a key and a token subject may share a name and\nare still two principals.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tenant_id": {
+      "description": "Tenant the principal belongs to.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "client_ip": {
+      "description": "Address the request came from, as resolved by [`crate::remote_ip`].\n\nAbsent when it could not be resolved, which is not the same as absent\nbecause nobody looked: a hop that cannot be read makes the address\nunknown, and inventing one would put a fiction in the trail.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "request_id": {
+      "description": "The `X-Request-Id` echoed to the client, so a record joins to an\napplication log line.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "client_request_id": {
+      "description": "The `x-request-id` the client sent, when it sent one. Kept beside the\nserver's own id, never in place of it: a caller choosing the correlation\nkey could make its records collide with somebody else's.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "enforcement": {
+      "description": "How strongly the restriction behind a grant held: `none`,\n`architectural` or `cooperative`, with the reasons in `details`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "resource_type": {
+      "description": "What kind of thing was acted on.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "resource_id": {
+      "description": "Which one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "matched_policies": {
+      "description": "Policies that produced this decision.\n\nA first-class field rather than a `details` entry, because it is the one\nan operator greps for: \"which rule allowed this?\" is the question an\naudit trail exists to answer, and free-form details are neither stable\nnor documented.\n\nOn a permit these are the permits that matched. On a denial they are the\nforbids that matched — and **empty on a denial means deny-by-default**:\nnothing forbade the request and nothing permitted it. That is a\ndifferent situation to debug from an explicit `forbid`, so the record\nmakes it visible rather than collapsing both into \"denied\".",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "policy_set_version": {
+      "description": "Identifier of the policy set in force when this decision was made.\n\nContent-derived, so two records sharing it were evaluated against\nbyte-identical rules — including across replicas. A record whose version\ndiffers from today's was decided under policies that have since changed,\nwhich is exactly what makes an old decision reproducible.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "referenced_by": {
+      "description": "Views this request said it arrived through, outermost first.\n\nFrom the `referenced-by` parameter, and a **claim by the caller** rather\nthan anything this server resolved — no grant ever followed from it. It\nis a first-class field for the reason\n[`matched_policies`](Self::matched_policies) is: *\"why did this principal\nload `payroll`\"* is a question the trail is kept to answer, and it has a\ndifferent answer when the chain says the load came through\n`finance/summary`.\n\nEmpty both when the client sent no chain and when it sent one this server\nwould not repeat — a `details` entry names the second case, so the two are\ndistinguishable.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "user_agent": {
+      "description": "The `User-Agent` the client sent, verbatim and cut at 512 bytes: which\nengines actually call this catalog. **A claim**, like\n[`referenced_by`](Self::referenced_by) — the REST spec says a server\nmust not authorize on it, and no policy can read it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "purpose": {
+      "description": "Why the caller read: the purpose its credential attests, as policy saw it\nin `context.purpose`. Absent when the credential states none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "details": {
+      "description": "Anything else the recording site wanted to carry.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "error": {
+      "description": "Why it failed, when the outcome is not a policy decision.\n\nNever a provider's own message: those name roles, endpoints and account\nidentifiers. The recording site logs the detail where reading it needs\naccess to the host, and puts a sentence here.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "event_id",
+    "timestamp_ms",
+    "timestamp",
+    "category",
+    "action",
+    "outcome",
+    "severity"
+  ],
+  "$defs": {
+    "AuditCategory": {
+      "description": "Which subsystem produced a record.\n\nCoarse on purpose: it exists so a pipeline can route or retain the four\nstreams differently, not to classify events finely. [`AuditAction`] is the\nfield that says what happened.",
+      "oneOf": [
+        {
+          "description": "A caller presented a credential.",
+          "type": "string",
+          "const": "authentication"
+        },
+        {
+          "description": "A policy decision was made about a resource.",
+          "type": "string",
+          "const": "authorization"
+        },
+        {
+          "description": "Access to the object store was handed out, or withheld.",
+          "type": "string",
+          "const": "storage_access"
+        },
+        {
+          "description": "Something the server did that was not a request.",
+          "type": "string",
+          "const": "system"
+        }
+      ]
+    },
+    "AuditAction": {
+      "description": "What happened.\n\nOne variant per event this server actually emits. See the module docs for\nwhy the list is closed.",
+      "oneOf": [
+        {
+          "description": "A credential was presented and accepted, or rejected.",
+          "type": "string",
+          "const": "authenticate"
+        },
+        {
+          "description": "A policy decision was made. [`AuditEvent::operation`] names the action.",
+          "type": "string",
+          "const": "decision"
+        },
+        {
+          "description": "A storage credential was vended, withheld, or could not be obtained.",
+          "type": "string",
+          "const": "vend_credentials"
+        },
+        {
+          "description": "A storage request was signed, or refused.",
+          "type": "string",
+          "const": "sign_request"
+        },
+        {
+          "description": "A request was refused by a rate limit.",
+          "type": "string",
+          "const": "rate_limit"
+        }
+      ]
+    },
+    "AuditOutcome": {
+      "description": "How the audited event turned out.",
+      "oneOf": [
+        {
+          "description": "It was permitted, and it worked.",
+          "type": "string",
+          "const": "success"
+        },
+        {
+          "description": "Policy permitted it, and it failed anyway — a credential exchange that\nthe cloud provider refused, for instance. Distinct from `Denied`,\nbecause one is a policy question and the other is an outage.",
+          "type": "string",
+          "const": "failure"
+        },
+        {
+          "description": "Policy refused it.",
+          "type": "string",
+          "const": "denied"
+        },
+        {
+          "description": "A rate limit refused it.",
+          "type": "string",
+          "const": "rate_limited"
+        }
+      ]
+    },
+    "AuditSeverity": {
+      "description": "How loudly a record should read.\n\nDerived from the outcome rather than chosen, so two records describing the\nsame kind of event never disagree about how serious it is.",
+      "oneOf": [
+        {
+          "description": "Something permitted happened.",
+          "type": "string",
+          "const": "info"
+        },
+        {
+          "description": "Something was refused.",
+          "type": "string",
+          "const": "warning"
+        },
+        {
+          "description": "Something broke.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    }
+  }
+}

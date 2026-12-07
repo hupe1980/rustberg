@@ -49,7 +49,7 @@ pub use jwt_authn::{JwtAuthenticator, JwtConfig};
 // Re-export authorization
 pub use authz::{
     Action, AllowAllAuthorizer, Authorizer, AuthzContext, AuthzDecision, AuthzOutcome,
-    DenyAllAuthorizer, Obligations, RequestContext, Resource, ResourceType,
+    DenyAllAuthorizer, Mask, Obligations, RequestContext, Resource, ResourceType,
 };
 
 // Re-export audit logging

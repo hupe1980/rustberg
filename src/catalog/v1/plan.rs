@@ -45,8 +45,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::spec::{
-    DataContentType, DataFile, Datum, ManifestStatus, Schema, Struct, StructType, TableMetadata,
-    Type,
+    DataContentType, DataFile, Datum, ManifestStatus, PrimitiveLiteral, Schema, Struct, StructType,
+    TableMetadata, Type,
 };
 use iceberg::table::Table;
 use serde::{Deserialize, Serialize};
@@ -266,13 +266,10 @@ async fn presign_planned_files(
         .clone()
         .unwrap_or_else(|| "us-east-1".to_string());
 
+    require_attachable_deletes(plan)?;
+
     let mut signed_count = 0;
-    for file in plan
-        .file_scan_tasks
-        .iter_mut()
-        .filter_map(|task| task.get_mut("data-file"))
-        .chain(plan.delete_files.iter_mut())
-    {
+    for file in planned_files_mut(plan) {
         let Some(path) = file.get("file-path").and_then(Value::as_str) else {
             continue;
         };
@@ -288,6 +285,66 @@ async fn presign_planned_files(
     }
 
     Ok(signed_count)
+}
+
+/// Every file a plan names: each task's data file, then the delete files.
+fn planned_files_mut(plan: &mut CompletedPlan) -> impl Iterator<Item = &mut Value> {
+    plan.file_scan_tasks
+        .iter_mut()
+        .filter_map(|task| task.get_mut("data-file"))
+        .chain(plan.delete_files.iter_mut())
+}
+
+/// The reserved field id of a position-delete file's `file_path` column.
+const POSITION_DELETE_FILE_PATH: i32 = 2_147_483_546;
+
+/// The data file every row of a delete file deletes from, when there is one.
+///
+/// The manifest's `referenced_data_file` when the writer set it — mandatory for a
+/// deletion vector. Otherwise a position delete's `file_path` bounds: lower equal
+/// to upper is a file-scoped delete, which is how a reader that predates the
+/// field recognises one. A partition-scoped delete has no such file.
+fn referenced_data_file(file: &DataFile) -> Option<String> {
+    if let Some(path) = file.referenced_data_file() {
+        return Some(path);
+    }
+    if file.content_type() != DataContentType::PositionDeletes {
+        return None;
+    }
+    let lower = file.lower_bounds().get(&POSITION_DELETE_FILE_PATH)?;
+    let upper = file.upper_bounds().get(&POSITION_DELETE_FILE_PATH)?;
+    match (lower.literal(), upper.literal()) {
+        (PrimitiveLiteral::String(lower), PrimitiveLiteral::String(upper)) if lower == upper => {
+            Some(lower.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Refuses a plan whose position deletes cannot survive pre-signing.
+///
+/// Pre-signing turns every `file-path` into a URL, but a position-delete file's
+/// rows name their data file by its original location. A reader matches the two
+/// through `referenced-data-file`, which keeps that location; a delete without
+/// one — partition-scoped, naming several files — matches nothing, and the rows
+/// it deletes come back. Refused, because a plan that returns deleted rows is a
+/// worse answer than none.
+fn require_attachable_deletes(plan: &CompletedPlan) -> Result<()> {
+    let unattachable = plan.delete_files.iter().any(|file| {
+        file.get("content").and_then(Value::as_str) == Some("position-deletes")
+            && file.get("referenced-data-file").is_none()
+    });
+    if unattachable {
+        return Err(AppError::NotSupported(
+            "This restricted table has partition-scoped position deletes: one delete file \
+             naming several data files. A pre-signed plan cannot keep those deletes matched \
+             to their rows, so it is refused rather than returning deleted rows. Rewrite the \
+             position deletes file-scoped (`write.delete.granularity=file`, then a \
+             rewrite-position-deletes run) and plan again."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The URL one planned file will be pre-signed at, with the two checks that have
@@ -708,53 +765,69 @@ pub(crate) fn masked_field_ids(
     metadata: &iceberg::spec::TableMetadata,
     obligations: &Obligations,
 ) -> Result<HashSet<i32>> {
-    let mut ids = HashSet::new();
-    if obligations.column_masks.is_empty() {
-        return Ok(ids);
-    }
-
-    let schema = metadata.current_schema();
-
+    let mut masked: Option<HashSet<i32>> = None;
     for mask in &obligations.column_masks {
+        let ids = mask_field_ids(metadata, mask)?;
+        masked = Some(match masked {
+            None => ids,
+            Some(acc) => acc.intersection(&ids).copied().collect(),
+        });
+    }
+    Ok(masked.unwrap_or_default())
+}
+
+/// The field-ids one permit's mask withholds on this table, nested fields
+/// included. Intersected across permits only after this expansion, so a permit
+/// masking the struct `user` and another masking `user.ssn` both withhold
+/// `user.ssn`.
+fn mask_field_ids(
+    metadata: &iceberg::spec::TableMetadata,
+    mask: &crate::auth::Mask,
+) -> Result<HashSet<i32>> {
+    let schema = metadata.current_schema();
+    let mut ids: HashSet<i32> = mask
+        .field_ids
+        .iter()
+        .copied()
+        .filter(|id| schema.field_by_id(*id).is_some())
+        .collect();
+
+    for column in &mask.columns {
         let Some(field) = schema
-            .field_by_name(mask)
-            .or_else(|| schema.field_by_name_case_insensitive(mask))
+            .field_by_name(column)
+            .or_else(|| schema.field_by_name_case_insensitive(column))
         else {
             // Not in the current schema. Was it ever?
             let once_had = metadata.schemas_iter().any(|past| {
-                past.field_by_name(mask).is_some()
-                    || past.field_by_name_case_insensitive(mask).is_some()
+                past.field_by_name(column).is_some()
+                    || past.field_by_name_case_insensitive(column).is_some()
             });
             if once_had {
                 return Err(AppError::Forbidden(format!(
-                    "Policy withholds the column '{mask}', which this table had and no \
+                    "Policy withholds the column '{column}', which this table had and no \
                      longer has — it was renamed or dropped. The mask now withholds \
                      nothing, so the request is refused rather than served with the \
-                     restriction quietly missing. Update the policy to the current name."
+                     restriction quietly missing. Update the policy to the current name, \
+                     or mask by label so a rename cannot escape it."
                 )));
             }
             // This table never had it, so the mask is about other tables and
             // there is nothing here to withhold.
             continue;
         };
-
         ids.insert(field.id);
     }
 
     // A mask on a struct covers everything under it, walked structurally rather
     // than inferred from the dotted path. Iceberg *renders* a nested field as
     // `user.address.zip`, but nothing forbids a top-level column literally named
-    // `user.address` — and a prefix test cannot tell the two apart. It errs
-    // towards over-masking here and towards *under*-publishing in
-    // [`super::restrictions`], where the same inference decided which projection
-    // is outermost, so the two together could drop a mask the policy asked for.
-    // The nesting is in the schema; there is no need to guess at it.
+    // `user.address` — and a prefix test cannot tell the two apart. The nesting
+    // is in the schema; there is no need to guess at it.
     let nested: Vec<i32> = ids
         .iter()
         .flat_map(|id| descendant_ids(schema, *id))
         .collect();
     ids.extend(nested);
-
     Ok(ids)
 }
 
@@ -1097,6 +1170,9 @@ fn content_file_json(
     {
         out.insert("equality-ids".to_string(), json!(equality_ids));
     }
+    if let Some(referenced) = referenced_data_file(file) {
+        out.insert("referenced-data-file".to_string(), json!(referenced));
+    }
     if let Some(offset) = file.content_offset() {
         out.insert("content-offset".to_string(), json!(offset));
     }
@@ -1337,7 +1413,7 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iceberg::spec::{Literal, NestedField, PrimitiveLiteral, PrimitiveType, Schema};
+    use iceberg::spec::{Literal, NestedField, PrimitiveType, Schema};
 
     /// A v3 file's first row id is how a reader derives `_row_id`, and a
     /// restricted caller can only read through a plan. The default path builds
@@ -1565,7 +1641,10 @@ mod tests {
             &schema,
             &Obligations {
                 row_filters: Vec::new(),
-                column_masks: HashSet::from(["user".to_string(), "user.ssn".to_string()]),
+                column_masks: vec![crate::auth::Mask::columns([
+                    "user".to_string(),
+                    "user.ssn".to_string(),
+                ])],
             },
             &masked,
         )
@@ -1602,7 +1681,7 @@ mod tests {
                 "term": "region",
                 "value": "EU",
             })],
-            column_masks: HashSet::new(),
+            column_masks: Vec::new(),
         };
 
         let predicate = policy_predicate(&obligations, &schema, CaseSensitivity::Sensitive);
@@ -1623,7 +1702,7 @@ mod tests {
                 json!({ "type": "eq", "term": "region", "value": "EU" }),
                 json!({ "type": "eq", "term": "amount", "value": 7 }),
             ],
-            column_masks: HashSet::new(),
+            column_masks: Vec::new(),
         };
 
         let predicate = policy_predicate(&obligations, &schema, CaseSensitivity::Sensitive)
@@ -1648,7 +1727,7 @@ mod tests {
         let schema = nested_schema();
         let obligations = Obligations {
             row_filters: vec![json!({ "type": "eq", "term": "region", "value": "EU" })],
-            column_masks: HashSet::new(),
+            column_masks: Vec::new(),
         };
 
         let residual = residual_filter(None, &obligations, &schema).expect("a residual");
@@ -1691,7 +1770,7 @@ mod tests {
         let requested = json!({ "type": "eq", "term": "amount", "value": 7 });
         let obligations = Obligations {
             row_filters: vec![json!({ "type": "eq", "term": "amount", "value": 1 })],
-            column_masks: HashSet::new(),
+            column_masks: Vec::new(),
         };
 
         let residual = residual_filter(Some(&requested), &obligations, &schema).expect("kept");
@@ -1731,7 +1810,7 @@ mod tests {
         let schema = nested_schema();
         let obligations = Obligations {
             row_filters: Vec::new(),
-            column_masks: HashSet::from(["user.ssn".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns(["user.ssn".to_string()])],
         };
 
         let metadata = metadata_with(schema);
@@ -1755,7 +1834,7 @@ mod tests {
         let schema = nested_schema();
         let obligations = Obligations {
             row_filters: Vec::new(),
-            column_masks: HashSet::from(["user.ssn".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns(["user.ssn".to_string()])],
         };
 
         let metadata = metadata_with(schema);
@@ -1803,7 +1882,7 @@ mod tests {
 
         let obligations = Obligations {
             row_filters: Vec::new(),
-            column_masks: HashSet::from(["user.ssn".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns(["user.ssn".to_string()])],
         };
 
         let resolved = masked_field_ids(&metadata_after_change(original, renamed), &obligations);
@@ -1823,7 +1902,9 @@ mod tests {
         let schema = nested_schema();
         let obligations = Obligations {
             row_filters: Vec::new(),
-            column_masks: HashSet::from(["ssn_of_some_other_table".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns([
+                "ssn_of_some_other_table".to_string()
+            ])],
         };
 
         let masked = masked_field_ids(&metadata_with(schema), &obligations)
@@ -1842,7 +1923,7 @@ mod tests {
         let schema = nested_schema();
         let obligations = Obligations {
             row_filters: Vec::new(),
-            column_masks: HashSet::from(["user".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns(["user".to_string()])],
         };
 
         let metadata = metadata_with(schema);
@@ -1893,7 +1974,7 @@ mod tests {
 
         let obligations = Obligations {
             row_filters: Vec::new(),
-            column_masks: HashSet::from(["user".to_string()]),
+            column_masks: vec![crate::auth::Mask::columns(["user".to_string()])],
         };
 
         let metadata = metadata_with(schema);
@@ -1967,5 +2048,160 @@ mod tests {
             matches!(refused, Err(AppError::NotSupported(_))),
             "got {refused:?}"
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // Delete files keep naming the data file they delete from
+    // ------------------------------------------------------------------------
+
+    const DATA: &str = "s3://wh/db/events/data/00000-0-abc.parquet";
+
+    fn delete_file(
+        content: DataContentType,
+        referenced: Option<&str>,
+        bounds: Option<(&str, &str)>,
+    ) -> DataFile {
+        let mut builder = iceberg::spec::DataFileBuilder::default();
+        builder
+            .content(content)
+            .file_path("s3://wh/db/events/data/delete-0.parquet".to_string())
+            .file_format(iceberg::spec::DataFileFormat::Parquet)
+            .record_count(3)
+            .file_size_in_bytes(100)
+            .referenced_data_file(referenced.map(str::to_string));
+        if let Some((lower, upper)) = bounds {
+            builder
+                .lower_bounds(HashMap::from([(
+                    POSITION_DELETE_FILE_PATH,
+                    Datum::string(lower),
+                )]))
+                .upper_bounds(HashMap::from([(
+                    POSITION_DELETE_FILE_PATH,
+                    Datum::string(upper),
+                )]));
+        }
+        builder.build().expect("delete file builds")
+    }
+
+    fn encode(file: &DataFile) -> Value {
+        let schema = Schema::builder().build().expect("empty schema");
+        content_file_json(file, 0, &schema, &HashMap::new(), None).expect("encodes")
+    }
+
+    /// A deletion vector cannot be applied without the file it belongs to, and a
+    /// position delete is matched against a data file by its location. Both are
+    /// carried as the manifest stores them.
+    #[test]
+    fn a_delete_file_carries_the_data_file_it_references() {
+        let encoded = encode(&delete_file(
+            DataContentType::PositionDeletes,
+            Some(DATA),
+            None,
+        ));
+        assert_eq!(encoded["referenced-data-file"], json!(DATA), "{encoded}");
+    }
+
+    /// Writers that predate the field still write file-scoped deletes, and their
+    /// `file_path` bounds say so: lower equal to upper means every row deletes
+    /// from one file — the spec's own definition of the field.
+    #[test]
+    fn a_file_scoped_position_delete_is_recognised_from_its_bounds() {
+        let encoded = encode(&delete_file(
+            DataContentType::PositionDeletes,
+            None,
+            Some((DATA, DATA)),
+        ));
+        assert_eq!(encoded["referenced-data-file"], json!(DATA), "{encoded}");
+    }
+
+    /// A partition-scoped delete names several files, and naming one of them
+    /// would hide the rest of its deletes from a reader that trusts the field.
+    #[test]
+    fn a_partition_scoped_position_delete_names_no_single_file() {
+        let encoded = encode(&delete_file(
+            DataContentType::PositionDeletes,
+            None,
+            Some((DATA, "s3://wh/db/events/data/zzz.parquet")),
+        ));
+        assert!(encoded.get("referenced-data-file").is_none(), "{encoded}");
+    }
+
+    fn plan_with(delete: &DataFile) -> CompletedPlan {
+        let mut data = Map::new();
+        data.insert("content".to_string(), json!("data"));
+        data.insert("file-path".to_string(), json!(DATA));
+        CompletedPlan {
+            status: "completed",
+            plan_id: "p".to_string(),
+            delete_files: vec![encode(delete)],
+            file_scan_tasks: vec![json!({
+                "data-file": Value::Object(data),
+                "delete-file-references": [0],
+            })],
+        }
+    }
+
+    /// The property the pre-signed plan must keep: after every `file-path` has
+    /// become a URL, each delete attached to a task still names that task's data
+    /// file by the location its rows were written against. Without it a reader
+    /// matches nothing and returns rows that were deleted — erased ones included.
+    #[test]
+    fn a_presigned_plan_keeps_every_position_delete_matchable() {
+        let mut plan = plan_with(&delete_file(
+            DataContentType::PositionDeletes,
+            None,
+            Some((DATA, DATA)),
+        ));
+        require_attachable_deletes(&plan).expect("a file-scoped delete is attachable");
+
+        for file in planned_files_mut(&mut plan) {
+            let path = file["file-path"].as_str().unwrap().to_string();
+            file["file-path"] = json!(format!("https://signed.example/{path}?X-Amz-Signature=x"));
+        }
+
+        let task = &plan.file_scan_tasks[0];
+        assert!(
+            task["data-file"]["file-path"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://")
+        );
+        for index in task["delete-file-references"].as_array().unwrap() {
+            let delete = &plan.delete_files[usize::try_from(index.as_u64().unwrap()).unwrap()];
+            assert!(
+                delete["file-path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("https://")
+            );
+            assert_eq!(
+                delete["referenced-data-file"],
+                json!(DATA),
+                "the delete must still name the data file's original location: {delete}"
+            );
+        }
+    }
+
+    /// A delete that names several files cannot be attached to a URL, so a
+    /// pre-signed plan carrying one is refused rather than returning its rows.
+    /// An equality delete names no file and needs nothing.
+    #[test]
+    fn a_presigned_plan_refuses_a_delete_it_cannot_attach() {
+        let partition_scoped = plan_with(&delete_file(
+            DataContentType::PositionDeletes,
+            None,
+            Some((DATA, "s3://wh/db/events/data/zzz.parquet")),
+        ));
+        let refused = require_attachable_deletes(&partition_scoped);
+        assert!(
+            matches!(refused, Err(AppError::NotSupported(_))),
+            "got {refused:?}"
+        );
+
+        let unbounded = plan_with(&delete_file(DataContentType::PositionDeletes, None, None));
+        assert!(require_attachable_deletes(&unbounded).is_err());
+
+        let equality = plan_with(&delete_file(DataContentType::EqualityDeletes, None, None));
+        require_attachable_deletes(&equality).expect("an equality delete names no file");
     }
 }

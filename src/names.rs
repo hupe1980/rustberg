@@ -257,6 +257,32 @@ pub fn validate_tenant_id(tenant: &str) -> Result<()> {
     validate_name(tenant, "Tenant id")
 }
 
+/// Checks a purpose: `[a-z0-9][a-z0-9._-]*`, at most 64 characters.
+///
+/// A purpose is compared by policy (`context.purpose == "model-training"`), so
+/// it is held to a spelling with exactly one way to write it — no case, no
+/// spaces, nothing that renders the same as something else.
+///
+/// # Errors
+///
+/// [`AppError::BadRequest`] naming what was wrong.
+pub fn validate_purpose(purpose: &str) -> Result<()> {
+    let valid = !purpose.is_empty()
+        && purpose.len() <= 64
+        && purpose.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && purpose
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(format!(
+            "Purpose {purpose:?} is not usable: a purpose is 1–64 characters of a–z, 0–9, \
+             '.', '_' or '-', starting with a letter or digit."
+        )))
+    }
+}
+
 /// Validates a **principal id** — a JWT `sub`, or an API key's name.
 ///
 /// # A weaker rule than a name, deliberately

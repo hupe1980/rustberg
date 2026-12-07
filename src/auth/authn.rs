@@ -205,6 +205,7 @@ impl ApiKeyAuthenticator {
         for role in &api_key.roles {
             builder = builder.with_role(role.clone());
         }
+        builder = builder.with_purposes(api_key.purposes.iter().cloned());
 
         if let Some(expires_at) = api_key.expires_at {
             builder = builder.expires_at(expires_at);

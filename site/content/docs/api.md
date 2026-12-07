@@ -306,11 +306,20 @@ POST /v1/namespaces/{namespace}/tables
   "properties": {
     "format-version": "3",
     "write.format.default": "parquet"
+  },
+  "labels": {
+    "object-labels": { "owner": "growth" },
+    "fields": [{ "field-id": 2, "labels": { "classification": "internal" } }]
   }
 }
 ```
 
-**Response:** `200 OK` with table metadata
+**Response:** `200 OK` with table metadata, and `labels` when set
+
+`labels` is an extension in the spec's `Labels` shape: the table is never
+readable unlabelled. Field ids are the request schema's; Rustberg moves them to
+the ids it assigns. A field id the schema lacks is `400`, and so are labels on a
+staged create. See [Labels](@/docs/authorization.md#labels).
 
 `format-version` selects the table format version — `1`, `2` or `3`, default
 **2**. It is metadata, not a stored property. The other reserved names (`uuid`,
@@ -944,6 +953,17 @@ sees files the policy filter excluded; selected files come back as
 The caller still gets **no** `storage-credentials` and **no**
 `remote-signing-config`.
 
+**Deletes stay attached.** A position-delete file's rows name the data file
+they delete from by its original location, which a URL no longer matches. Every
+delete file in a plan therefore carries `referenced-data-file` — the original
+location — whenever all its rows delete from one file: as the writer recorded
+it, or read off its `file_path` bounds. A reader applies the delete to the task
+it is attached to through that field. A *partition-scoped* position delete names
+several files and cannot be attached to a URL, so a restricted plan carrying one
+is refused with `501` rather than returning deleted rows; rewrite the deletes
+file-scoped (`write.delete.granularity=file`, Iceberg Spark's default since
+1.8) and plan again.
+
 Limits:
 
 - **A pre-signed URL is a bearer token** until it expires.
@@ -985,7 +1005,7 @@ GET /ready
 ```json
 {
   "status": "ready",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "timestamp": 1704067200,
   "components": {
     "catalog": { "status": "ready" },
@@ -1491,6 +1511,7 @@ and concurrent inserts cannot shift rows across pages.
 | `Idempotency-Key` | No | Makes a retried POST safe — see [Idempotency](#idempotency) |
 | `X-Request-Id` | No | Request correlation ID; echoed back |
 | `X-Iceberg-Access-Delegation` | No | `vended-credentials`, `remote-signing`, or both |
+| `Rustberg-Purpose` | When the credential attests several | Which of its [purposes](@/docs/authorization.md#purpose) this request acts for |
 
 Storage access is delegated **only** when `X-Iceberg-Access-Delegation` asks for
 it, except on the credentials endpoint, where the call itself is the request.
@@ -1526,6 +1547,8 @@ which `GET /v1/config` describes completely.
 | `POST` | `/management/v1/policies/impact` | `Read` on the policy set |
 | `GET` | `/management/v1/namespaces/{namespace}/tables/{table}/explain?principal=…&kind=user\|api_key&roles=…` | `Read` on the policy set **and** on the table |
 | `GET` | `/management/v1/namespaces/{namespace}/tables/{table}/access` | `Read` on the policy set **and** on the table |
+| `GET` | `/management/v1/namespaces/{namespace}/tables/{table}/labels` | `Read` on the table |
+| `PUT` | `/management/v1/namespaces/{namespace}/tables/{table}/labels` | `Manage` on the table |
 
 `impact` takes `{ "source": "<candidate Cedar text>" }` and answers who would
 gain or lose which action on which table — and on the policy set — if it were
@@ -1552,6 +1575,18 @@ seconds. Details in
 | `403` | The caller may not administer policy |
 | `404` | Rollback named a revision that does not exist |
 | `501` | This deployment evaluates no policy (`--no-auth`) |
+
+### Labels
+
+`PUT …/labels` replaces a table's labels with the body, in the spec's `Labels`
+shape, and returns what was stored. Field ids are checked against the current
+schema (`400` otherwise). Not a metadata commit; the `loadTable` ETag moves. A
+mount keeps no labels (`501`).
+
+```json
+{ "object-labels": { "training": "allowed" },
+  "fields": [{ "field-id": 3, "labels": { "classification": "pii" } }] }
+```
 
 ---
 
