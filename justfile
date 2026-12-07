@@ -25,7 +25,7 @@ shots: ui
 # ── Check ───────────────────────────────────────────────────────────────────
 
 # The local gate: format, clippy, tests, doc tests
-check: fmt-check lint test test-doc
+check: fmt-check lint doc-check test test-doc
     @echo "✅ All checks passed!"
 
 # Formatting, as CI checks it
@@ -105,7 +105,11 @@ msrv:
 deny:
     cargo deny --all-features check
 
-# Rustdoc, failing on a broken link as CI does
+# Rustdoc with warnings as errors, exactly as CI's Documentation step
+doc-check:
+    RUSTDOCFLAGS=-Dwarnings cargo doc --all-features --no-deps
+
+# Rustdoc, failing on a broken link as CI does, opened in a browser
 doc:
     RUSTDOCFLAGS=-Dwarnings cargo doc --all-features --no-deps --open
 

@@ -6,7 +6,7 @@
 //!
 //! # One function, two authorizers
 //!
-//! Both sides are [`Authorizer::decide`](crate::auth::Authorizer::decide): the
+//! Both sides are [`Authorizer::decide`]: the
 //! authorizer in force, and a candidate built by [`CedarAuthorizer::new`] —
 //! exactly what `PUT` would install. Restrictions are what
 //! [`restrictions::for_table`](crate::catalog::v1::restrictions::for_table)

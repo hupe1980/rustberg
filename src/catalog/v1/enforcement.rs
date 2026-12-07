@@ -1,5 +1,5 @@
 //! Grading a served table: the I/O half of
-//! [`enforcement`](crate::auth::filter_alignment::enforcement).
+//! [`enforcement`].
 //!
 //! The rule is pure and lives with the alignment code. What it needs from
 //! storage is one fact — which partition specs the served snapshot's live files
