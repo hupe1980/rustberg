@@ -18,6 +18,8 @@ token="${3:-}"
 tag="$(grep -E '^iceberg\.tag=' "$props" | cut -d= -f2-)"
 dir="${RCK_ICEBERG_DIR:-$here/../target/rck/iceberg-$tag}"
 if [ ! -d "$dir/.git" ]; then
+  # A build cache can restore part of target/ without the checkout's .git.
+  rm -rf "$dir"
   git clone --quiet --depth 1 --branch "$tag" https://github.com/apache/iceberg.git "$dir"
 fi
 
