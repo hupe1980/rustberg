@@ -60,6 +60,7 @@ use iceberg::{
 use super::capabilities::{Capabilities, Capability};
 use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus};
 use crate::catalog::v1::ownership;
+use crate::governance::{Governance, GovernanceEdit};
 use crate::labels::Labels;
 
 /// One mounted catalog.
@@ -743,8 +744,8 @@ impl CatalogStore for FederatedCatalog {
         }
     }
 
-    // Labels are this catalog's enrichment and are never forwarded upstream: a
-    // mount serves none and refuses a write rather than dropping one.
+    // Labels and grants are this catalog's own and are never forwarded
+    // upstream: a mount serves none and refuses a write rather than dropping one.
     async fn create_labelled_table(
         &self,
         namespace: &NamespaceIdent,
@@ -767,21 +768,29 @@ impl CatalogStore for FederatedCatalog {
         }
     }
 
-    async fn table_labels(&self, table: &TableIdent) -> Result<Labels> {
+    async fn table_governance(&self, table: &TableIdent) -> Result<Governance> {
         match self.route(table.namespace()) {
-            Routed::Default => self.default.table_labels(table).await,
-            Routed::Mounted { .. } => Ok(Labels::default()),
+            Routed::Default => self.default.table_governance(table).await,
+            Routed::Mounted { .. } => Ok(Governance::default()),
         }
     }
 
-    async fn set_table_labels(&self, table: &TableIdent, labels: Labels) -> Result<()> {
+    async fn update_governance(
+        &self,
+        table: &TableIdent,
+        edit: GovernanceEdit,
+    ) -> Result<Governance> {
         match self.route(table.namespace()) {
-            Routed::Default => self.default.set_table_labels(table, labels).await,
+            Routed::Default => self.default.update_governance(table, edit).await,
             Routed::Mounted { .. } => Err(Error::new(
                 ErrorKind::FeatureUnsupported,
-                "Labels are this catalog's own and are not forwarded to a mount.",
+                "Labels and grants are this catalog's own and are not forwarded to a mount.",
             )),
         }
+    }
+
+    async fn governed_tables(&self) -> Result<Vec<(TableIdent, Governance)>> {
+        self.default.governed_tables().await
     }
 
     async fn stage_create_table(

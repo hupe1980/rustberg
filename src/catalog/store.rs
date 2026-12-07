@@ -35,6 +35,7 @@
 
 use std::collections::HashMap;
 
+use crate::governance::{Governance, GovernanceEdit};
 use crate::labels::Labels;
 use std::fmt::Debug;
 
@@ -308,7 +309,7 @@ impl StorageHealthStatus {
 fn labels_unsupported() -> iceberg::Error {
     iceberg::Error::new(
         iceberg::ErrorKind::FeatureUnsupported,
-        "Labels are kept by this catalog's own backends; this mount does not store them.",
+        "Labels and grants are kept by this catalog's own backends; this mount does not store them.",
     )
 }
 
@@ -408,14 +409,25 @@ pub trait CatalogStore: Debug + Send + Sync {
         Err(labels_unsupported())
     }
 
-    /// The labels stored for `table`; empty when it has none or does not exist.
-    async fn table_labels(&self, _table: &TableIdent) -> Result<Labels> {
-        Ok(Labels::default())
+    /// The labels and grants stored for `table`; empty when it has none or does
+    /// not exist.
+    async fn table_governance(&self, _table: &TableIdent) -> Result<Governance> {
+        Ok(Governance::default())
     }
 
-    /// Replaces the labels stored for `table`. Not a metadata commit.
-    async fn set_table_labels(&self, _table: &TableIdent, _labels: Labels) -> Result<()> {
+    /// Applies `edit` to the table's labels and grants atomically and returns
+    /// the result. Not a metadata commit; an error from `edit` writes nothing.
+    async fn update_governance(
+        &self,
+        _table: &TableIdent,
+        _edit: GovernanceEdit,
+    ) -> Result<Governance> {
         Err(labels_unsupported())
+    }
+
+    /// Every table that carries grants, for the review inbox.
+    async fn governed_tables(&self) -> Result<Vec<(TableIdent, Governance)>> {
+        Ok(Vec::new())
     }
 
     /// The table's current metadata *pointer*, without reading the file.

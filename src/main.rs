@@ -623,6 +623,7 @@ fn apply_shared_config(
         builder = builder.with_console(config.server.ui.enabled);
         builder = builder.with_trusted_proxies(config.server.trusted_proxies.clone());
         builder = builder.with_credentials_config(config.credentials.clone());
+        builder = builder.with_grant_max_days(config.grants.max_days);
     }
 
     if let Some(warehouse) = cli_warehouse {

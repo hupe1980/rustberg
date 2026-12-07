@@ -7,6 +7,7 @@
 //! says it has none.
 
 pub mod explain;
+mod grants;
 pub mod impact;
 mod labels;
 mod policies;
@@ -42,5 +43,22 @@ pub fn create_routes(app_state: AppState) -> Router {
             "/v1/namespaces/{namespace}/tables/{table}/labels",
             get(labels::get_labels).put(labels::put_labels),
         )
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}/grants",
+            get(grants::list).post(grants::ask),
+        )
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}/grants/{grant}/approve",
+            post(grants::approve),
+        )
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}/grants/{grant}/deny",
+            post(grants::deny),
+        )
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}/grants/{grant}/revoke",
+            post(grants::revoke),
+        )
+        .route("/v1/grants", get(grants::inbox))
         .with_state(app_state)
 }

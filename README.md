@@ -14,7 +14,7 @@ rule that decided it. Cedar policy on every request; one Rust binary.
 [API reference](https://hupe1980.github.io/rustberg/docs/api/) ·
 [Security](https://hupe1980.github.io/rustberg/docs/security/)
 
-<img src="https://img.shields.io/badge/tests-1239%20%2B%2099%20console%20%2B%2073%20client-brightgreen" alt="1239 Rust tests, 99 console tests, 73 client conformance tests">
+<img src="https://img.shields.io/badge/tests-1254%20%2B%20105%20console%20%2B%2073%20client-brightgreen" alt="1254 Rust tests, 105 console tests, 73 client conformance tests">
 <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden">
 <img src="https://img.shields.io/badge/binary-~24%20MB-blue" alt="~24 MB binary">
 <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="Apache-2.0 OR MIT">
@@ -156,6 +156,9 @@ cargo build --release --all-features
 - **Mask by classification.** Label fields `classification=pii` at creation and
   `@mask_label("classification=pii")` follows them through any rename. Table
   labels are Cedar tags; a credential's attested **purpose** is `context.purpose`.
+- **Access an owner approves, for a purpose and a term.** A reader asks for a
+  table by name; whoever holds `Manage` on it approves; the grant lapses on its
+  own and a policy decides what it opens, masks included.
 - **Listings filter, they do not deny.** What you cannot see is `404`, never `403`.
 - **Storage access only narrows.** Vended credentials scoped to one table (STS,
   GCS access boundaries, Azure user-delegation SAS), or remote signing, where the

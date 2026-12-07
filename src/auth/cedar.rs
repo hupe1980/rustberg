@@ -97,7 +97,7 @@ namespace Rustberg {
     appliesTo {
       principal: [User, ApiKey],
       resource: [Tenant, Namespace, Table, View, PolicySet],
-      context: { utc_hour: Long, source_ip?: ipaddr, purpose?: String }
+      context: { utc_hour: Long, source_ip?: ipaddr, purpose?: String, grant?: String }
     };
 }
 "#;
@@ -135,6 +135,14 @@ permit(
   ],
   resource
 ) when { resource.tenant == principal.tenant };
+
+// Grants: whoever holds an approved grant reads the table, for the grant's
+// purpose, until it lapses. Approving needs Manage, which admins hold.
+permit(
+  principal,
+  action == Rustberg::Action::"Read",
+  resource is Rustberg::Table
+) when { context has grant && resource.tenant == principal.tenant };
 "#;
 
 /// Annotation naming a row filter a permit implies.
@@ -583,6 +591,18 @@ impl CedarAuthorizer {
             pairs.push((
                 "purpose".to_string(),
                 RestrictedExpression::new_string(purpose.clone()),
+            ));
+        }
+
+        // A grant opens a table for reading and nothing else: offered only on
+        // `Read`, so even `permit(principal, action, resource) when
+        // { context has grant }` cannot turn it into a write.
+        if ctx.action == Action::Read
+            && let Some(grant) = &ctx.request.grant
+        {
+            pairs.push((
+                "grant".to_string(),
+                RestrictedExpression::new_string(grant.clone()),
             ));
         }
 

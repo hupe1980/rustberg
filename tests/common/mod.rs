@@ -1275,13 +1275,16 @@ pub async fn a_lost_commit_leaves_no_metadata_file(catalog: &dyn CatalogStore, w
     );
 }
 
-/// Labels live beside the table, not in its metadata, so each backend has to
-/// carry them itself: through a commit, through a rename, and not past a drop.
-pub async fn labels_follow_the_table_and_not_its_name(catalog: &dyn CatalogStore) {
+/// Labels and grants live beside the table, not in its metadata, so each
+/// backend has to carry them itself: through a commit, through a rename, and
+/// not past a drop.
+pub async fn governance_follows_the_table_and_not_its_name(catalog: &dyn CatalogStore) {
     use iceberg::TableUpdate;
+    use rustberg::auth::{AuthMethod, PrincipalBuilder, PrincipalType};
+    use rustberg::governance::Grant;
     use rustberg::labels::{FieldLabels, Labels};
 
-    let ns = given_namespace(catalog, &["labels_ns"]).await;
+    let ns = given_namespace(catalog, &["governance_ns"]).await;
     let labels = Labels {
         object_labels: [("domain".to_string(), "sales".to_string())].into(),
         fields: vec![FieldLabels {
@@ -1298,7 +1301,32 @@ pub async fn labels_follow_the_table_and_not_its_name(catalog: &dyn CatalogStore
         .await
         .expect("labelled create");
     let table = TableIdent::new(ns.clone(), "people".to_string());
-    assert_eq!(catalog.table_labels(&table).await.unwrap(), labels);
+    assert_eq!(
+        catalog.table_governance(&table).await.unwrap().labels,
+        labels
+    );
+
+    let alice = PrincipalBuilder::new(
+        "alice",
+        "alice",
+        PrincipalType::User,
+        "acme",
+        AuthMethod::Bearer,
+    )
+    .build();
+    let grant = Grant::request(&alice, "training", 7, None);
+    let id = grant.id.clone();
+    let edited = catalog
+        .update_governance(
+            &table,
+            Box::new(move |g| {
+                g.grants.push(grant);
+                Ok(())
+            }),
+        )
+        .await
+        .expect("add a grant");
+    assert_eq!(edited.labels, labels, "an edit keeps what it did not touch");
 
     catalog
         .commit_table(
@@ -1310,43 +1338,58 @@ pub async fn labels_follow_the_table_and_not_its_name(catalog: &dyn CatalogStore
         )
         .await
         .expect("commit");
-    assert_eq!(
-        catalog.table_labels(&table).await.unwrap(),
-        labels,
-        "a commit kept them"
-    );
+    let after_commit = catalog.table_governance(&table).await.unwrap();
+    assert_eq!(after_commit.labels, labels, "a commit kept the labels");
+    assert_eq!(after_commit.grants[0].id, id, "a commit kept the grants");
 
     let renamed = TableIdent::new(ns.clone(), "persons".to_string());
     catalog
         .rename_table(&table, &renamed)
         .await
         .expect("rename");
-    assert_eq!(
-        catalog.table_labels(&renamed).await.unwrap(),
-        labels,
-        "a rename kept them"
+    let after_rename = catalog.table_governance(&renamed).await.unwrap();
+    assert_eq!(after_rename.labels, labels, "a rename kept the labels");
+    assert_eq!(after_rename.grants.len(), 1, "a rename kept the grants");
+    let listed = catalog.governed_tables().await.unwrap();
+    assert!(
+        listed.iter().any(|(t, _)| *t == renamed),
+        "the review inbox finds the table under its new name"
     );
 
-    catalog
-        .set_table_labels(&renamed, Labels::default())
-        .await
-        .expect("replace");
-    assert!(catalog.table_labels(&renamed).await.unwrap().is_empty());
-    catalog
-        .set_table_labels(&renamed, labels.clone())
-        .await
-        .expect("replace");
+    let refused = catalog
+        .update_governance(
+            &renamed,
+            Box::new(|g| {
+                g.grants.clear();
+                Err(iceberg::Error::new(ErrorKind::DataInvalid, "no"))
+            }),
+        )
+        .await;
+    assert_kind(refused, ErrorKind::DataInvalid, "a failed edit");
+    assert_eq!(
+        catalog
+            .table_governance(&renamed)
+            .await
+            .unwrap()
+            .grants
+            .len(),
+        1,
+        "a failed edit writes nothing"
+    );
 
     catalog.drop_table(&renamed).await.expect("drop");
     assert_kind(
-        catalog.set_table_labels(&renamed, labels).await,
+        catalog
+            .update_governance(&renamed, Box::new(|_| Ok(())))
+            .await,
         ErrorKind::TableNotFound,
-        "labelling a dropped table",
+        "editing a dropped table",
     );
     given_table(catalog, &ns, "persons").await;
-    assert!(
-        catalog.table_labels(&renamed).await.unwrap().is_empty(),
-        "a table created under a dropped one's name starts unlabelled"
+    assert_eq!(
+        catalog.table_governance(&renamed).await.unwrap(),
+        rustberg::governance::Governance::default(),
+        "a table created under a dropped one's name starts with nothing"
     );
 }
 
@@ -1417,7 +1460,7 @@ where
         staging_over_an_existing_table_is_already_exists,
         a_staged_table_does_not_block_or_outlive_its_namespace,
         // Labels
-        labels_follow_the_table_and_not_its_name,
+        governance_follows_the_table_and_not_its_name,
     );
 
     check_in_warehouse!(

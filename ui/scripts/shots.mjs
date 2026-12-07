@@ -13,7 +13,11 @@ import puppeteer from "puppeteer-core";
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const out = join(repo, "site/static/console");
 const binary = process.env.RUSTBERG_BIN ?? join(repo, "target/debug/rustberg");
-const keys = { alice: "rb_docs_admin_key_0000000000000000000000000", bob: "rb_docs_analyst_key_00000000000000000000000" };
+const keys = {
+  alice: "rb_docs_admin_key_0000000000000000000000000",
+  bob: "rb_docs_analyst_key_00000000000000000000000",
+  carol: "rb_docs_scientist_key_000000000000000000000",
+};
 
 function chrome() {
   const candidates = [process.env.CHROME, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"];
@@ -81,6 +85,13 @@ tenant = "acme"
 roles = ["analyst"]
 key_env = "DOCS_BOB_KEY"
 
+[[server.auth.api_keys]]
+name = "carol"
+tenant = "acme"
+roles = ["scientist"]
+purposes = ["model-training"]
+key_env = "DOCS_CAROL_KEY"
+
 [storage]
 catalog_url = "file://${dir}/data"
 warehouse_location = "file://${dir}/warehouse"
@@ -91,14 +102,14 @@ sink = "none"
 );
 
 const server = spawn(binary, ["--config", join(dir, "config.toml"), "--insecure-http"], {
-  env: { ...process.env, DOCS_ALICE_KEY: keys.alice, DOCS_BOB_KEY: keys.bob, RUST_LOG: "error" },
+  env: { ...process.env, DOCS_ALICE_KEY: keys.alice, DOCS_BOB_KEY: keys.bob, DOCS_CAROL_KEY: keys.carol, RUST_LOG: "error" },
   stdio: ["ignore", "ignore", "inherit"],
 });
 
-async function api(method, path, body) {
+async function api(method, path, body, key = keys.alice) {
   const res = await fetch(base + path, {
     method,
-    headers: { Authorization: `Bearer ${keys.alice}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: body && JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
@@ -208,6 +219,10 @@ try {
     await shot(alice, "view-as");
     await alice.evaluate(() => document.querySelector('button[aria-label^="End preview"]')?.click());
     await pause(200);
+    // carol asks for the orders table; alice, who may Manage it, sees the request.
+    await api("POST", "/management/v1/namespaces/sales/tables/orders/grants", { purpose: "model-training", days: 14, reason: "Train the churn model on last quarter's orders" }, keys.carol);
+    await open(alice, "#/access");
+    await shot(alice, "access");
     await open(alice, "#/policies/versions");
     await click(alice, "1");
     await shot(alice, "versions");

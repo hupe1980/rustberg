@@ -52,6 +52,7 @@ use iceberg::{
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
+use crate::governance::{Governance, GovernanceEdit, Grant};
 use crate::labels::Labels;
 
 use super::store::{
@@ -138,6 +139,9 @@ struct TableRecord {
     /// by every rewrite of the record; written only by a label write.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
     labels: Labels,
+    /// Access requests and grants, carried the same way as the labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<Grant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -926,6 +930,7 @@ impl CatalogStore for RedbCatalog {
             metadata_location: metadata_location.clone(),
             version: 0,
             labels,
+            grants: Vec::new(),
         };
         let value = serde_json::to_vec(&record).map_err(json_err)?;
 
@@ -994,6 +999,7 @@ impl CatalogStore for RedbCatalog {
             metadata_location: metadata_location.clone(),
             version: 0,
             labels: Labels::default(),
+            grants: Vec::new(),
         };
         let value = serde_json::to_vec(&record).map_err(json_err)?;
         let key = Self::table_key(&ident);
@@ -1023,32 +1029,77 @@ impl CatalogStore for RedbCatalog {
             .map(|record| record.metadata_location))
     }
 
-    async fn table_labels(&self, table: &TableIdent) -> Result<Labels> {
+    async fn table_governance(&self, table: &TableIdent) -> Result<Governance> {
         Ok(self
             .get_table_record(table)
             .await?
-            .map(|record| record.labels)
+            .map(|record| Governance {
+                labels: record.labels,
+                grants: record.grants,
+            })
             .unwrap_or_default())
     }
 
-    async fn set_table_labels(&self, table: &TableIdent, labels: Labels) -> Result<()> {
+    async fn update_governance(
+        &self,
+        table: &TableIdent,
+        edit: GovernanceEdit,
+    ) -> Result<Governance> {
         let key = Self::table_key(table);
         let display = table.to_string();
         self.blocking(move |db| {
             let txn = db.begin_write().map_err(db_err)?;
-            {
+            let governance = {
                 let mut tables = txn.open_table(TABLES).map_err(db_err)?;
                 let mut record: TableRecord = match tables.get(key.as_str()).map_err(db_err)? {
                     Some(v) => serde_json::from_slice(v.value()).map_err(json_err)?,
                     None => return Err(Error::new(ErrorKind::TableNotFound, display)),
                 };
-                record.labels = labels;
+                let mut governance = Governance {
+                    labels: std::mem::take(&mut record.labels),
+                    grants: std::mem::take(&mut record.grants),
+                };
+                edit(&mut governance)?;
+                record.labels = governance.labels.clone();
+                record.grants = governance.grants.clone();
                 let value = serde_json::to_vec(&record).map_err(json_err)?;
                 tables
                     .insert(key.as_str(), value.as_slice())
                     .map_err(db_err)?;
+                governance
+            };
+            txn.commit().map_err(db_err)?;
+            Ok(governance)
+        })
+        .await
+    }
+
+    async fn governed_tables(&self) -> Result<Vec<(TableIdent, Governance)>> {
+        self.blocking(|db| {
+            let txn = db.begin_read().map_err(db_err)?;
+            let tables = txn.open_table(TABLES).map_err(db_err)?;
+            let mut out = Vec::new();
+            for entry in tables.iter().map_err(db_err)? {
+                let (_, value) = entry.map_err(db_err)?;
+                let record: TableRecord =
+                    serde_json::from_slice(value.value()).map_err(json_err)?;
+                if record.grants.is_empty() {
+                    continue;
+                }
+                let ident = TableIdent::new(
+                    NamespaceIdent::from_vec(record.namespace)
+                        .map_err(|e| Error::new(ErrorKind::DataInvalid, e.to_string()))?,
+                    record.name,
+                );
+                out.push((
+                    ident,
+                    Governance {
+                        labels: record.labels,
+                        grants: record.grants,
+                    },
+                ));
             }
-            txn.commit().map_err(db_err)
+            Ok(out)
         })
         .await
     }
@@ -1190,6 +1241,7 @@ impl CatalogStore for RedbCatalog {
             metadata_location: metadata_location.clone(),
             version: 0,
             labels: Labels::default(),
+            grants: Vec::new(),
         };
         let value = serde_json::to_vec(&record).map_err(json_err)?;
         let key = Self::table_key(table);
@@ -1726,6 +1778,7 @@ impl RedbCatalog {
                         metadata_location: new_location.clone(),
                         version: expected.as_ref().map_or(0, |e| e.version + 1),
                         labels: Labels::default(),
+                        grants: Vec::new(),
                     },
                     ident.to_string(),
                 )
@@ -1774,9 +1827,9 @@ impl RedbCatalog {
                             None => None,
                         };
 
-                        let current_labels = current
+                        let (current_labels, current_grants) = current
                             .as_ref()
-                            .map(|c| c.labels.clone())
+                            .map(|c| (c.labels.clone(), c.grants.clone()))
                             .unwrap_or_default();
 
                         match expected {
@@ -1835,11 +1888,12 @@ impl RedbCatalog {
                             }
                         }
 
-                        // Labels are read here, inside the swap, so a label
-                        // write that landed after this commit read its base
+                        // Labels and grants are read here, inside the swap, so
+                        // a write that landed after this commit read its base
                         // is kept rather than reverted.
                         let mut next = next.clone();
                         next.labels = current_labels;
+                        next.grants = current_grants;
                         let value = serde_json::to_vec(&next).map_err(json_err)?;
                         tables
                             .insert(key.as_str(), value.as_slice())

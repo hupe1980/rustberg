@@ -1013,3 +1013,105 @@ async fn a_label_write_is_recorded_with_its_purpose() {
     assert_eq!(relabel["outcome"], "success");
     assert_eq!(relabel["purpose"], "stewardship");
 }
+
+/// A grant's life — asked, approved — and every read it opened join on one
+/// `grant_id`, so the trail answers "who read this under which approval".
+#[tokio::test]
+async fn a_grant_and_the_reads_it_opened_share_one_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let (owner, owner_secret) = key("owner");
+    let (reader, reader_secret) = ApiKeyBuilder::new("reader", "acme")
+        .with_role("scientist")
+        .with_purposes(["training"])
+        .build();
+    let app = App::builder()
+        .with_warehouse_location("memory://grants-audit")
+        .with_default_tenant_id("acme")
+        .with_api_keys(vec![owner, reader])
+        .with_auditor(Arc::new(Auditor::new(
+            Box::new(FileSink::open(&path).unwrap()),
+            true,
+        )))
+        .build_with_api_keys()
+        .await
+        .expect("build app")
+        .0;
+    let (owner_secret, reader_secret) = (owner_secret, reader_secret.to_string());
+    let schema = serde_json::json!({ "type": "struct", "fields": [
+        { "id": 1, "name": "id", "required": true, "type": "long" }
+    ]});
+    for (uri, body) in [
+        (
+            "/v1/namespaces",
+            serde_json::json!({ "namespace": ["crm"] }),
+        ),
+        (
+            "/v1/namespaces/crm/tables",
+            serde_json::json!({ "name": "people", "schema": schema }),
+        ),
+    ] {
+        assert_eq!(
+            send(&app, Method::POST, uri, &owner_secret, Some(body)).await,
+            StatusCode::OK
+        );
+    }
+    let grants = "/management/v1/namespaces/crm/tables/people/grants";
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(grants)
+        .header("X-API-Key", &reader_secret)
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{"purpose":"training","days":3}"#))
+        .unwrap();
+    let response = app.clone().into_router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        send(
+            &app,
+            Method::POST,
+            &format!("{grants}/{id}/approve"),
+            &owner_secret,
+            Some(serde_json::json!({}))
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::GET,
+            "/v1/namespaces/crm/tables/people",
+            &reader_secret,
+            None
+        )
+        .await,
+        StatusCode::OK,
+        "the default policies honour an approved grant"
+    );
+
+    let records = records_at(&path);
+    let about = |action: &str, operation: &str| {
+        records
+            .iter()
+            .find(|r| r["action"] == action && r["operation"] == operation)
+            .unwrap_or_else(|| panic!("no {action}/{operation} record in {records:?}"))
+    };
+    assert_eq!(about("grant", "request")["grant_id"], id.as_str());
+    assert_eq!(about("grant", "approve")["grant_id"], id.as_str());
+    let read = records
+        .iter()
+        .find(|r| {
+            r["operation"] == "Read" && r["principal_id"] == "reader" && r["outcome"] == "success"
+        })
+        .expect("the granted read was recorded");
+    assert_eq!(read["grant_id"], id.as_str());
+    assert_eq!(read["purpose"], "training");
+}

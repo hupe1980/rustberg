@@ -6,6 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, a minor bump may carry breaking changes.
 
+## [0.7.0] - 2026-12-07
+
+Access a data owner approves: for one table, one purpose and a fixed term.
+
+### Added
+
+- **Grants.** `POST /management/v1/namespaces/{ns}/tables/{table}/grants` asks
+  for read access with a purpose the credential attests, a term in days and a
+  reason; the answer is the same `202` whether or not the table exists. Whoever
+  holds `Manage` on the table approves, denies or revokes (`…/grants/{id}/…`),
+  never their own request; `GET /management/v1/grants` is the caller's inbox.
+  While an approved grant matches caller, table and purpose, a `Read` carries
+  `context.grant`; a default permit tests it. `[grants] max_days` (default 90).
+- **Events:** `accessRequested` when someone asks.
+- **Audit:** a `grant` action (request, approve, deny, revoke), and `grant_id`
+  on every read made under a grant.
+- **Console:** an **Access** place: ask, review and revoke, with a badge for
+  pending requests. A table you may not see offers **Ask for access**.
+- `GET /auth/context` returns the caller's `purposes`.
+
+### Changed
+
+- **Breaking (console):** ⌘3 opens Access; You moves to ⌘4.
+- **Breaking (Postgres):** schema version 3 adds `rustberg_tables.grants`; create
+  a fresh database.
+- **Breaking (library):** `CatalogStore::table_labels`/`set_table_labels` are
+  `table_governance`/`update_governance` (one atomic edit of labels and grants)
+  plus `governed_tables`.
+
+### Fixed
+
+- **Console:** opening a table in a namespace that fails to load no longer
+  re-requests that namespace without end.
+
 ## [0.6.0] - 2026-12-07
 
 Classification under policy: labels that masks follow through a rename, a purpose

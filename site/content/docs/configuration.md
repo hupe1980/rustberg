@@ -338,6 +338,20 @@ Structured mode, shaped like Lakekeeper's: `type` is `createTable`,
 never delays a commit: a full queue or a failed post drops the event. Keep a
 schedule beside it.
 
+An `accessRequested` event announces a [grant](@/docs/authorization.md#grants)
+request to the table's owners; its `data` carries `grant-id` and `purpose`,
+never the requester's reason.
+
+### Grants
+
+```toml
+[grants]
+max_days = 90   # the longest term a grant may run, 1–3650
+```
+
+A request may ask for at most this many days, and an approver may shorten it.
+See [Grants](@/docs/authorization.md#grants).
+
 ### Credentials
 
 Storage credential vending. Omitted (the default): nothing is vended and engines

@@ -125,6 +125,10 @@ pub enum AppError {
     #[error("{0}")]
     NoSuchPlanTask(String),
 
+    /// Requested grant does not exist on the table.
+    #[error("{0}")]
+    NoSuchGrant(String),
+
     // ========================================================================
     // 406 Not Acceptable / Unsupported Operation
     // ========================================================================
@@ -284,7 +288,8 @@ impl AppError {
             | AppError::NoSuchSnapshot(_)
             | AppError::NoSuchReference(_)
             | AppError::NoSuchPlan(_)
-            | AppError::NoSuchPlanTask(_) => StatusCode::NOT_FOUND,
+            | AppError::NoSuchPlanTask(_)
+            | AppError::NoSuchGrant(_) => StatusCode::NOT_FOUND,
 
             // 501 Not Implemented — the operation is understood but unsupported.
             // (406 would claim a content-negotiation failure, which this is not.)
@@ -327,6 +332,7 @@ impl AppError {
             AppError::NoSuchReference(_) => "NoSuchReferenceException",
             AppError::NoSuchPlan(_) => "NoSuchPlanIdException",
             AppError::NoSuchPlanTask(_) => "NoSuchPlanTaskException",
+            AppError::NoSuchGrant(_) => "NoSuchGrantException",
             AppError::NotSupported(_) => "UnsupportedOperationException",
             AppError::NamespaceAlreadyExists(_) => "AlreadyExistsException",
             AppError::TableAlreadyExists(_) => "AlreadyExistsException",

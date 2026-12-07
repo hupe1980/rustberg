@@ -467,6 +467,7 @@ mod tests {
             metrics: Arc::new(crate::observability::MetricsRegistry::new()),
             auditor: Arc::new(crate::auth::Auditor::disabled()),
             events: None,
+            grant_max_days: 90,
             default_warehouse: crate::app::DefaultWarehouse::new(warehouse.clone()),
             default_tenant_id: "default".to_string(),
             oauth2_server_uri: None,

@@ -1,6 +1,6 @@
 +++
 title = "Rustberg — a policy-first Apache Iceberg REST catalog"
-description = "An Apache Iceberg REST catalog with Cedar policy on every request: row filters and column masks enforced through server-side planning, masks driven by field labels, storage access scoped to what policy allows, and an audit trail with a published schema. Embedded redb or Postgres, in one Rust binary or an embeddable crate."
+description = "An Apache Iceberg REST catalog with Cedar policy on every request: row filters and column masks enforced through server-side planning, masks driven by field labels, read grants a data owner approves for a purpose and a term, storage access scoped to what policy allows, and an audit trail with a published schema. Embedded redb or Postgres, in one Rust binary or an embeddable crate."
 template = "index.html"
 
 [extra]
@@ -16,6 +16,10 @@ a = "A restricted reader gets no storage credential. Rustberg plans the scan its
 [[extra.faq]]
 q = "Can a column mask follow a classification instead of a column name?"
 a = "Yes. Label a field classification=pii when the table is created, and a policy annotated @mask_label(\"classification=pii\") masks it — through any later rename, because labels are kept by field id."
+
+[[extra.faq]]
+q = "How does someone get temporary access to a table?"
+a = "They ask for it by name with a purpose and a number of days. Whoever holds Manage on the table approves it in the console or the API, and the grant lapses on its own. A grant is something policy reads, not a rule, so a policy can still mask the PII columns. Asking does not reveal whether a table exists."
 
 [[extra.faq]]
 q = "How is Rustberg different from Apache Polaris, Lakekeeper or Unity Catalog?"

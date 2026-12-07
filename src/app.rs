@@ -233,6 +233,8 @@ pub struct AppState {
     pub auditor: Arc<crate::auth::Auditor>,
     /// Where table-change CloudEvents go, when configured.
     pub events: Option<crate::events::Events>,
+    /// The longest term a grant may run, in days (`[grants] max_days`).
+    pub grant_max_days: u32,
     /// Fallback warehouse, for a namespace whose catalog declares none.
     ///
     /// **Prefer [`warehouse_for`](Self::warehouse_for).** Under federation this
@@ -699,6 +701,8 @@ pub struct AppBuilder {
     auditor: Option<Arc<crate::auth::Auditor>>,
     /// Where table-change CloudEvents go.
     events: Option<crate::events::Events>,
+    /// The longest term a grant may run, in days.
+    grant_max_days: Option<u32>,
     /// The identity provider's token endpoint, advertised to clients.
     oauth2_server_uri: Option<String>,
     /// Credential vending, from the `[credentials]` config section.
@@ -908,6 +912,12 @@ impl AppBuilder {
     /// Sends a CloudEvent for every table change to `events`.
     pub fn with_events(mut self, events: crate::events::Events) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Caps how long a grant may run, in days. Defaults to 90.
+    pub fn with_grant_max_days(mut self, days: u32) -> Self {
+        self.grant_max_days = Some(days);
         self
     }
 
@@ -1546,6 +1556,7 @@ impl AppBuilder {
                 .auditor
                 .unwrap_or_else(|| Arc::new(crate::auth::Auditor::disabled())),
             events: self.events,
+            grant_max_days: self.grant_max_days.unwrap_or(90),
             default_warehouse: DefaultWarehouse::new(warehouse_location),
             location_scope: self.location_scope,
             default_tenant_id,

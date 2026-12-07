@@ -118,6 +118,10 @@ fail_closed = true
 # url       = "http://bergman:9090/events?catalog=lake"
 # token_env = "RUSTBERG_EVENTS_TOKEN"   # sent as a bearer token; unset is a startup failure
 
+# ── Grants (read access a table's owner approves, for a purpose and a term) ──
+[grants]
+max_days = 90             # the longest term a grant may run, 1–3650
+
 # ── Storage access for engines ───────────────────────────────────────────────
 # Engines ask with X-Iceberg-Access-Delegation: vended-credentials (a short-lived
 # credential for one table) or remote-signing (no credential; every request is

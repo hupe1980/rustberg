@@ -7,8 +7,8 @@ import axe from "axe-core";
 import App from "./App.svelte";
 import { forget, remember } from "./lib/session";
 
-const identity = (name: string, roles: string[]) => ({
-  principal: { id: `id-${name}`, name, principal_type: "api_key", tenant_id: "acme", roles, auth_method: "api_key" },
+const identity = (name: string, roles: string[], purposes: string[] = []) => ({
+  principal: { id: `id-${name}`, name, principal_type: "api_key", tenant_id: "acme", roles, purposes, auth_method: "api_key" },
 });
 const policy = (sequence: number, source: string, note?: string) => ({
   sequence,
@@ -54,10 +54,31 @@ let who = identity("bob", ["analyst"]);
 const seeded = () => policy(1, "permit(principal, action, resource);\n", "Seeded");
 let current = seeded();
 const puts: unknown[] = [];
+const asks: { path: string; body: unknown }[] = [];
+const pendingGrant = () => ({
+  id: "g-1",
+  principal: { kind: "api_key", id: "id-carol" },
+  purpose: "model-training",
+  days: 14,
+  state: "pending",
+  reason: "Train the churn model",
+  "requested-at": new Date(Date.now() - 3_600_000).toISOString(),
+  namespace: ["sales"],
+  table: "orders",
+});
+let review: Record<string, unknown>[] = [];
 
+const asked: string[] = [];
 function route(method: string, path: string, body?: string, signedIn = true): [number, unknown] {
+  asked.push(path);
   if (!signedIn) return [401, { error: { message: "Sign in first.", type: "NotAuthorized", code: 401 } }];
   if (path === "/auth/context") return [200, who];
+  if (path === "/management/v1/grants") return [200, { review, mine: [] }];
+  if (method === "POST" && path.includes("/grants")) {
+    asks.push({ path, body: JSON.parse(body ?? "{}") });
+    if (path.endsWith("/approve")) review = review.map((g) => ({ ...g, state: "approved", "expires-at": new Date(Date.now() + 7 * 86_400_000).toISOString() }));
+    return [path.endsWith("/grants") ? 202 : 200, { id: "g-2", state: "pending" }];
+  }
   if (method === "PUT" && path === "/management/v1/namespaces/sales/tables/orders/labels") {
     puts.push(JSON.parse(body ?? "{}"));
     return [200, JSON.parse(body ?? "{}")];
@@ -175,6 +196,9 @@ beforeEach(async () => {
   current = seeded();
   actions = 0;
   puts.length = 0;
+  asks.length = 0;
+  asked.length = 0;
+  review = [];
 });
 afterEach(() => {
   if (app) unmount(app);
@@ -339,5 +363,54 @@ describe("actions a person needs", () => {
     expect(puts).toHaveLength(1);
     expect(document.body.textContent).toContain("Installed as revision 2");
     expect(actions).toBeLessThanOrEqual(3);
+  });
+});
+
+describe("access", () => {
+  it("an owner shortens and approves a request; a requester asks by name", async () => {
+    review = [pendingGrant()];
+    await start(identity("bob", ["steward"], ["model-training"]));
+    await open("#/access");
+    expect(document.body.textContent).toContain("To review");
+    expect(document.body.textContent).toContain("Train the churn model");
+    expect(await violations()).toEqual([]);
+
+    const term = document.querySelector<HTMLInputElement>(".term input")!;
+    term.value = "7";
+    term.dispatchEvent(new Event("input", { bubbles: true }));
+    await click(/Approve/);
+    expect(asks.at(-1)).toEqual({ path: "/management/v1/namespaces/sales/tables/orders/grants/g-1/approve", body: { days: 7 } });
+    expect(document.body.textContent).toContain("Active grants on your tables");
+    expect(await violations()).toEqual([]);
+
+    await open("#/access/request/sales/orders");
+    expect(document.querySelector<HTMLInputElement>('input[placeholder="namespace.table"]')!.value).toBe("sales.orders");
+    document.querySelector<HTMLFormElement>("form.ask")!.requestSubmit();
+    await settle();
+    expect(asks.at(-1)).toEqual({
+      path: "/management/v1/namespaces/sales/tables/orders/grants",
+      body: { purpose: "model-training", days: 30 },
+    });
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("If sales.orders exists");
+    expect(await violations()).toEqual([]);
+  });
+
+  it("a table you may not see offers to ask its owners, and its namespace is listed once per opening", async () => {
+    await start(identity("bob", ["analyst"], ["model-training"]));
+    await open("#/catalog/table/crm/people");
+    // The sidebar opens the selection's namespace; one that fails to load is not retried in a loop.
+    const count = (path: string) => asked.filter((p) => p === path).length;
+    expect(count("/v1/namespaces/crm/tables")).toBe(count("/v1/namespaces/crm/tables/people"));
+    const ask = [...document.querySelectorAll("a")].find((a) => a.textContent?.includes("Ask for access"));
+    expect(ask?.getAttribute("href")).toBe("#/access/request/crm/people");
+    expect(await violations()).toEqual([]);
+  });
+
+  it("does not offer approval of your own request", async () => {
+    review = [{ ...pendingGrant(), principal: { kind: "api_key", id: "id-carol" } }];
+    await start(identity("carol", ["steward"], ["model-training"]));
+    await open("#/access");
+    expect(document.body.textContent).toContain("another owner decides");
+    expect(() => button(/Approve/)).toThrow();
   });
 });

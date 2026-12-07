@@ -47,6 +47,7 @@ use crate::app::AppState;
 use crate::auth::{Action, AuthzContext, AuthzDecision, Obligations, Principal, RequestContext};
 use crate::auth::{Resource, ResourceType};
 use crate::error::{AppError, Result};
+use crate::governance::Governance;
 use crate::labels::Labels;
 
 /// What a request is aimed at, for building the resource and the not-found error.
@@ -208,16 +209,25 @@ pub async fn authorize(
     };
 
     // Read before the decision, because policy reads them: object labels are
-    // the table's Cedar tags, and field labels resolve `@mask_label`.
-    let labels = match target {
+    // the table's Cedar tags, field labels resolve `@mask_label`, and a grant
+    // is `context.grant`.
+    let governance = match target {
         Target::Table(name) => {
             state
                 .catalog
-                .table_labels(&TableIdent::new(namespace.clone(), name.to_string()))
+                .table_governance(&TableIdent::new(namespace.clone(), name.to_string()))
                 .await?
         }
-        _ => Labels::default(),
+        _ => Governance::default(),
     };
+    let mut request = request.clone();
+    request.grant = None;
+    if principal.tenant_id() == owner {
+        request.grant = governance
+            .active_grant(principal, request.purpose.as_deref(), chrono::Utc::now())
+            .map(|grant| grant.id.clone());
+    }
+    let labels = governance.labels;
 
     let context = AuthzContext::new(
         principal.clone(),
@@ -333,6 +343,14 @@ pub(super) fn record_decision(
     .with_referenced_by(&context.request.referenced_by)
     .with_purpose(context.request.purpose.as_deref())
     .with_user_agent(context.request.user_agent.as_deref())
+    // Policy saw a grant only on `Read`, so only a `Read` names one.
+    .with_grant(
+        context
+            .request
+            .grant
+            .as_deref()
+            .filter(|_| *action == Action::Read),
+    )
     // Which rule decided, and which policy set it came from. Without these the
     // record says what happened but never why, which is the half an operator
     // actually needs.

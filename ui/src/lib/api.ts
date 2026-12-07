@@ -70,6 +70,7 @@ export type Identity = {
     principal_type: string;
     tenant_id: string;
     roles: string[];
+    purposes: string[];
     auth_method: string;
     expires_at?: string;
   };
@@ -184,6 +185,40 @@ export async function loadTableGraded(ns: string[], name: string): Promise<{ tab
 /** Replaces a table's labels; the server checks `Manage` and the field ids. */
 export const putLabels = async (ns: string[], name: string, labels: Labels) =>
   (await call<Labels>("PUT", `/management/v1/namespaces/${nsPath(ns)}/tables/${encodeURIComponent(name)}/labels`, labels)).data;
+
+// ── Grants ─────────────────────────────────────────────────────────────────
+
+export type GrantState = "pending" | "approved" | "denied" | "revoked";
+export type Grant = {
+  id: string;
+  principal: { kind: "user" | "api_key"; id: string };
+  purpose: string;
+  days: number;
+  state: GrantState;
+  reason?: string;
+  "requested-at": string;
+  "decided-by"?: string;
+  "decided-at"?: string;
+  note?: string;
+  "expires-at"?: string;
+};
+export type TableGrant = Grant & { namespace: string[]; table: string };
+export type Inbox = { review: TableGrant[]; mine: TableGrant[] };
+
+const grantsPath = (ns: string[], name: string) =>
+  `/management/v1/namespaces/${nsPath(ns)}/tables/${encodeURIComponent(name)}/grants`;
+
+/** What to review, and what you hold. */
+export const inbox = () => get<Inbox>("/management/v1/grants");
+/** Asks for Read. Answers the same whether or not the table exists. */
+export const askAccess = async (ns: string[], name: string, body: { purpose: string; days: number; reason?: string }) =>
+  (await call<{ id: string; state: GrantState }>("POST", grantsPath(ns, name), body)).data;
+/** Approves, denies or revokes; the server checks `Manage` and refuses your own request. */
+export const decideGrant = async (
+  g: TableGrant,
+  verb: "approve" | "deny" | "revoke",
+  body: { days?: number; note?: string } = {},
+) => (await call<Grant>("POST", `${grantsPath(g.namespace, g.table)}/${encodeURIComponent(g.id)}/${verb}`, body)).data;
 
 /** Who a preview is about. Always in the signed-in person's own tenant. */
 export type Subject = { id: string; kind: "user" | "api_key"; roles: string[] };

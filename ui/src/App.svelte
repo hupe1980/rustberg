@@ -8,13 +8,14 @@
   import Outline, { type Known, type Selection } from "./components/Outline.svelte";
   import Catalog from "./places/Catalog.svelte";
   import Policies from "./places/Policies.svelte";
+  import Access from "./places/Access.svelte";
   import You from "./places/You.svelte";
-  import { ApiError, get, listNamespaces, listTables, listViews, nsPath, whenUnauthorized, type Ident, type Identity, type Subject } from "./lib/api";
+  import { ApiError, get, inbox, listNamespaces, listTables, listViews, nsPath, whenUnauthorized, type Ident, type Identity, type Subject } from "./lib/api";
   import { credential, forget, remember } from "./lib/session";
   import { copy } from "./lib/clipboard";
   import { ident } from "./lib/format";
 
-  type Place = "catalog" | "policies" | "you";
+  type Place = "catalog" | "policies" | "access" | "you";
 
   let phase = $state<"starting" | "signin" | "ready">("starting");
   let identity = $state<Identity | null>(null);
@@ -34,6 +35,9 @@
   let known = $state<Known[]>([]);
   let rootCount = $state<number | null>(null);
   let copiedLine = $state(false);
+  // Requests waiting on this person, shown on the sidebar so an owner sees them from anywhere.
+  let toReview = $state(0);
+  let askFor = $state("");
 
   // ── Session ──────────────────────────────────────────────────────────────
   async function start() {
@@ -84,12 +88,16 @@
     phase = "signin";
   }
 
-  // ── Routing: #/catalog[/table|view/<ns>/<name>] · #/policies[/versions] · #/you ──
+  // ── Routing: #/catalog[/table|view/<ns>/<name>] · #/policies[/versions] · #/access[/request/<ns>/<name>] · #/you ──
   function route() {
     const [, p, kind, ns, name] = location.hash.split("/");
     if (p === "policies") {
       place = "policies";
       if (kind === "versions") versionsRequested++;
+    } else if (p === "access") {
+      place = "access";
+      // #/access/request/<ns>/<name>: the form, filled in.
+      askFor = kind === "request" && ns && name ? `${decodeURIComponent(ns).split("\u001f").join(".")}.${decodeURIComponent(name)}` : "";
     } else if (p === "you") place = "you";
     else {
       place = "catalog";
@@ -138,13 +146,21 @@
   $effect(() => {
     if (paletteOpen) void indexCatalog();
   });
+  // The review badge, from the first screen on; the Access page keeps it current after that.
+  $effect(() => {
+    if (phase === "ready" && !dev)
+      void inbox()
+        .then((i) => (toReview = i.review.filter((g) => g.state === "pending").length))
+        .catch(() => {});
+  });
 
   // ── Commands ─────────────────────────────────────────────────────────────
   const commands = $derived<Command[]>([
     { id: "p-catalog", title: "Catalog", hint: "⌘1", icon: "catalog", run: () => go("#/catalog") },
     { id: "p-policies", title: "Policies", hint: "⌘2", icon: "policy", run: () => go("#/policies") },
     { id: "p-versions", title: "Policy versions", icon: "versions", run: () => go("#/policies/versions") },
-    { id: "p-you", title: "You", hint: "⌘3", icon: "person", run: () => go("#/you") },
+    { id: "p-access", title: "Access", hint: "⌘3", icon: "key", run: () => go("#/access") },
+    { id: "p-you", title: "You", hint: "⌘4", icon: "person", run: () => go("#/you") },
     { id: "a-connect", title: "Connect a client", icon: "plug", run: () => (connectOpen = true) },
     ...(dev
       ? []
@@ -176,9 +192,9 @@
     if (k === "k") {
       e.preventDefault();
       paletteOpen = !paletteOpen;
-    } else if (k === "1" || k === "2" || k === "3") {
+    } else if (k === "1" || k === "2" || k === "3" || k === "4") {
       e.preventDefault();
-      go(k === "1" ? "#/catalog" : k === "2" ? "#/policies" : "#/you");
+      go({ "1": "#/catalog", "2": "#/policies", "3": "#/access", "4": "#/you" }[k]);
     } else if (k === "i" && place === "catalog") {
       e.preventDefault();
       inspector = !inspector;
@@ -186,7 +202,7 @@
   }
 
   const title = $derived(
-    place === "policies" ? "Policies" : place === "you" ? "You" : selection ? ident(selection.namespace, selection.name) : "Catalog",
+    place === "policies" ? "Policies" : place === "access" ? "Access" : place === "you" ? "You" : selection ? ident(selection.namespace, selection.name) : "Catalog",
   );
   const createLine = `catalog.create_namespace("analytics")`;
 </script>
@@ -224,10 +240,11 @@
       <div class="brand"><Symbol name="catalog" size={18} /><span>Rustberg</span></div>
       <nav aria-label="Places">
         <ul class="places">
-          {#each [["catalog", "Catalog", "catalog", "⌘1"], ["policies", "Policies", "policy", "⌘2"], ["you", "You", "person", "⌘3"]] as [id, label, icon, hint] (id)}
+          {#each [["catalog", "Catalog", "catalog", "⌘1"], ["policies", "Policies", "policy", "⌘2"], ["access", "Access", "key", "⌘3"], ["you", "You", "person", "⌘4"]] as [id, label, icon, hint] (id)}
             <li>
               <button class:on={place === id} aria-current={place === id ? "page" : undefined} onclick={() => go(`#/${id}`)}>
-                <Symbol name={icon!} size={16} /><span>{label}</span><span class="hint">{hint}</span>
+                <Symbol name={icon!} size={16} /><span>{label}</span>
+                {#if id === "access" && toReview > 0}<span class="badge" aria-label={`${toReview} to review`}>{toReview}</span>{:else}<span class="hint">{hint}</span>{/if}
               </button>
             </li>
           {/each}
@@ -291,6 +308,8 @@
           {/if}
         {:else if place === "policies"}
           <Policies {versionsRequested} me={identity?.principal.id ?? ""} />
+        {:else if place === "access"}
+          <Access {identity} {dev} {askFor} onreview={(n) => (toReview = n)} onopen={select} />
         {:else}
           <You {identity} {dev} onconnect={() => (connectOpen = true)} onsignout={signOut} />
         {/if}
@@ -443,6 +462,15 @@
   .hint {
     font-size: 11px;
     color: var(--muted);
+  }
+  .badge {
+    min-width: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font: 600 11px/18px var(--font);
+    text-align: center;
   }
   .outline {
     flex: 1;

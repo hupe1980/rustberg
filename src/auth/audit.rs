@@ -13,7 +13,7 @@
 //!
 //! # What is recorded
 //!
-//! Five things, one per [`AuditAction`]. The list is closed: a variant nothing
+//! Six things, one per [`AuditAction`]. The list is closed: a variant nothing
 //! emits is a claim about the trail that reading the trail disproves.
 //!
 //! | Action | Emitted by | Fails the request if unrecordable |
@@ -23,6 +23,7 @@
 //! | [`VendCredentials`](AuditAction::VendCredentials) | `loadTable`, `/credentials` | when a write credential was granted |
 //! | [`SignRequest`](AuditAction::SignRequest) | `/sign` | when a write signature was minted |
 //! | [`RateLimit`](AuditAction::RateLimit) | the auth middleware | no |
+//! | [`Grant`](AuditAction::Grant) | the grants API | when access was approved or revoked |
 //!
 //! Every "yes" in that column is a grant that happened. Handing an engine a
 //! credential that can `PutObject`, or signing a `DeleteObjects`, changes what
@@ -96,6 +97,9 @@ pub enum AuditAction {
     SignRequest,
     /// A request was refused by a rate limit.
     RateLimit,
+    /// Access was requested, approved, denied or revoked.
+    /// [`AuditEvent::operation`] names which, [`AuditEvent::grant_id`] the grant.
+    Grant,
 }
 
 /// How the audited event turned out.
@@ -288,6 +292,12 @@ pub struct AuditEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
 
+    /// The grant this record is about, or the grant a `Read` was decided
+    /// under — present on both, so a grant's whole life and every read it
+    /// opened join on one id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+
     /// Anything else the recording site wanted to carry.
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub details: HashMap<String, String>,
@@ -335,6 +345,7 @@ impl AuditEvent {
             referenced_by: Vec::new(),
             user_agent: None,
             purpose: None,
+            grant_id: None,
             policy_set_version: None,
             details: HashMap::new(),
             error: None,
@@ -464,9 +475,34 @@ impl AuditEvent {
         .with_operation(scope)
     }
 
+    /// Access was requested, approved, denied or revoked.
+    ///
+    /// `operation` is `request`, `approve`, `deny` or `revoke`. A request for
+    /// a table that does not exist is recorded too, as `request` with no
+    /// grant: it answers the caller like any other, and the trail is where an
+    /// administrator sees somebody probing for names.
+    pub fn grant(operation: &str, table: &str, grant_id: Option<&str>) -> Self {
+        let mut event = Self::new(
+            AuditCategory::Authorization,
+            AuditAction::Grant,
+            AuditOutcome::Success,
+        )
+        .with_operation(operation)
+        .with_resource("table", table);
+        event.grant_id = grant_id.map(str::to_string);
+        event
+    }
+
     // ========================================================================
     // Builders
     // ========================================================================
+
+    /// Records the grant a decision was made under.
+    #[must_use]
+    pub fn with_grant(mut self, grant_id: Option<&str>) -> Self {
+        self.grant_id = grant_id.map(str::to_string);
+        self
+    }
 
     /// Sets what was being done.
     fn with_operation<S: Into<String>>(mut self, operation: S) -> Self {

@@ -146,6 +146,13 @@
         "null"
       ]
     },
+    "grant_id": {
+      "description": "The grant this record is about, or the grant a `Read` was decided\nunder — present on both, so a grant's whole life and every read it\nopened join on one id.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "details": {
       "description": "Anything else the recording site wanted to carry.",
       "type": "object",
@@ -224,6 +231,11 @@
           "description": "A request was refused by a rate limit.",
           "type": "string",
           "const": "rate_limit"
+        },
+        {
+          "description": "Access was requested, approved, denied or revoked.\n[`AuditEvent::operation`] names which, [`AuditEvent::grant_id`] the grant.",
+          "type": "string",
+          "const": "grant"
         }
       ]
     },

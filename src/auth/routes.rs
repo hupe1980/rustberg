@@ -41,6 +41,8 @@ pub struct PrincipalInfo {
     pub tenant_id: String,
     /// Roles carried by the credential. These become Cedar groups.
     pub roles: Vec<String>,
+    /// Purposes the credential attests; a request acts for one of them.
+    pub purposes: Vec<String>,
     /// How the principal authenticated: `api_key`, `jwt`, `host`, `internal`
     /// or `none`.
     pub auth_method: String,
@@ -85,6 +87,7 @@ pub async fn get_auth_context(
             principal_type: principal_type.to_string(),
             tenant_id: principal.tenant_id().to_string(),
             roles,
+            purposes: principal.purposes().iter().cloned().collect(),
             auth_method: auth_method.to_string(),
             expires_at: principal.expires_at().map(|dt| dt.to_rfc3339()),
         },
@@ -178,6 +181,7 @@ mod tests {
                 principal_type: "service".into(),
                 tenant_id: "acme".into(),
                 roles: vec!["writer".into()],
+                purposes: vec![],
                 auth_method: "api_key".into(),
                 expires_at: None,
             },
@@ -207,6 +211,7 @@ mod tests {
                 principal_type: "user".into(),
                 tenant_id: "t".into(),
                 roles: vec![],
+                purposes: vec![],
                 auth_method: "jwt".into(),
                 expires_at: None,
             },

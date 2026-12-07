@@ -6,6 +6,7 @@
 <script lang="ts">
   // The catalog as a Finder-style outline: namespaces disclose their children, tables and views on first
   // open. Arrow keys move, → opens, ← closes, Enter selects.
+  import { untrack } from "svelte";
   import Symbol from "./Symbol.svelte";
   import { listNamespaces, listTables, listViews, type Ident } from "../lib/api";
 
@@ -50,9 +51,11 @@
   });
 
   // Whatever is selected — from a click, ⌘K or a link — is visible here: its namespaces are opened.
+  // Untracked: opening reads each node's state, and a namespace that fails to load would otherwise
+  // re-run this effect, and its request, without end.
   $effect(() => {
     const ns = selected?.namespace;
-    if (roots && ns) void reveal(ns);
+    if (roots && ns) untrack(() => void reveal(ns));
   });
 
   async function toggle(ns: string[], open?: boolean) {

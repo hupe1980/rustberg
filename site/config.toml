@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/rustberg"
 title = "Rustberg"
-description = "A policy-first Apache Iceberg REST catalog. Cedar authorization on every request, row filters and column masks enforced and graded, masks by field label, storage access scoped to what policy allows, and an audit trail with a published schema — a single Rust binary, and an embeddable crate."
+description = "A policy-first Apache Iceberg REST catalog. Cedar authorization on every request, row filters and column masks enforced and graded, masks by field label, time-boxed grants a data owner approves, storage access scoped to what policy allows, and an audit trail with a published schema — a single Rust binary, and an embeddable crate."
 default_language = "en"
 author = "hupe1980"
 

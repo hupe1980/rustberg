@@ -4,7 +4,7 @@
   import Symbol from "../components/Symbol.svelte";
   import CodeView from "../components/CodeView.svelte";
   import type { Selection } from "../components/Outline.svelte";
-  import { ApiError, explain, loadTableGraded, putLabels, tableAccess, type AccessRow, loadView, type Explain, type LoadTable, type LoadView, type Schema, type Subject } from "../lib/api";
+  import { ApiError, explain, loadTableGraded, putLabels, tableAccess, type AccessRow, loadView, nsPath, type Explain, type LoadTable, type LoadView, type Schema, type Subject } from "../lib/api";
   import { fieldLabels, formatPairs, toLabels } from "../lib/labels";
   import { strength, type Grade } from "../lib/grade";
   import { ago, ident, typeName, when } from "../lib/format";
@@ -170,6 +170,9 @@
         <div>
           <strong>{error.status === 404 || error.status === 403 ? "Not visible to you" : "Could not load this"}</strong>
           <p class="muted">{error.message}</p>
+          {#if selection.kind === "table" && (error.status === 404 || error.status === 403)}
+            <p><a class="btn" href={`#/access/request/${nsPath(selection.namespace)}/${encodeURIComponent(selection.name)}`}><Symbol name="key" size={14} />Ask for access</a></p>
+          {/if}
           {#if error.reference}
             <p class="reference small">
               <span class="muted">Reference</span>

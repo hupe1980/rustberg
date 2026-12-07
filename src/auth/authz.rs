@@ -283,6 +283,11 @@ pub struct RequestContext {
     /// The client's `User-Agent`. Recorded, never consulted: the REST spec says a
     /// server must not authorize on it, so it is not in Cedar's context.
     pub user_agent: Option<String>,
+    /// The approved grant this `Read` is made under, by id: set by the guard
+    /// only while one matches the caller, the table and [`purpose`](Self::purpose).
+    /// Policy reads it as `context.grant`, and only on `Read` — a grant never
+    /// reaches a write, whatever the permit that tests it says.
+    pub grant: Option<String>,
 }
 
 impl RequestContext {
@@ -295,6 +300,7 @@ impl RequestContext {
             referenced_by: Vec::new(),
             purpose: None,
             user_agent: None,
+            grant: None,
         }
     }
 

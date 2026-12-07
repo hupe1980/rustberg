@@ -1,6 +1,6 @@
 +++
 title = "Console"
-description = "The built-in web console: browse the catalog as yourself, see what is restricted for you and how strongly it holds, preview anyone else's view, and edit, review and restore the policy set."
+description = "The built-in web console: browse the catalog as yourself, see what is restricted for you and how strongly it holds, preview anyone else's view, ask for and approve access, and edit, review and restore the policy set."
 weight = 13
 +++
 
@@ -21,7 +21,7 @@ Paste an API key or a JWT. It is kept in this browser tab only
 closes or on **Sign out** (**You** page). With `--dev --no-auth` you are signed
 in automatically.
 
-## Three places
+## Four places
 
 **Catalog** (⌘1): namespaces, tables and views in a sidebar. A table opens on
 **What you can see**:
@@ -77,7 +77,23 @@ format version and the table's labels.
 
 {{ <shot name="versions" alt="The Versions sheet: revision 1 selected, with the lines restoring it would remove." caption="Versions: what restoring revision 1 would change." /> }}
 
-**You** (⌘3): your principal, tenant and roles, and **Connect a client**:
+**Access** (⌘3): read access you ask a table's owners for, and — if you own
+tables — the requests waiting on you (the sidebar counts them).
+
+- **Ask for access**: the table, a purpose your credential attests, the days and
+  why. A table you may not see offers **Ask for access** with its name filled
+  in. The answer is the same whether or not the table exists; you hear back when
+  an owner approves.
+- **To review**: who asks, for what and why. **Approve** (optionally for fewer
+  days) or **Deny**; your own request waits for another owner. Active grants on
+  your tables can be **revoked** at once.
+- **Your access**: your approved grants and the time each has left.
+
+See [Grants](@/docs/authorization.md#grants).
+
+{{ <shot name="access" alt="The Access place: carol asks to read sales.orders for model-training for 14 days, with her reason, and alice can approve or deny." caption="Access: a request waiting on its owner, with the purpose, the term and the reason." /> }}
+
+**You** (⌘4): your principal, tenant and roles, and **Connect a client**:
 copyable PyIceberg, Spark, Trino and DuckDB configuration with this server's
 address filled in. The credential is hidden until shown; **Copy** takes the full
 value. See [Clients and engines](@/docs/clients.md).

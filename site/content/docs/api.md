@@ -55,6 +55,7 @@ GET /auth/context
     "principal_type": "api_key",
     "tenant_id": "acme",
     "roles": ["admin"],
+    "purposes": ["analytics"],
     "auth_method": "api_key",
     "expires_at": "2026-01-25T12:00:00+00:00"
   }
@@ -63,7 +64,8 @@ GET /auth/context
 
 Reports the caller's own identity only. Check `roles` when policies do not match:
 they become Cedar groups, so `Group::"analysts"` matches nothing if the
-credential says `analyst`. `expires_at` is omitted for a non-expiring credential.
+credential says `analyst`. `purposes` are those the credential attests, one of
+which a request acts for. `expires_at` is omitted for a non-expiring credential.
 
 There is **no capability summary**: authorization is per-resource and may depend
 on request context, so ask about a specific resource.
@@ -1005,7 +1007,7 @@ GET /ready
 ```json
 {
   "status": "ready",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "timestamp": 1704067200,
   "components": {
     "catalog": { "status": "ready" },
@@ -1086,6 +1088,7 @@ These are the exact `type` values the server emits.
 | 404 | NoSuchReferenceException | Branch or tag not in this table |
 | 404 | NoSuchPlanIdException | Every plan completes inline; see [Scan planning](#scan-planning) |
 | 404 | NoSuchPlanTaskException | The same, for `fetchScanTasks` |
+| 404 | NoSuchGrantException | The table has no grant with that id (management grants API) |
 | 404 | NotFoundException | The path is not part of this catalog's API |
 | 405 | MethodNotAllowedException | The path exists but does not take that method |
 | 409 | AlreadyExistsException | Namespace already exists, or the identifier is already a table **or** a view — see [one name, one thing](#one-name-one-thing) |
@@ -1549,6 +1552,10 @@ which `GET /v1/config` describes completely.
 | `GET` | `/management/v1/namespaces/{namespace}/tables/{table}/access` | `Read` on the policy set **and** on the table |
 | `GET` | `/management/v1/namespaces/{namespace}/tables/{table}/labels` | `Read` on the table |
 | `PUT` | `/management/v1/namespaces/{namespace}/tables/{table}/labels` | `Manage` on the table |
+| `POST` | `/management/v1/namespaces/{namespace}/tables/{table}/grants` | an authenticated caller with an attested purpose |
+| `GET` | `/management/v1/namespaces/{namespace}/tables/{table}/grants` | `Manage` on the table |
+| `POST` | `/management/v1/namespaces/{namespace}/tables/{table}/grants/{id}/approve\|deny\|revoke` | `Manage` on the table |
+| `GET` | `/management/v1/grants` | an authenticated caller |
 
 `impact` takes `{ "source": "<candidate Cedar text>" }` and answers who would
 gain or lose which action on which table — and on the policy set — if it were
@@ -1587,6 +1594,36 @@ mount keeps no labels (`501`).
 { "object-labels": { "training": "allowed" },
   "fields": [{ "field-id": 3, "labels": { "classification": "pii" } }] }
 ```
+
+### Grants
+
+Ask a table's owners for read access, for one purpose and a term. What a grant
+opens is policy's to decide; see
+[authorization](@/docs/authorization.md#grants).
+
+```http
+POST /management/v1/namespaces/crm/tables/people/grants
+{ "purpose": "model-training", "days": 14, "reason": "Train the churn model" }
+```
+
+```json
+202 { "id": "0193…", "state": "pending" }
+```
+
+`purpose` must be one the caller's credential attests, and `days` 1 to
+`[grants] max_days` (`400` otherwise). The `202` is the same whether or not the
+table exists or is the caller's to see; nothing is stored for one that is not.
+Asking again for the same purpose replaces a pending request.
+
+An owner approves, denies or revokes with an optional body
+`{ "days": 7, "note": "…" }` — `days` only shortens an approval. Deciding your
+own request is `403`; a grant not in a state the verb applies to is `409`; an
+unknown id is `404` (`NoSuchGrantException`).
+
+`GET /management/v1/grants` is the caller's inbox: `review` holds pending
+requests and active grants on tables the caller may `Manage`, `mine` the
+caller's own approved grants. A pending or denied request is not shown to the
+requester.
 
 ---
 

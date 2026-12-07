@@ -1,6 +1,6 @@
 +++
 title = "Authorization"
-description = "Cedar policies over a resource hierarchy: path-scoped grants, tenant isolation, row filters, column masks by name or by field label, and the purpose a request is made for."
+description = "Cedar policies over a resource hierarchy: path-scoped grants, tenant isolation, row filters, column masks by name or by field label, the purpose a request is made for, and time-boxed grants a data owner approves."
 weight = 4
 +++
 ## Overview
@@ -83,7 +83,7 @@ namespace Rustberg {
     appliesTo {
       principal: [User, ApiKey],
       resource: [Tenant, Namespace, Table, View, PolicySet],
-      context: { utc_hour: Long, source_ip?: ipaddr, purpose?: String }
+      context: { utc_hour: Long, source_ip?: ipaddr, purpose?: String, grant?: String }
     };
 }
 ```
@@ -118,6 +118,7 @@ can rename its own tables.
 | `utc_hour` | `Long` | Hour of day, 0–23, **always UTC** |
 | `source_ip` | `ipaddr` | Address the request came from. **Optional** — see below |
 | `purpose` | `String` | Why the caller reads, as its credential attests. **Optional** — see [Purpose](#purpose) |
+| `grant` | `String` | Id of the approved grant this read is made under. **Optional**, and only on `Read` — see [Grants](#grants) |
 
 `utc_hour` is UTC, so a policy's meaning does not change with region or daylight
 saving.
@@ -203,6 +204,42 @@ not forwarded to a mount.
 
 ---
 
+## Grants
+
+A **grant** is read access a table's owner approves for one principal, one
+purpose and a fixed term. The requester asks by name; an owner approves in the
+console or the [API](@/docs/api.md#grants); the access lapses on its own.
+
+- **An owner is whoever holds `Manage` on the table.** Ownership is policy, so
+  it can follow a namespace subtree. Nobody approves their own request.
+- **A grant is data a policy reads, not a permit.** While an approved grant
+  matches the caller, the table and the request's [purpose](#purpose), a `Read`
+  carries `context.grant`. The policy that tests it decides what it opens.
+- **Only `Read`.** `context.grant` is never set on any other action, so a
+  careless `permit(principal, action, resource) when { context has grant }`
+  still opens nothing but reads.
+- **A term, always.** At most `[grants] max_days` (default 90). The approver may
+  shorten it, and may revoke at once.
+- **Asking reveals nothing.** A request for a table that does not exist, or that
+  belongs to another tenant, gets the same `202` as a real one. The requester
+  hears back only when an owner approves.
+
+The [default policies](#default-policies) open the whole table to a grant
+holder. To grant a masked view instead, replace that permit with an annotated
+one. For a requester only the grant admits, the mask then holds:
+
+```cedar
+@mask_label("classification=pii")
+permit(principal, action == Rustberg::Action::"Read", resource is Rustberg::Table)
+  when { context has grant && resource.tenant == principal.tenant };
+```
+
+A granted table opens by name; it is not added to the requester's listings.
+Every request, approval, denial and revocation is audited, and each read made
+under a grant names it in `grant_id`, so one id joins the whole story.
+
+---
+
 ## Default policies
 
 Without configuration, Rustberg loads these:
@@ -230,6 +267,14 @@ permit(
   ],
   resource
 ) when { resource.tenant == principal.tenant };
+
+// Grants: whoever holds an approved grant reads the table, for the grant's
+// purpose, until it lapses. Approving needs Manage, which admins hold.
+permit(
+  principal,
+  action == Rustberg::Action::"Read",
+  resource is Rustberg::Table
+) when { context has grant && resource.tenant == principal.tenant };
 ```
 
 Every rule requires the resource to belong to the caller's own tenant: **tenant

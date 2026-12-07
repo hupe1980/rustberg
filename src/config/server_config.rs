@@ -514,6 +514,10 @@ pub struct RustbergConfig {
     #[serde(default)]
     pub events: Option<crate::events::EventsConfig>,
 
+    /// Access grants a table's owners approve.
+    #[serde(default)]
+    pub grants: GrantsConfig,
+
     /// Federated mounts, keyed by top-level namespace.
     ///
     /// Empty — the default — means one catalog and no routing.
@@ -1072,6 +1076,27 @@ fn default_log_level() -> String {
 // Configuration Loader
 // ============================================================================
 
+/// `[grants]`: access a table's owners approve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantsConfig {
+    /// The longest term a grant may be requested or approved for, in days.
+    #[serde(default = "default_grant_max_days")]
+    pub max_days: u32,
+}
+
+impl Default for GrantsConfig {
+    fn default() -> Self {
+        Self {
+            max_days: default_grant_max_days(),
+        }
+    }
+}
+
+fn default_grant_max_days() -> u32 {
+    90
+}
+
 /// Errors that can occur when loading configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -1111,6 +1136,13 @@ impl RustbergConfig {
     ///
     /// Returns [`ConfigError::ValidationError`] describing the first problem found.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=3650).contains(&self.grants.max_days) {
+            return Err(ConfigError::ValidationError(format!(
+                "[grants] max_days is {}; it must be between 1 and 3650. A grant that \
+                 does not lapse is a permit, and belongs in the policy set.",
+                self.grants.max_days
+            )));
+        }
         // Entries sharing a name are one principal with several secrets — how a key is rotated. One principal
         // has one tenant and one set of roles, or which grants apply would depend on which secret was shown.
         let mut seen: HashMap<&str, &ApiKeyConfig> = HashMap::new();
@@ -1219,6 +1251,7 @@ impl RustbergConfig {
             // file, and a sample that looks configured but names a role nobody
             // owns fails at startup for a reason the operator did not choose.
             events: None,
+            grants: GrantsConfig::default(),
             credentials: CredentialsConfig::default(),
             // No mounts in the sample: federation is opt-in, and a sample
             // naming catalogs nobody has would fail at startup.
@@ -1425,6 +1458,24 @@ mod tests {
 
         let result = config.validate();
         assert!(result.is_err());
+    }
+
+    /// A grant always lapses, and within a bound a person can reason about.
+    #[test]
+    fn a_grant_term_is_bounded() {
+        for (days, ok) in [
+            (0, false),
+            (1, true),
+            (90, true),
+            (3650, true),
+            (3651, false),
+        ] {
+            let config = RustbergConfig {
+                grants: GrantsConfig { max_days: days },
+                ..Default::default()
+            };
+            assert_eq!(config.validate().is_ok(), ok, "max_days = {days}");
+        }
     }
 
     #[test]

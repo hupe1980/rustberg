@@ -1,12 +1,13 @@
 # Rustberg
 
-> A policy-first Apache Iceberg REST catalog in Rust. Cedar authorizes every request; row filters and column masks are enforced through server-side planning and pre-signed URLs; masks can follow field labels; storage credentials only narrow; every decision is audited against a published JSON Schema. Embedded redb or Postgres; one binary or an embeddable crate. Apache-2.0 OR MIT.
+> A policy-first Apache Iceberg REST catalog in Rust. Cedar authorizes every request; row filters and column masks are enforced through server-side planning and pre-signed URLs; masks can follow field labels; data owners approve read grants for a purpose and a term; storage credentials only narrow; every decision is audited against a published JSON Schema. Embedded redb or Postgres; one binary or an embeddable crate. Apache-2.0 OR MIT.
 
 ## Docs
 
 - [Getting started](https://hupe1980.github.io/rustberg/docs/getting-started/): run it, connect an engine, write a first policy
-- [Authorization](https://hupe1980.github.io/rustberg/docs/authorization/): Cedar schema, row filters, column masks, labels, purpose, enforcement grade
+- [Authorization](https://hupe1980.github.io/rustberg/docs/authorization/): Cedar schema, row filters, column masks, labels, purpose, grants, enforcement grade
 - [API](https://hupe1980.github.io/rustberg/docs/api/): Iceberg REST coverage, headers, management API, known limitations
+- [Console](https://hupe1980.github.io/rustberg/docs/console/): see what you may read, edit policy with its consequences, ask for and approve access
 - [Configuration](https://hupe1980.github.io/rustberg/docs/configuration/): every TOML key and environment variable
 - [Security](https://hupe1980.github.io/rustberg/docs/security/): threat model, audit records, audit JSON Schema
 - [Clients](https://hupe1980.github.io/rustberg/docs/clients/): PyIceberg, Spark, Trino, DuckDB

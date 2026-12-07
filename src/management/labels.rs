@@ -74,9 +74,15 @@ pub async fn put_labels(
     .await?;
     let loaded = state.catalog.load_table(&table).await?;
     let labels = labels.validated(loaded.metadata().current_schema())?;
-    state
+    let stored = state
         .catalog
-        .set_table_labels(&table, labels.clone())
+        .update_governance(
+            &table,
+            Box::new(move |governance| {
+                governance.labels = labels;
+                Ok(())
+            }),
+        )
         .await?;
-    Ok(AxumJson(labels))
+    Ok(AxumJson(stored.labels))
 }

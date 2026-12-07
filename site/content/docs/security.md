@@ -553,7 +553,7 @@ walk. The address is then unknown, so a policy guarded with
 
 ## Audit
 
-Everything security-relevant goes to **one sink**. There are exactly five event
+Everything security-relevant goes to **one sink**. There are exactly six event
 kinds:
 
 | `action` | `category` | Says | Refuses the request if unrecordable |
@@ -563,12 +563,14 @@ kinds:
 | `vend_credentials` | `storage_access` | what was vended, and whether it could **write** | when a write credential was **granted** |
 | `sign_request` | `storage_access` | what was signed, and **which objects** — or, for a restricted scan plan, how many files were pre-signed and **how strongly the restriction held** | when a write signature was **minted** |
 | `rate_limit` | `system` | which bucket ran out, `ip` or `tenant` | no |
+| `grant` | `authorization` | access `request`ed, `approve`d, `deny`ed or `revoke`d, with `grant_id` | when access was **approved** or **revoked** |
 
 Only grants are refused when unrecordable; a refusal never fails for that reason.
 See [fail-closed](#fail-closed).
 
 Permits are recorded as well as denials, so the trail answers "who read this
-table".
+table". A `Read` decided under a grant carries its `grant_id`, so a grant's
+whole life and every read it opened join on one id.
 
 ### Record shape
 
@@ -620,7 +622,7 @@ CREATE TABLE audit.rustberg (
   client_ip STRING, request_id STRING, client_request_id STRING,
   enforcement STRING, resource_type STRING, resource_id STRING,
   matched_policies ARRAY<STRING>, policy_set_version STRING,
-  referenced_by ARRAY<STRING>, user_agent STRING, purpose STRING,
+  referenced_by ARRAY<STRING>, user_agent STRING, purpose STRING, grant_id STRING,
   details MAP<STRING, STRING>, error STRING
 ) USING iceberg
 PARTITIONED BY (days(timestamp), tenant_id);

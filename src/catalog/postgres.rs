@@ -53,6 +53,7 @@ use iceberg::{
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
+use crate::governance::{Governance, GovernanceEdit, Grant};
 use crate::labels::Labels;
 
 use super::store::{CatalogStore, Entry, PART_SEPARATOR, Page, PageRequest, StorageHealthStatus};
@@ -65,7 +66,7 @@ use super::store::{CatalogStore, Entry, PART_SEPARATOR, Page, PageRequest, Stora
 /// by a different build is refused with a sentence naming both versions, rather
 /// than served with relations that are silently not there. See
 /// [`PostgresCatalog::reject_a_schema_this_build_does_not_know`].
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Maximum attempts for a commit losing its compare-and-swap.
 const COMMIT_MAX_RETRIES: u32 = 10;
@@ -230,6 +231,8 @@ impl PostgresCatalog {
                  -- Classification beside the pointer, never in the metadata.
                  -- Commits update the pointer columns only, so they keep it.
                  labels                     JSONB NOT NULL DEFAULT '{}'::jsonb,
+                 -- Access requests and grants, kept the same way.
+                 grants                     JSONB NOT NULL DEFAULT '[]'::jsonb,
                  PRIMARY KEY (namespace, name),
                  FOREIGN KEY (namespace, name)
                      REFERENCES rustberg_object_names (namespace, name)
@@ -1069,31 +1072,90 @@ impl CatalogStore for PostgresCatalog {
         self.table_pointer(table).await
     }
 
-    async fn table_labels(&self, table: &TableIdent) -> Result<Labels> {
-        let row: Option<(sqlx::types::Json<Labels>,)> =
-            sqlx::query_as("SELECT labels FROM rustberg_tables WHERE namespace = $1 AND name = $2")
-                .bind(Self::namespace_key(&table.namespace))
-                .bind(table.name())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(sql_err)?;
-        Ok(row.map(|(labels,)| labels.0).unwrap_or_default())
+    async fn table_governance(&self, table: &TableIdent) -> Result<Governance> {
+        let row: Option<(sqlx::types::Json<Labels>, sqlx::types::Json<Vec<Grant>>)> =
+            sqlx::query_as(
+                "SELECT labels, grants FROM rustberg_tables WHERE namespace = $1 AND name = $2",
+            )
+            .bind(Self::namespace_key(&table.namespace))
+            .bind(table.name())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(sql_err)?;
+        Ok(row
+            .map(|(labels, grants)| Governance {
+                labels: labels.0,
+                grants: grants.0,
+            })
+            .unwrap_or_default())
     }
 
-    async fn set_table_labels(&self, table: &TableIdent, labels: Labels) -> Result<()> {
-        let updated = sqlx::query(
-            "UPDATE rustberg_tables SET labels = $3 WHERE namespace = $1 AND name = $2",
+    async fn update_governance(
+        &self,
+        table: &TableIdent,
+        edit: GovernanceEdit,
+    ) -> Result<Governance> {
+        let mut tx = self.pool.begin().await.map_err(sql_err)?;
+        // The row lock serialises concurrent edits: two approvals of one
+        // request cannot both read it pending.
+        let row: Option<(sqlx::types::Json<Labels>, sqlx::types::Json<Vec<Grant>>)> =
+            sqlx::query_as(
+                "SELECT labels, grants FROM rustberg_tables \
+                 WHERE namespace = $1 AND name = $2 FOR UPDATE",
+            )
+            .bind(Self::namespace_key(&table.namespace))
+            .bind(table.name())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(sql_err)?;
+        let Some((labels, grants)) = row else {
+            return Err(Error::new(ErrorKind::TableNotFound, format!("{table}")));
+        };
+        let mut governance = Governance {
+            labels: labels.0,
+            grants: grants.0,
+        };
+        edit(&mut governance)?;
+        sqlx::query(
+            "UPDATE rustberg_tables SET labels = $3, grants = $4 \
+             WHERE namespace = $1 AND name = $2",
         )
         .bind(Self::namespace_key(&table.namespace))
         .bind(table.name())
-        .bind(sqlx::types::Json(&labels))
-        .execute(&self.pool)
+        .bind(sqlx::types::Json(&governance.labels))
+        .bind(sqlx::types::Json(&governance.grants))
+        .execute(&mut *tx)
         .await
         .map_err(sql_err)?;
-        if updated.rows_affected() == 0 {
-            return Err(Error::new(ErrorKind::TableNotFound, format!("{table}")));
-        }
-        Ok(())
+        tx.commit().await.map_err(sql_err)?;
+        Ok(governance)
+    }
+
+    async fn governed_tables(&self) -> Result<Vec<(TableIdent, Governance)>> {
+        let rows: Vec<(
+            String,
+            String,
+            sqlx::types::Json<Labels>,
+            sqlx::types::Json<Vec<Grant>>,
+        )> = sqlx::query_as(
+            "SELECT namespace, name, labels, grants FROM rustberg_tables \
+             WHERE grants <> '[]'::jsonb ORDER BY namespace, name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(namespace, name, labels, grants)| {
+                (
+                    TableIdent::new(Self::key_to_namespace(&namespace), name),
+                    Governance {
+                        labels: labels.0,
+                        grants: grants.0,
+                    },
+                )
+            })
+            .collect())
     }
 
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {

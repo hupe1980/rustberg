@@ -4,7 +4,7 @@
 //! One `POST` per change to a configured URL, in CloudEvents 1.0 structured mode
 //! (`application/cloudevents+json`), shaped like Lakekeeper's: `type` is the
 //! operation (`createTable`, `updateTable`, `registerTable`, `dropTable`,
-//! `renameTable`), and the table is in the extension attributes `namespace`
+//! `renameTable`, and `accessRequested` for a table's owners), and the table is in the extension attributes `namespace`
 //! (levels joined by U+001F) and `name`, with `tabular-type` = `table`. A
 //! consumer that already reads Lakekeeper's events reads these.
 //!
@@ -99,13 +99,27 @@ impl Events {
 
     /// Notes that a table changed. Never blocks, never fails.
     pub fn table_changed(&self, change: TableChange<'_>) {
-        if self
-            .tx
-            .try_send(change.to_cloud_event(&self.source))
-            .is_err()
-        {
+        self.send(change.to_cloud_event(&self.source));
+    }
+
+    /// Tells a table's owners that access was requested (`accessRequested`),
+    /// so a notifier can reach them. Carries the grant id and purpose, never
+    /// the requester's reason. Never blocks, never fails.
+    pub fn access_requested(&self, table: TableChange<'_>, grant_id: &str, purpose: &str) {
+        let mut event = TableChange {
+            kind: "accessRequested",
+            metadata_location: None,
+            ..table
+        }
+        .to_cloud_event(&self.source);
+        event["data"] = json!({ "grant-id": grant_id, "purpose": purpose });
+        self.send(event);
+    }
+
+    fn send(&self, event: Value) {
+        if self.tx.try_send(event).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(table = %change.name, "event queue full; table event dropped");
+            tracing::debug!("event queue full; event dropped");
         }
     }
 }
@@ -214,6 +228,31 @@ mod tests {
             ]
         );
         assert_eq!(event["data"].as_object().unwrap().len(), 1);
+    }
+
+    /// A notifier learns that someone asked and for what, never why: the
+    /// reason is for the owners, who read it where access is decided.
+    #[test]
+    fn an_access_request_names_the_grant_and_not_the_reason() {
+        let (events, mut rx) = Events::channel("rustberg");
+        events.access_requested(
+            TableChange {
+                kind: "updateTable",
+                tenant: "acme",
+                namespace: &["crm".to_string()],
+                name: "people",
+                metadata_location: Some("s3://w/crm/people/metadata/1.json"),
+            },
+            "g-1",
+            "model-training",
+        );
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event["type"], "accessRequested");
+        assert_eq!(event["name"], "people");
+        assert_eq!(
+            event["data"],
+            json!({ "grant-id": "g-1", "purpose": "model-training" })
+        );
     }
 
     /// A full queue drops and counts; it never blocks the commit that sent it.
