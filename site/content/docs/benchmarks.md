@@ -26,20 +26,27 @@ compare.
 
 ### Request latency
 
-`rustberg bench --iterations 200`, release build with `--all-features`, redb
-catalog on local disk: **Rustberg 0.8.0, Apple M4 Pro (14 core), macOS 27.2.1,
-rustc 1.101.0, 2026-12-26**. Each figure is the median of eight runs, on a
-machine that was compiling other projects at the time, which shows in the p99:
-read them as an order of magnitude. Targets are design goals; every pull request
-is held to looser ceilings ([Gated in CI](#gated-in-ci)).
+Release builds with `--all-features`, redb catalog on local disk, 2026-12-26,
+rustc 1.101.0. Read them as an order of magnitude.
 
-| | p50 | p99 | Target |
-|---|---|---|---|
-| **Authorization** (one Cedar decision) | 27 µs | **55 µs** | < 1 ms |
-| **`loadTable`** (full HTTP stack) | 93 µs | **195 µs** | < 5 ms |
-| `loadTable` answered `304` | 74 µs | 131 µs | — |
-| Policy compile + validate (startup) | 567 µs | 799 µs | — |
-| Cold start (build → first answer) | 39 ms | **89 ms** | < 100 ms |
+- **Linux:** the CI gate on a GitHub-hosted runner
+  ([run](https://github.com/hupe1980/rustberg/actions/runs/51983524896), job
+  *Test (Linux)*).
+- **Mac:** `rustberg bench --iterations 200` on an Apple M4 Pro, macOS 27.2.1; the
+  median of eight runs while the machine was compiling other projects, which
+  shows in the p99.
+
+| | Linux p50 | Linux p99 | Mac p50 | Mac p99 | Target (p99) |
+|---|---|---|---|---|---|
+| **Authorization** (one Cedar decision) | 36 µs | **47 µs** | 27 µs | 55 µs | < 1 ms |
+| **`loadTable`** (full HTTP stack) | 208 µs | **228 µs** | 93 µs | 195 µs | < 5 ms |
+| `loadTable` answered `304` | 145 µs | 174 µs | 74 µs | 131 µs | — |
+| Policy compile + validate (startup) | 932 µs | 973 µs | 567 µs | 799 µs | — |
+| Cold start (build → first answer) | 5 ms | **196 ms** | 39 ms | 89 ms | < 100 ms |
+
+Cold start is sampled 20 times, so its p99 is the slowest single start. The
+targets are design goals; every pull request is held to looser ceilings
+([Gated in CI](#gated-in-ci)).
 
 A `304` is answered from the metadata *pointer* without fetching the metadata
 document. On a warm local disk the saving is small; against object storage it
@@ -50,7 +57,7 @@ skips a network round trip
 
 | | Value |
 |---|---|
-| Idle RSS | **14–17 MB** on macOS (`ps` against a `--dev` server); gated at < 50 MB on Linux in CI |
+| Idle RSS | **20 MB** on Linux, gated at < 50 MB in CI; 14–17 MB on macOS (`ps` against a `--dev` server) |
 | Binary (`--all-features`, stripped) | ~25 MB |
 
 Reproduce with:

@@ -218,6 +218,20 @@ impl Prepared {
     }
 }
 
+/// What a readiness check asks the store about.
+///
+/// For a warehouse that is a whole bucket, a key inside it: the storage library
+/// refuses a URL without a path, and answers for a bucket's root without asking
+/// the store. The key need not exist; the store has to answer.
+fn probe_path(warehouse: &str) -> String {
+    match warehouse.split_once("://") {
+        Some((scheme, rest)) if scheme != "file" && !rest.contains('/') => {
+            format!("{warehouse}/.rustberg-probe")
+        }
+        _ => warehouse.to_string(),
+    }
+}
+
 // The message of a not-found or already-exists error is the name alone: the
 // REST error adds the sentence clients match on ("Table does not exist: …").
 
@@ -977,11 +991,15 @@ impl<R: Registry> CatalogStore for R {
                 format!("Catalog registry check failed: {e}"),
             ));
         }
-        Ok(match self.shared().file_io.exists(warehouse).await {
-            Ok(_) => StorageHealthStatus::healthy(backend, started.elapsed().as_millis() as u64),
-            Err(e) => {
-                StorageHealthStatus::unhealthy(backend, format!("Warehouse check failed: {e}"))
-            }
-        })
+        Ok(
+            match self.shared().file_io.exists(&probe_path(warehouse)).await {
+                Ok(_) => {
+                    StorageHealthStatus::healthy(backend, started.elapsed().as_millis() as u64)
+                }
+                Err(e) => {
+                    StorageHealthStatus::unhealthy(backend, format!("Warehouse check failed: {e}"))
+                }
+            },
+        )
     }
 }

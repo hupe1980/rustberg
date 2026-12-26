@@ -33,13 +33,6 @@ static STORAGE_PROPERTIES: OnceLock<HashMap<String, String>> = OnceLock::new();
 /// mount builder would put the same value in five signatures so that it could be
 /// the same value in all five.
 ///
-/// There was nothing here at all before: `build_file_io` was called with an empty
-/// map from every one of those call sites, so a warehouse on `s3://` worked only
-/// if OpenDAL happened to find ambient credentials, and a MinIO or Ceph endpoint
-/// — the thing the repository's own `just minio` recipe and the `storage` Compose
-/// profile set up — could not be reached at all. Three enabled Cargo features
-/// pointed at a configuration surface that did not exist.
-///
 /// # What it cannot express
 ///
 /// One set of properties, so two mounts on two different S3 accounts with

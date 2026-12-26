@@ -14,7 +14,7 @@ rule that decided it. Cedar policy on every request; one Rust binary.
 [API reference](https://hupe1980.github.io/rustberg/docs/api/) ·
 [Security](https://hupe1980.github.io/rustberg/docs/security/)
 
-<img src="https://img.shields.io/badge/tests-1331%20%2B%20110%20console%20%2B%2073%20client-brightgreen" alt="1331 Rust tests, 110 console tests, 73 client conformance tests">
+<img src="https://img.shields.io/badge/tests-1332%20%2B%20110%20console%20%2B%2073%20client-brightgreen" alt="1332 Rust tests, 110 console tests, 73 client conformance tests">
 <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden">
 <img src="https://img.shields.io/badge/binary-~25%20MB-blue" alt="~25 MB binary">
 <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="Apache-2.0 OR MIT">
@@ -255,15 +255,15 @@ Each is declined with a status code, never a silent partial success.
 
 ## ⚡ Measured
 
-Release build, `--all-features`, on a busy laptop. CI holds every pull request
-to a ceiling for each.
+On a GitHub-hosted Linux runner, by the gate that holds every pull request to a
+ceiling for each.
 
 | | Target | Measured (p99) |
 |---|---|---|
-| Authorization overhead | < 1 ms for point operations | **55 µs** |
-| `loadTable` | < 5 ms native | **195 µs** |
-| Cold start to serving | < 100 ms | **89 ms** |
-| Idle footprint | < 50 MB RSS | **14–17 MB** |
+| Authorization overhead | < 1 ms for point operations | **47 µs** |
+| `loadTable` | < 5 ms native | **228 µs** |
+| Cold start to first answer | < 100 ms | **5 ms** typical, 196 ms worst of 20 |
+| Idle footprint | < 50 MB RSS | **20 MB** |
 
 → [Performance](https://hupe1980.github.io/rustberg/docs/benchmarks/)
 
