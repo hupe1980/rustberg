@@ -4,41 +4,42 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-{#- Every page describes *itself*. `title` and `description` are not globals —
-    they hang off `page` or `section` — and reading them bare made all sixteen
-    pages emit the site's title, the site's description and the site's canonical
-    URL. To a search engine that is one page duplicated sixteen times. -#}
+{#- `title` and `description` hang off `page` or `section`; bare, every page would describe the site. -#}
 {%- if page -%}
   {%- set page_title = page.title -%}
+  {%- set seo_title = page.extra.seo_title | default(value=page.title) -%}
   {%- set page_desc = page.description | default(value=config.description) -%}
   {%- set page_url = page.permalink -%}
   {%- set is_doc = true -%}
 {%- elif section and section.path != "/" -%}
   {%- set page_title = section.title -%}
+  {%- set seo_title = section.title -%}
   {%- set page_desc = section.description | default(value=config.description) -%}
   {%- set page_url = section.permalink -%}
   {%- set is_doc = true -%}
 {%- else -%}
   {#- The landing page is the site: its title is the site's, not "X · Rustberg". -#}
   {%- set page_title = config.title -%}
+  {%- set seo_title = config.title ~ " — " ~ config.extra.tagline -%}
   {%- set page_desc = config.description -%}
   {%- set page_url = config.base_url ~ "/" -%}
   {%- set is_doc = false -%}
 {%- endif -%}
 
-<title>{% if is_doc %}{{ page_title }} · {{ config.title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}</title>
+{#- Results cut titles near 60 characters, so the site name is added only where it fits. -#}
+<title>{{ seo_title }}{% if is_doc and seo_title | length < 50 %} · {{ config.title }}{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
 <link rel="canonical" href="{{ page_url }}">
 {% block robots %}{% endblock robots %}
 
 <meta property="og:type" content="{% if is_doc %}article{% else %}website{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{{ page_title }}">
+<meta property="og:title" content="{{ seo_title }}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ page_url }}">
 <meta property="og:image" content="{{ get_url(path=config.extra.og_image, trailing_slash=false) }}">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{{ page_title }}">
+<meta name="twitter:title" content="{{ seo_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
 <meta name="twitter:image" content="{{ get_url(path=config.extra.og_image, trailing_slash=false) }}">
 
@@ -56,18 +57,20 @@
 {
   "@context": "https://schema.org",
   "@type": "TechArticle",
-  "headline": {{ page.title | json_encode | safe }},
+  "headline": {{ seo_title | json_encode | safe }},
   "description": {{ page.description | default(value=config.description) | json_encode | safe }},
   "url": {{ page.permalink | json_encode | safe }},
   "inLanguage": "en",
+  "image": {{ get_url(path=config.extra.og_image, trailing_slash=false) | json_encode | safe }},
+  "author": { "@type": "Organization", "name": "Rustberg", "url": {{ config.extra.repo | json_encode | safe }} },
   "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode | safe }}, "url": {{ config.base_url | json_encode | safe }} },
-  "about": { "@type": "SoftwareApplication", "name": "Rustberg", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS, Windows" },
+  "about": { "@type": "SoftwareApplication", "name": "Rustberg", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS" },
   "breadcrumb": {
     "@type": "BreadcrumbList",
     "itemListElement": [
       { "@type": "ListItem", "position": 1, "name": "Rustberg", "item": {{ config.base_url | json_encode | safe }} },
-      { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ config.base_url | json_encode | safe }} },
-      { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }} }
+      { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ get_url(path='@/docs/_index.md') | json_encode | safe }} },
+      { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": {{ page.permalink | json_encode | safe }} }
     ]
   }
 }
@@ -83,6 +86,16 @@
       "programmingLanguage": "Rust",
       "license": ["https://spdx.org/licenses/Apache-2.0.html", "https://spdx.org/licenses/MIT.html"],
       "url": {{ config.base_url | json_encode | safe }}
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "Rustberg",
+      "description": {{ config.description | json_encode | safe }},
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS",
+      "url": {{ config.base_url | json_encode | safe }},
+      "downloadUrl": "{{ config.extra.repo }}/releases/latest",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     },
     {
       "@type": "WebSite",

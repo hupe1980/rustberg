@@ -24,7 +24,7 @@ use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::auth::{Action, Resource};
+use crate::auth::Action;
 use crate::auth::{
     AuthMethod, AuthenticatedPrincipal, PrincipalBuilder, PrincipalType, RequestFacts,
 };
@@ -105,14 +105,7 @@ pub async fn explain(
     TablePath(table): TablePath,
     Query(query): Query<ExplainQuery>,
 ) -> Result<AxumJson<ExplainResponse>> {
-    guard::authorize_new(
-        &state,
-        &asker,
-        &request,
-        Resource::policy_set(asker.tenant_id()),
-        Action::Read,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &asker, &request, Action::Read).await?;
 
     let namespace = table.namespace().clone();
     let name = table.name().to_string();

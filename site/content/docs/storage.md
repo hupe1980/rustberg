@@ -1,7 +1,10 @@
 +++
 title = "Catalog and warehouse"
-description = "Where Rustberg keeps the catalog — an embedded redb file or Postgres — and where the tables themselves live."
+description = "Where Rustberg keeps the Iceberg catalog (an embedded redb file or Postgres), where tables live (S3, GCS, ADLS, files), and how to back both up."
 weight = 7
+
+[extra]
+seo_title = "Iceberg catalog backends: embedded redb or Postgres, and your warehouse"
 +++
 Rustberg stores two different things in two places. Confusing them is the most
 common misconfiguration.
@@ -245,7 +248,7 @@ warehouse_location = "s3://warehouse/"
 "s3.secret-access-key" = "env:S3_SECRET_KEY"
 ```
 
-`docker compose --profile storage up` runs exactly this against
+`docker compose up rustberg-storage` runs exactly this against
 [RustFS](https://github.com/rustfs/rustfs), with the bucket created for you
 (`examples/s3-local.toml`). Any S3-compatible store works the same way.
 
@@ -301,83 +304,14 @@ endpoint.
 
 ## Deployment shape
 
-### With Postgres
+- **Postgres:** stateless pods in an ordinary Deployment, any number, no volume.
+  Idempotency receipts live in the same database, so a retry on another pod gets the
+  first answer.
+- **redb:** one pod with a persistent volume, as a `StatefulSet` or a `Deployment`
+  with `strategy: Recreate`. The default `RollingUpdate` starts the new pod before
+  the old one stops, and the new pod cannot open the locked file.
 
-Stateless pods in an ordinary Deployment, scaled freely:
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: rustberg
-spec:
-  replicas: 3
-  template:
-    spec:
-      containers:
-      - name: rustberg
-        image: ghcr.io/hupe1980/rustberg:latest
-        env:
-        - name: RUSTBERG_CATALOG_URL
-          valueFrom:
-            secretKeyRef: { name: rustberg-catalog, key: dsn }
-        - name: RUSTBERG_WAREHOUSE
-          value: "s3://my-bucket/warehouse"
-```
-
-No volume, no `Recreate`, no single-writer constraint. This is the Helm chart's
-default — see [Kubernetes](@/docs/kubernetes.md).
-
-Idempotency receipts live in the same database, so a retry on a different pod
-replays the first response instead of executing again — as
-`idempotency-key-lifetime` in `/v1/config` promises.
-
-### With redb
-
-The catalog is one local file, so **exactly one Rustberg process may open it**.
-This follows from redb being an embedded database.
-
-```yaml
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: rustberg
-spec:
-  replicas: 1                # one writer, by construction
-  serviceName: rustberg
-  template:
-    spec:
-      containers:
-      - name: rustberg
-        image: ghcr.io/hupe1980/rustberg:latest
-        env:
-        - name: RUSTBERG_WAREHOUSE
-          value: "s3://my-bucket/warehouse"
-        volumeMounts:
-        - name: data
-          mountPath: /var/lib/rustberg/data
-  volumeClaimTemplates:
-  - metadata:
-      name: data
-    spec:
-      accessModes: ["ReadWriteOnce"]
-      resources:
-        requests:
-          storage: 10Gi
-```
-
-A `Deployment` also works with `strategy: Recreate`. The default `RollingUpdate`
-starts the new pod before stopping the old one, and the new pod cannot open the
-catalog file.
-
-### What redb costs, and what it buys
-
-- **Costs:** horizontal scale-out.
-- **Buys:** serialisable commits without a consensus protocol, a p99 that is a
-  local disk read, and one file to operate — no database to run, back up or
-  upgrade.
-
-Right for an embedded catalog; for a cluster, use Postgres.
+The [Helm chart](@/docs/kubernetes.md) renders both.
 
 ---
 

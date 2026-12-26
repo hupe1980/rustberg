@@ -15,6 +15,7 @@ pub mod capabilities;
 pub mod federated;
 pub mod file_io;
 mod metadata_file;
+mod native;
 pub mod purge;
 mod redb;
 mod rest;
@@ -33,8 +34,8 @@ pub use redb::RedbCatalog;
 pub use rest::RestCatalog;
 pub use session::Session;
 pub use store::{
-    CatalogStore, DEFAULT_PAGE_SIZE, Entry, MAX_PAGE_SIZE, Page, PageRequest, StorageHealthStatus,
-    UnreachableStore,
+    CatalogClosed, CatalogStore, DEFAULT_PAGE_SIZE, Entry, MAX_PAGE_SIZE, Page, PageRequest,
+    StorageHealthStatus, TableCommit, UnreachableStore,
 };
 
 #[cfg(feature = "catalog-postgres")]

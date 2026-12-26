@@ -1,7 +1,10 @@
 +++
 title = "Authentication"
-description = "How Rustberg establishes who a caller is: OIDC/JWT with JWKS rotation, and API keys as configuration."
+description = "Set up OIDC/JWT or API keys for the Iceberg REST catalog: discovery, key rotation, claims for tenant, roles and purpose, and what a 401 means."
 weight = 3
+
+[extra]
+seo_title = "Authentication: OIDC, JWT and API keys for an Iceberg catalog"
 +++
 ## Rustberg does not issue tokens
 
@@ -27,13 +30,13 @@ authenticate.
 
 ## Overview
 
-| Method | Use Case | Production Ready |
-|--------|----------|------------------|
-| **API Keys** | Service-to-service, CI/CD | ✅ Recommended |
-| **JWT/OIDC** | User authentication, SSO | ✅ Ready |
-| **Chain Auth** | JWT with API Key fallback | ✅ Ready |
+| Method | For |
+|--------|-----|
+| **API keys** | Services and jobs; configured on the server |
+| **OIDC / JWT** | People and workload identities; your provider owns lifetime and revocation |
 
-> Authentication is **required by default**. Anonymous access must be explicitly enabled (not recommended).
+Configuring either enables it, and both can be on at once. Authentication is
+required unless the server runs with `--no-auth`.
 
 ---
 
@@ -163,10 +166,10 @@ let key = ApiKeyBuilder::new("ci-pipeline", "acme")
     .with_role("writer")
     .build_with_key(&std::env::var("RUSTBERG_KEY_CI")?);
 
-let (app, _keys) = App::builder()
+let app = App::builder()
     .with_api_keys([key])
-    .build_with_api_keys()
-    .await;
+    .build()
+    .await?;
 ```
 
 ### Revocation
@@ -185,9 +188,6 @@ Rustberg finds the signing keys through the issuer's discovery document. Two
 values are required:
 
 ```toml
-[server.auth]
-jwt_enabled = true
-
 [server.auth.jwt]
 issuer    = "https://auth.example.com"
 audiences = ["rustberg-catalog"]
@@ -214,9 +214,6 @@ Name the endpoint to skip discovery — for a provider whose discovery document 
 non-standard or unreachable:
 
 ```toml
-[server.auth]
-jwt_enabled = true
-
 [server.auth.jwt]
 issuer    = "https://auth.example.com"
 audiences = ["rustberg-catalog"]
@@ -341,9 +338,6 @@ failure**.
 #### Auth0
 
 ```toml
-[server.auth]
-jwt_enabled = true
-
 [server.auth.jwt]
 issuer    = "https://your-tenant.auth0.com/"
 audiences = ["rustberg-api"]
@@ -354,9 +348,6 @@ audiences = ["rustberg-api"]
 Realm roles sit inside `realm_access`:
 
 ```toml
-[server.auth]
-jwt_enabled = true
-
 [server.auth.jwt]
 issuer      = "https://keycloak.example.com/realms/myrealm"
 audiences   = ["rustberg"]
@@ -369,9 +360,6 @@ Discovery supplies Keycloak's realm-specific JWKS path
 #### Okta
 
 ```toml
-[server.auth]
-jwt_enabled = true
-
 [server.auth.jwt]
 issuer    = "https://your-org.okta.com/oauth2/default"
 audiences = ["rustberg"]
@@ -379,28 +367,10 @@ audiences = ["rustberg"]
 
 ---
 
-## Chain Authentication
+## Both at once
 
-Chain authentication tries methods in order:
-
-1. **JWT** - Check `Authorization: Bearer <jwt>` header
-2. **API Key** - Fall back to `Authorization: Bearer <api_key>`
-
-Use it for SSO users alongside API-key service accounts, or to migrate between
-methods.
-
-### Configuration
-
-```toml
-[server.auth]
-# Enabling both chains them: JWT is tried first, then API keys.
-jwt_enabled = true
-api_key_enabled = true
-
-[server.auth.jwt]
-issuer    = "https://auth.example.com"
-audiences = ["rustberg"]
-```
+With OIDC and API keys configured, a bearer value is tried as a JWT first, then as
+an API key. Keys carry the `rb_` prefix, so the two never collide.
 
 ---
 
@@ -415,9 +385,9 @@ requests_per_second = 100
 burst_size = 200
 ```
 
-Limits are per client IP and applied before authentication, so unauthenticated
-floods are cheap to shed. There are no per-tenant limits (they would require
-authenticating first).
+The limit is per client address and applied before authentication, so an
+unauthenticated flood is cheap to shed. A tenant gets ten times that, across all
+its addresses, once it has authenticated.
 
 ---
 
@@ -446,37 +416,6 @@ otherwise pick its own `context.source_ip` and rate-limit bucket.
 forwarding chain was sent.
 
 A range that does not parse is a **startup failure**.
-
----
-
-## Security Best Practices
-
-### API Keys
-
-> - **Never** commit API keys to source control
-> - **Rotate** keys periodically (90 days recommended)
-> - **Use** separate keys per service/environment
-> - **Monitor** key usage via audit logs
-
-### JWT
-
-> - **Validate** all claims (iss, aud, exp)
-> - **Use** short-lived tokens (15 minutes recommended)
-> - **Enable** token refresh flows
-> - **Monitor** for unusual token patterns
-
-### TLS
-
-> Always use TLS in production. Rustberg warns when running without TLS.
-
-```bash
-# Enable TLS (recommended)
-./rustberg --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
-
-# Self-signed for development
-./rustberg generate-cert --common-name localhost
-./rustberg --tls-cert ./cert.pem --tls-key ./key.pem
-```
 
 ---
 
@@ -526,20 +465,10 @@ jq -c 'select(.action == "authenticate" and .outcome == "denied")
 
 `request_id` matches the `X-Request-Id` the client got back.
 
-From the client side:
-
-1. Verify the API key/JWT is correct
-2. Check the `Authorization` header format: `Bearer <token>`
-3. Ensure the token hasn't expired
-4. Verify JWKS URL is accessible
-
 ### "403 Forbidden"
 
-Authentication succeeded but authorization failed:
-
-1. Check tenant isolation (correct `tenant_id`?)
-2. Verify roles/permissions in Cedar policies
-3. Check audit logs for the specific denial reason
+The caller is known and policy refused it. See
+[troubleshooting](@/docs/troubleshooting.md#403-forbidden).
 
 ### JWT Validation Failures
 

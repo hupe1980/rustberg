@@ -1,74 +1,91 @@
 +++
 title = "Kubernetes"
-description = "Deploying Rustberg on Kubernetes: the Helm chart, replica shapes, probes, and network policy."
+description = "Deploy the Rustberg Iceberg catalog on Kubernetes with Helm: Postgres, workload identity on EKS, GKE and AKS, rolling updates and monitoring."
 weight = 11
+
+[extra]
+seo_title = "Run an Iceberg REST catalog on Kubernetes with Helm"
 +++
-> **Use the Postgres catalog.** The embedded redb catalog is a file with an
-> exclusive lock, so a second pod cannot start, including the extra pod of a
-> rolling update. With `catalog_url` pointing at Postgres, replicas are ordinary
-> stateless pods. The Helm chart defaults to this.
+The Helm chart is the supported way to run Rustberg on Kubernetes. With the
+Postgres catalog the pods hold no state: every replica serves reads and accepts
+writes, conflicts are settled by the database, and there is no leader to elect.
 
+The embedded redb catalog is one file with an exclusive lock, so it allows one
+replica only. The chart defaults to Postgres.
 
-Production Kubernetes deployment: stateless replicas over a shared catalog.
+## Install
 
-## Overview
-
-| Feature | Benefit |
-|---------|---------|
-| **~31 ms startup** | Fast rescheduling and readiness |
-| **~15 MB idle RSS** | Dense packing, low cost per replica |
-| **Stateless pods** | Catalog in Postgres, warehouse in object storage |
-| **No leader election** | Concurrency resolved by the database |
-| **Health endpoints** | Native `/health` and `/ready` probes |
-
-Startup and memory are measured; see [performance](@/docs/benchmarks.md).
-
----
-
-## Helm Chart (Recommended)
-
-The chart lives in the repository and is not published to a registry; clone the
-repository to install it.
-
-### Installation
+You need a Postgres database (managed, or an operator such as
+[CloudNativePG](https://cloudnative-pg.io/); the chart bundles none) and a
+bucket. The chart is not published to a registry, so install it from a clone.
 
 ```bash
-# Clone the repository
-git clone https://github.com/hupe1980/rustberg
-cd rustberg
+git clone https://github.com/hupe1980/rustberg && cd rustberg
 
-# The chart needs a catalog database. Point it at an existing Postgres:
-kubectl create secret generic rustberg-catalog \
+kubectl create namespace rustberg
+kubectl create secret generic rustberg-catalog -n rustberg \
   --from-literal=dsn="postgres://rustberg:secret@postgres.internal:5432/rustberg"
 
-helm install rustberg charts/rustberg \
+helm install rustberg charts/rustberg -n rustberg \
   --set rustberg.catalog.postgres.existingSecret=rustberg-catalog \
   --set rustberg.warehouse.location=s3://my-bucket/warehouse
-
-# Or install with custom values
-helm install rustberg charts/rustberg -f my-values.yaml
 ```
 
-### Basic Configuration
+This starts one replica. With no credentials configured it mints an admin key
+and logs it, which is enough to try it and not enough to keep: the key is gone
+after a restart.
+
+## A production deployment
+
+Several replicas need credentials every pod agrees on, so the chart refuses more
+than one until `rustberg.config` has them.
 
 ```yaml
 # values.yaml
-replicaCount: 2
+replicaCount: 3
 
 rustberg:
   catalog:
-    backend: postgres
     postgres:
-      existingSecret: rustberg-catalog   # holds key `dsn`
+      existingSecret: rustberg-catalog   # key: dsn
 
   warehouse:
-    location: s3://my-iceberg-bucket/warehouse
+    location: s3://my-bucket/warehouse
 
-  storage:
-    type: s3        # credentials the server uses to reach the warehouse
-    s3:
-      region: us-east-1
-      existingSecret: aws-credentials
+  config: |
+    [server]
+    # The pod range the ingress runs in. Without it every request is attributed
+    # to the ingress, and X-Forwarded-For is ignored.
+    trusted_proxies = ["10.0.0.0/8"]
+
+    [server.auth]
+    policy_file = "/config/catalog.cedar"
+
+    [server.auth.jwt]
+    issuer    = "https://auth.example.com"
+    audiences = ["rustberg"]
+
+    [[server.auth.api_keys]]
+    name    = "spark-etl"
+    tenant  = "acme"
+    roles   = ["writer"]
+    key_env = "RUSTBERG_KEY_SPARK"
+
+    [logging]
+    json_format = true
+
+  # The policy an empty catalog starts with. Change it later in the console or
+  # through the API; editing it here has no effect on a running catalog.
+  policy: |
+    permit(principal in Rustberg::Group::"admin", action, resource)
+      when { resource.tenant == principal.tenant };
+
+  extraEnv:
+    - name: RUSTBERG_KEY_SPARK
+      valueFrom:
+        secretKeyRef:
+          name: rustberg-api-keys
+          key: spark
 
 ingress:
   enabled: true
@@ -78,48 +95,10 @@ ingress:
       paths:
         - path: /
           pathType: Prefix
-```
-
-### Production Configuration
-
-```yaml
-# production-values.yaml
-replicaCount: 3
-
-rustberg:
-  catalog:
-    backend: postgres
-    postgres:
-      existingSecret: rustberg-catalog
-
-  warehouse:
-    location: s3://production-warehouse/
-
-  storage:
-    type: s3
-    s3:
-      region: us-east-1
-
-  auth:
-    enabled: true
-    jwt:
-      enabled: true
-      issuer: https://auth.example.com
-      audiences: ["rustberg"]
-
-resources:
-  requests:
-    memory: "64Mi"
-    cpu: "100m"
-  limits:
-    memory: "256Mi"
-    cpu: "1000m"
-
-autoscaling:
-  enabled: true      # safe with the postgres catalog
-  minReplicas: 2
-  maxReplicas: 6
-  targetCPUUtilizationPercentage: 70
+  tls:
+    - secretName: iceberg-example-com
+      hosts:
+        - iceberg.example.com
 
 podDisruptionBudget:
   enabled: true
@@ -127,712 +106,144 @@ podDisruptionBudget:
 
 serviceMonitor:
   enabled: true
-  interval: 30s
-
-shutdown:
-  drainDelaySeconds: 5
-  terminationGracePeriodSeconds: 60
 ```
-
-### Rolling updates without dropped requests
-
-Kubernetes sends `SIGTERM` **while** removing the pod from Service endpoints,
-and kube-proxies and ingress controllers learn of the removal later. A pod that
-stops accepting at once refuses requests in that window.
-
-The distroless image has no shell for a `preStop` sleep. Instead, after
-`SIGTERM` Rustberg keeps serving for
-`shutdown.drainDelaySeconds` (passed as `--shutdown-delay`), then drains
-in-flight requests for up to 30 seconds.
-
-- `terminationGracePeriodSeconds` must cover the delay *plus* the drain, or the
-  kubelet `SIGKILL`s the process. The chart sets both.
-- A readiness probe does not replace the delay: it fails after the ingress has
-  already routed to the pod.
-- A `podDisruptionBudget` bounds how many pods drain at once.
-
-### Helm Commands
 
 ```bash
-# Lint chart
-helm lint charts/rustberg
-
-# Template (dry-run)
-helm template rustberg charts/rustberg -f values.yaml
-
-# Install
-helm install rustberg charts/rustberg -n rustberg --create-namespace
-
-# Upgrade
-helm upgrade rustberg charts/rustberg -f values.yaml
-
-# Uninstall
-helm uninstall rustberg
+helm upgrade --install rustberg charts/rustberg -n rustberg -f values.yaml
 ```
 
-Full chart documentation: [charts/rustberg/README.md](https://github.com/hupe1980/rustberg/tree/main/charts/rustberg).
+- The pod serves plain HTTP and the ingress terminates TLS. To terminate it in
+  the pod, set `rustberg.server.tls.enabled` and `certSecretName`.
+- A value under `rustberg` that the chart does not know is an error, and so is a
+  combination that cannot start.
+- `autoscaling.enabled` replaces `replicaCount`. It needs credentials for the
+  same reason.
 
----
+Every value is described in
+[values.yaml](https://github.com/hupe1980/rustberg/blob/main/charts/rustberg/values.yaml);
+the [chart's README](https://github.com/hupe1980/rustberg/tree/main/charts/rustberg)
+covers redb, static storage keys and network policies.
 
-## Quick Start (Without Helm)
+## Storage access without keys
 
-### Minimal Deployment
+The pod reads and writes table metadata, so it needs access to the bucket.
+Prefer the cloud's workload identity to a static key.
+
+**EKS.** Annotate the service account with a role that may read, write, delete
+and list the warehouse prefix:
 
 ```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: rustberg
-  labels:
-    app: rustberg
-spec:
-  replicas: 3   # stateless: the catalog lives in Postgres
-  selector:
-    matchLabels:
-      app: rustberg
-  template:
-    metadata:
-      labels:
-        app: rustberg
-    spec:
-      containers:
-      - name: rustberg
-        image: ghcr.io/hupe1980/rustberg:latest
-        ports:
-        - containerPort: 8000
-        env:
-        - name: RUSTBERG_CATALOG_URL
-          valueFrom:
-            secretKeyRef:
-              name: rustberg-catalog
-              key: dsn
-        - name: RUSTBERG_WAREHOUSE
-          value: "s3://my-bucket/warehouse"
-        - name: AWS_REGION
-          value: "us-east-1"
-        resources:
-          requests:
-            memory: "32Mi"
-            cpu: "100m"
-          limits:
-            memory: "128Mi"
-            cpu: "500m"
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 8000
-          initialDelaySeconds: 1
-          periodSeconds: 5
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8000
-          initialDelaySeconds: 5
-          periodSeconds: 10
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: rustberg
-spec:
-  selector:
-    app: rustberg
-  ports:
-  - port: 8000
-    targetPort: 8000
-  type: ClusterIP
-```
-
-### Apply
-
-```bash
-kubectl apply -f rustberg.yaml
-```
-
----
-
-## Production Deployment
-
-### Full Manifest
-
-```yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: rustberg
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: rustberg-config
-  namespace: rustberg
-data:
-  config.toml: |
-    [server]
-    host = "0.0.0.0"
-    port = 8000
-    # The pod CIDR the ingress controller runs in. Without this every request is
-    # attributed to the ingress pod, and X-Forwarded-For is ignored entirely.
-    trusted_proxies = ["10.0.0.0/8"]
-
-    [storage]
-    # Postgres for a multi-replica deployment; supplied via RUSTBERG_CATALOG_URL
-    # from the Secret below, so it is not repeated here.
-    warehouse_location = "s3://my-bucket/warehouse"
-
-    [server.auth]
-    api_key_enabled = true
-
-    [[server.auth.api_keys]]
-    name    = "spark-etl"
-    tenant  = "acme"
-    roles   = ["writer"]
-    key_env = "RUSTBERG_KEY_SPARK"
-
-    [rate_limit]
-    enabled = true
-    requests_per_second = 1000
-
-    [audit]
-    sink = "stdout"
-    fail_closed = true
-
-    [logging]
-    level = "info"
-    json_format = true
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: rustberg-secrets
-  namespace: rustberg
-type: Opaque
-stringData:
-  # The catalog DSN, read by RUSTBERG_CATALOG_URL.
-  dsn: "postgres://rustberg:secret@postgres:5432/rustberg"
-  AWS_ACCESS_KEY_ID: "your-aws-key"
-  AWS_SECRET_ACCESS_KEY: "your-aws-secret"
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: rustberg
-  namespace: rustberg
-  labels:
-    app: rustberg
-spec:
-  replicas: 3   # stateless: the catalog lives in Postgres
-  selector:
-    matchLabels:
-      app: rustberg
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
-  template:
-    metadata:
-      labels:
-        app: rustberg
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8000"
-        prometheus.io/path: "/metrics"
-    spec:
-      serviceAccountName: rustberg
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
-      containers:
-      - name: rustberg
-        image: ghcr.io/hupe1980/rustberg:latest
-        imagePullPolicy: Always
-        ports:
-        - containerPort: 8000
-          name: http
-        env:
-        - name: AWS_REGION
-          value: "us-east-1"
-        envFrom:
-        - secretRef:
-            name: rustberg-secrets
-        volumeMounts:
-        - name: config
-          mountPath: /etc/rustberg
-          readOnly: true
-        args:
-        - "--config"
-        - "/etc/rustberg/config.toml"
-        resources:
-          requests:
-            memory: "64Mi"
-            cpu: "100m"
-          limits:
-            memory: "256Mi"
-            cpu: "1000m"
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 8000
-          initialDelaySeconds: 1
-          periodSeconds: 5
-          timeoutSeconds: 3
-          failureThreshold: 3
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8000
-          initialDelaySeconds: 5
-          periodSeconds: 10
-          timeoutSeconds: 5
-          failureThreshold: 3
-      volumes:
-      - name: config
-        configMap:
-          name: rustberg-config
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
-              labelSelector:
-                matchLabels:
-                  app: rustberg
-              topologyKey: kubernetes.io/hostname
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: rustberg
-  namespace: rustberg
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: rustberg
-  namespace: rustberg
-spec:
-  selector:
-    app: rustberg
-  ports:
-  - port: 8000
-    targetPort: 8000
-    name: http
-  type: ClusterIP
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: rustberg
-  namespace: rustberg
-spec:
-  minAvailable: 2
-  selector:
-    matchLabels:
-      app: rustberg
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: rustberg
-  namespace: rustberg
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: rustberg
-  minReplicas: 2   # safe: the catalog is shared, pods are stateless
-  maxReplicas: 6
-  metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target:
-        type: Utilization
-        averageUtilization: 70
-  - type: Resource
-    resource:
-      name: memory
-      target:
-        type: Utilization
-        averageUtilization: 80
-```
-
----
-
-## AWS EKS
-
-### IAM Role for Service Account (IRSA)
-
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: rustberg
-  namespace: rustberg
+serviceAccount:
   annotations:
-    eks.amazonaws.com/role-arn: arn:aws:iam::123456789:role/rustberg-role
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/rustberg
+rustberg:
+  extraEnv:
+    - name: AWS_REGION
+      value: us-east-1
 ```
 
-### IAM Policy
+**GKE.** Bind the Google service account to `rustberg/rustberg` with
+`roles/iam.workloadIdentityUser`, and give it object access to the bucket:
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:DeleteObject",
-        "s3:ListBucket"
-      ],
-      "Resource": [
-        "arn:aws:s3:::my-bucket",
-        "arn:aws:s3:::my-bucket/rustberg-catalog/*"
-      ]
-    },
-    {
-      "Effect": "Allow",
-      "Action": [
-        "sts:AssumeRole"
-      ],
-      "Resource": "arn:aws:iam::123456789:role/rustberg-vending"
-    }
-  ]
-}
+```yaml
+serviceAccount:
+  annotations:
+    iam.gke.io/gcp-service-account: rustberg@my-project.iam.gserviceaccount.com
 ```
 
-### Trust Policy
+**AKS.** Federate the managed identity with
+`system:serviceaccount:rustberg:rustberg`. The label belongs on the pod:
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {
-        "Federated": "arn:aws:iam::123456789:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B716D3041E"
-      },
-      "Action": "sts:AssumeRoleWithWebIdentity",
-      "Condition": {
-        "StringEquals": {
-          "oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B716D3041E:sub": "system:serviceaccount:rustberg:rustberg"
-        }
-      }
-    }
-  ]
-}
+```yaml
+serviceAccount:
+  annotations:
+    azure.workload.identity/client-id: "<client-id>"
+podLabels:
+  azure.workload.identity/use: "true"
 ```
 
-### Enabling credential vending
+### Credentials for clients
 
-The `sts:AssumeRole` grant only lets the pod *reach* the vending role. Vending
-needs a `[credentials]` section; otherwise the endpoint answers `501` and
-clients use their own storage credentials.
+That identity is the *server's*. To hand clients short-lived credentials scoped
+to one table, add a role the pod may assume. It needs the whole warehouse, each
+credential is narrowed to its table, and its trust policy must allow the pod's
+role:
 
 ```yaml
 rustberg:
   config: |
-    [storage]
-    warehouse_location = "s3://my-bucket/rustberg-catalog"
-
     [credentials]
     provider = "aws"
 
     [credentials.aws]
     region           = "us-east-1"
-    role_arn         = "arn:aws:iam::123456789:role/rustberg-vending"
+    role_arn         = "arn:aws:iam::123456789012:role/rustberg-vending"
     duration_seconds = 3600
 ```
 
-| Role | Held by | Purpose |
-|---|---|---|
-| `rustberg-role` | the pod, via IRSA | Read and write catalog metadata |
-| `rustberg-vending` | assumed per request | Downscoped and handed to clients |
+A section that cannot work, such as a missing role, stops the pod at startup.
+See [credential vending](@/docs/security.md#credential-vending).
 
-- `rustberg-vending` needs the whole warehouse; an inline session policy
-  narrows each credential to the requested table. Its trust policy must allow
-  `rustberg-role`.
-- `allowed_prefixes` defaults to the warehouse. Set it only to narrow vending.
-- A misconfigured section (missing role, unset environment variable) is a
-  **startup failure**: the container never becomes ready.
+## Rolling updates without dropped requests
 
----
-
-## GKE
-
-### Workload Identity
-
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: rustberg
-  namespace: rustberg
-  annotations:
-    iam.gke.io/gcp-service-account: rustberg@project-id.iam.gserviceaccount.com
-```
-
-### GCP IAM Binding
-
-```bash
-gcloud iam service-accounts add-iam-policy-binding \
-  rustberg@project-id.iam.gserviceaccount.com \
-  --role roles/iam.workloadIdentityUser \
-  --member "serviceAccount:project-id.svc.id.goog[rustberg/rustberg]"
-```
-
-### Storage Bucket Permissions
-
-```bash
-gsutil iam ch \
-  serviceAccount:rustberg@project-id.iam.gserviceaccount.com:objectAdmin \
-  gs://my-bucket
-```
-
----
-
-## AKS
-
-### Workload Identity
-
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: rustberg
-  namespace: rustberg
-  annotations:
-    azure.workload.identity/client-id: "<client-id>"
-  labels:
-    azure.workload.identity/use: "true"
-```
-
-### Federated Credential
-
-```bash
-az identity federated-credential create \
-  --name rustberg-federated \
-  --identity-name rustberg-identity \
-  --resource-group mygroup \
-  --issuer "${AKS_OIDC_ISSUER}" \
-  --subject system:serviceaccount:rustberg:rustberg
-```
-
----
-
-## Ingress
-
-### NGINX Ingress
-
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: rustberg
-  namespace: rustberg
-  annotations:
-    nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
-    cert-manager.io/cluster-issuer: "letsencrypt-prod"
-spec:
-  ingressClassName: nginx
-  tls:
-  - hosts:
-    - catalog.example.com
-    secretName: rustberg-tls
-  rules:
-  - host: catalog.example.com
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend:
-          service:
-            name: rustberg
-            port:
-              number: 8000
-```
-
-### AWS ALB
-
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: rustberg
-  namespace: rustberg
-  annotations:
-    kubernetes.io/ingress.class: alb
-    alb.ingress.kubernetes.io/scheme: internet-facing
-    alb.ingress.kubernetes.io/target-type: ip
-    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:...
-    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
-spec:
-  rules:
-  - host: catalog.example.com
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend:
-          service:
-            name: rustberg
-            port:
-              number: 8000
-```
-
----
+Kubernetes sends `SIGTERM` *while* it removes the pod from the Service, and
+ingress controllers learn of the removal later. Rustberg therefore keeps serving
+for `shutdown.drainDelaySeconds` (5) after the signal, then finishes requests in
+flight for up to 30 seconds. `shutdown.terminationGracePeriodSeconds` (60) has to
+cover both. There is no `preStop` hook: the image has no shell to run one.
 
 ## Monitoring
 
-### ServiceMonitor (Prometheus Operator)
-
-```yaml
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: rustberg
-  namespace: rustberg
-spec:
-  selector:
-    matchLabels:
-      app: rustberg
-  endpoints:
-  - port: http
-    path: /metrics
-    interval: 30s
-```
-
-### Grafana
-
-No dashboard is shipped. Build one from what `/metrics` exports:
+`GET /metrics` needs no credential and says nothing about the catalog's
+contents. `serviceMonitor.enabled` has the Prometheus Operator scrape it.
 
 | Metric | Type | Labels |
 |---|---|---|
 | `rustberg_info` | gauge | `version` |
-| `rustberg_build_timestamp_seconds` | gauge | — |
-| `rustberg_requests_total` | counter | `method` |
+| `rustberg_requests_total` | counter | `method`, `route`, `status` |
+| `rustberg_request_duration_seconds` | histogram | `method`, `route` |
 | `rustberg_catalog_operations_total` | counter | `operation`, `result` |
-| `rustberg_auth_attempts_total` | counter | `method`, `result` |
-| `rustberg_rate_limit_exceeded_total` | counter | — |
 
-`curl http://<pod>:8000/metrics` is the authoritative list (what the
-`ServiceMonitor` scrapes).
+`route` is the template, such as `/v1/namespaces/{namespace}/tables`. Queries to
+start a dashboard from:
 
----
+```promql
+# 95th percentile latency by route
+histogram_quantile(0.95, sum by (le, route) (rate(rustberg_request_duration_seconds_bucket[5m])))
 
-## Troubleshooting
-
-### Pod Not Starting
-
-```bash
-# Check events
-kubectl describe pod -l app=rustberg -n rustberg
-
-# Check logs
-kubectl logs -l app=rustberg -n rustberg --tail=100
+# Refused credentials, callers over their rate limit, commits that lost a race
+sum(rate(rustberg_requests_total{status="401"}[5m]))
+sum(rate(rustberg_requests_total{status="429"}[5m]))
+sum(rate(rustberg_requests_total{status="409"}[5m]))
 ```
 
-### S3 Permission Issues
+## When a pod does not start or become ready
 
-The **distroless** image has no shell, `aws` or `curl`; only `rustberg` can be
-`exec`d. Test from a throwaway pod with the *same* service account (it sets the
-identity):
+```bash
+kubectl describe pod -n rustberg -l app.kubernetes.io/name=rustberg
+kubectl logs -n rustberg -l app.kubernetes.io/name=rustberg --tail=100
+
+# /ready names the component that is not usable: the catalog or the storage.
+kubectl port-forward -n rustberg service/rustberg 8000:8000 &
+curl -s localhost:8000/ready
+```
+
+The image has no shell, `curl` or `aws`. To test storage access, run a throwaway
+pod under the same service account, which is what carries the identity:
 
 ```bash
 kubectl run s3-probe -n rustberg --rm -it --restart=Never \
   --image=amazon/aws-cli \
   --overrides='{"spec":{"serviceAccountName":"rustberg"}}' \
-  -- s3 ls s3://my-bucket/rustberg-catalog/
+  -- s3 ls s3://my-bucket/warehouse/
 ```
 
-A `403` here is the same IAM problem. Success here but failure in Rustberg is a
-Rustberg configuration problem.
+If that is refused, the IAM policy is wrong. If it works and Rustberg still
+reports storage as not ready, its configuration is.
 
-### Health Check Failures
+## Next steps
 
-The readiness probe is a kubelet `httpGet`; it needs nothing in the container.
-By hand:
-
-```bash
-# From outside — the probe's own view
-kubectl port-forward -n rustberg deployment/rustberg 8000:8000 &
-curl -s localhost:8000/ready | jq
-
-# From inside — the binary probes itself, which is also what the container
-# image's own HEALTHCHECK runs
-kubectl exec deployment/rustberg -n rustberg -- rustberg healthcheck
-```
-
-`/ready` names the component that is not ready (catalog store or warehouse).
-`/health` only reports that the process is up.
-
----
-
-## Best Practices
-
-### Security
-
-> - Use **network policies** to restrict pod communication
-> - Enable **Pod Security Standards** (restricted)
-> - Use **secrets management** (External Secrets, Vault)
-> - Enable **audit logging** in the cluster
-
-### High Availability
-
-Rustberg uses **optimistic concurrency control**, not leader election:
-
-```yaml
-# Two or more replicas, with a Postgres catalog
-replicaCount: 2
-
-# Use pod anti-affinity to spread across nodes
-affinity:
-  podAntiAffinity:
-    preferredDuringSchedulingIgnoredDuringExecution:
-    - weight: 100
-      podAffinityTerm:
-        labelSelector:
-          matchExpressions:
-          - key: app.kubernetes.io/name
-            operator: In
-            values:
-            - rustberg
-        topologyKey: kubernetes.io/hostname
-```
-
-- All pods are equal: each accepts writes and serves reads. No active/passive,
-  no failover, no replica to promote.
-- Version-based CAS prevents dual writes (no split-brain); conflicts return
-  `409` and clients retry.
-- Reads need no coordination; pod restarts have no impact.
-
-> - With the embedded redb catalog: **exactly 1 replica**, `strategy: Recreate`
-> - Use **PodDisruptionBudget** to prevent simultaneous pod loss
-> - Spread across **availability zones** with topology constraints
-> - Monitor **409 Conflict** rate in metrics (should be low)
-
-### Performance
-
-> - Set appropriate **resource limits**
-> - An HPA is safe with the Postgres catalog, and impossible with redb
-> - Monitor **latency percentiles**
-> - Use **regional** S3/GCS buckets
-
----
-
-## Next Steps
-
-- [Storage Backends](@/docs/storage.md) - Configure S3/GCS/Azure
-- [Authentication](@/docs/authentication.md) - Secure access
-- [Configuration](@/docs/configuration.md) - Full config reference
+- [Storage](@/docs/storage.md): catalog and warehouse backends
+- [Authentication](@/docs/authentication.md): API keys and OIDC
+- [Authorization](@/docs/authorization.md): writing and changing policy
+- [Configuration](@/docs/configuration.md): every setting

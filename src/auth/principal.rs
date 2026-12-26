@@ -19,7 +19,7 @@ pub struct Principal {
     /// Human-readable name for display purposes
     name: String,
 
-    /// Type of principal (user, service, api_key)
+    /// Type of principal (user, api_key)
     principal_type: PrincipalType,
 
     /// Tenant ID for multi-tenancy isolation
@@ -28,9 +28,6 @@ pub struct Principal {
     /// Roles assigned to this principal
     roles: HashSet<String>,
 
-    /// Custom attributes for ABAC policies
-    attributes: std::collections::HashMap<String, String>,
-
     /// Purposes the credential attests the caller acts for — the token's
     /// purpose claim, or an API key's configured `purposes`. A request selects
     /// one of these; it can never name one its credential does not carry.
@@ -38,9 +35,6 @@ pub struct Principal {
 
     /// When this principal's authentication expires
     expires_at: Option<DateTime<Utc>>,
-
-    /// When this principal was authenticated
-    authenticated_at: DateTime<Utc>,
 
     /// Authentication method used
     auth_method: AuthMethod,
@@ -61,10 +55,8 @@ impl Principal {
             principal_type,
             tenant_id: tenant_id.into(),
             roles: HashSet::new(),
-            attributes: std::collections::HashMap::new(),
             purposes: std::collections::BTreeSet::new(),
             expires_at: None,
-            authenticated_at: Utc::now(),
             auth_method,
         }
     }
@@ -112,19 +104,6 @@ impl Principal {
         )
     }
 
-    /// Creates a system principal for internal operations.
-    pub fn system() -> Self {
-        let mut principal = Self::new(
-            "system",
-            "System",
-            PrincipalType::System,
-            "system",
-            AuthMethod::Internal,
-        );
-        principal.roles.insert("system".to_string());
-        principal
-    }
-
     /// Returns the principal's unique identifier.
     #[inline]
     pub fn id(&self) -> &str {
@@ -167,18 +146,6 @@ impl Principal {
         &self.purposes
     }
 
-    /// Returns the custom attributes.
-    #[inline]
-    pub fn attributes(&self) -> &std::collections::HashMap<String, String> {
-        &self.attributes
-    }
-
-    /// Gets a specific attribute value.
-    #[inline]
-    pub fn get_attribute(&self, key: &str) -> Option<&str> {
-        self.attributes.get(key).map(|s| s.as_str())
-    }
-
     /// Returns when authentication expires, if set.
     #[inline]
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
@@ -190,22 +157,10 @@ impl Principal {
         self.expires_at.map(|exp| Utc::now() > exp).unwrap_or(false)
     }
 
-    /// Returns when this principal was authenticated.
-    #[inline]
-    pub fn authenticated_at(&self) -> DateTime<Utc> {
-        self.authenticated_at
-    }
-
     /// Returns the authentication method used.
     #[inline]
     pub fn auth_method(&self) -> &AuthMethod {
         &self.auth_method
-    }
-
-    /// Checks if this is a system principal.
-    #[inline]
-    pub fn is_system(&self) -> bool {
-        matches!(self.principal_type, PrincipalType::System)
     }
 
     /// Checks if this is an anonymous principal.
@@ -223,7 +178,6 @@ pub struct PrincipalBuilder {
     principal_type: PrincipalType,
     tenant_id: String,
     roles: HashSet<String>,
-    attributes: std::collections::HashMap<String, String>,
     purposes: std::collections::BTreeSet<String>,
     expires_at: Option<DateTime<Utc>>,
     auth_method: AuthMethod,
@@ -244,7 +198,6 @@ impl PrincipalBuilder {
             principal_type,
             tenant_id: tenant_id.into(),
             roles: HashSet::new(),
-            attributes: std::collections::HashMap::new(),
             purposes: std::collections::BTreeSet::new(),
             expires_at: None,
             auth_method,
@@ -269,12 +222,6 @@ impl PrincipalBuilder {
         self
     }
 
-    /// Adds an attribute to the principal.
-    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.attributes.insert(key.into(), value.into());
-        self
-    }
-
     /// Sets the expiration time.
     pub fn expires_at(mut self, expires_at: DateTime<Utc>) -> Self {
         self.expires_at = Some(expires_at);
@@ -289,10 +236,8 @@ impl PrincipalBuilder {
             principal_type: self.principal_type,
             tenant_id: self.tenant_id,
             roles: self.roles,
-            attributes: self.attributes,
             purposes: self.purposes,
             expires_at: self.expires_at,
-            authenticated_at: Utc::now(),
             auth_method: self.auth_method,
         }
     }
@@ -304,15 +249,11 @@ impl PrincipalBuilder {
 pub enum PrincipalType {
     /// Human user
     User,
-    /// Service account or machine identity
-    Service,
     /// API key authentication
     ApiKey,
     /// Anonymous/unauthenticated
     #[default]
     Anonymous,
-    /// Internal system operations
-    System,
 }
 
 impl PrincipalType {
@@ -321,9 +262,7 @@ impl PrincipalType {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::User => "user",
-            Self::Service => "service",
             Self::ApiKey => "api_key",
-            Self::System => "system",
             Self::Anonymous => "anonymous",
         }
     }
@@ -345,14 +284,7 @@ pub enum AuthMethod {
     ApiKey,
     /// Bearer token (JWT)
     Bearer,
-    /// Internal system call
-    Internal,
     /// The embedding host authenticated the caller; Rustberg saw no credential.
-    ///
-    /// Distinct from [`Internal`](Self::Internal), which means Rustberg acting
-    /// on its own behalf. An audit record has to be able to say which of the two
-    /// a decision came from: one is a real caller whose identity the host
-    /// vouched for, the other is the server itself.
     External,
 }
 
@@ -374,7 +306,6 @@ mod tests {
         assert_eq!(principal.name(), "Test User");
         assert_eq!(principal.tenant_id(), "tenant-1");
         assert!(!principal.is_expired());
-        assert!(!principal.is_system());
         assert!(!principal.is_anonymous());
     }
 
@@ -389,28 +320,18 @@ mod tests {
         )
         .with_role("admin")
         .with_role("reader")
-        .with_attribute("department", "engineering")
         .build();
 
         assert!(principal.has_role("admin"));
         assert!(principal.has_role("reader"));
         assert!(!principal.has_role("writer"));
-        assert_eq!(principal.get_attribute("department"), Some("engineering"));
     }
 
     #[test]
     fn test_anonymous_principal() {
         let anon = Principal::anonymous();
         assert!(anon.is_anonymous());
-        assert!(!anon.is_system());
         assert_eq!(anon.id(), "anonymous");
-    }
-
-    #[test]
-    fn test_system_principal() {
-        let system = Principal::system();
-        assert!(system.is_system());
-        assert!(system.has_role("system"));
     }
 
     #[test]

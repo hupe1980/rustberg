@@ -20,9 +20,9 @@
 //! # Deciding is owning
 //!
 //! An owner is whoever policy grants `Manage` on the table: an operator names
-//! owners per namespace subtree with one permit. Nobody decides their own
+//! owners per namespace subtree with one permit. Nobody approves their own
 //! request, whatever policy allows — approval is a second person or it is not
-//! approval.
+//! approval. An owner may deny or revoke its own: that only gives access up.
 
 use std::collections::HashMap;
 
@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::auth::{
-    Action, AuditEvent, AuthenticatedPrincipal, AuthzContext, Principal, RequestFacts, Resource,
+    Action, AuditEvent, AuthenticatedPrincipal, AuthzContext, Principal, RequestContext,
+    RequestFacts, Resource,
 };
 use crate::catalog::v1::extract::{Json, TablePath};
 use crate::catalog::v1::guard::{self, Target};
@@ -304,7 +305,7 @@ impl Verb {
 /// # Errors
 ///
 /// - The table's `404`/`403` without `Manage` on it; `404` for an unknown id.
-/// - `403` for deciding one's own request.
+/// - `403` for approving one's own request.
 /// - `409` when the grant is no longer in the state the verb needs.
 /// - `400` for a longer term than was asked or allowed, or an overlong note.
 /// - `503` when access changed and the change could not be recorded.
@@ -434,6 +435,7 @@ async fn decide(
 pub async fn inbox(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    RequestFacts(request): RequestFacts,
 ) -> Result<AxumJson<Inbox>> {
     let now = Utc::now();
     let mut review = Vec::new();
@@ -445,7 +447,15 @@ pub async fn inbox(
         if owner != principal.tenant_id() {
             continue;
         }
-        let owns = owns(&state, &principal, &owner, &table, &governance.labels).await;
+        let owns = owns(
+            &state,
+            &principal,
+            &request,
+            &owner,
+            &table,
+            &governance.labels,
+        )
+        .await;
         for grant in governance.grants {
             let entry = |grant| TableGrant {
                 namespace: table.namespace().as_ref().clone(),
@@ -472,6 +482,7 @@ pub async fn inbox(
 async fn owns(
     state: &AppState,
     principal: &Principal,
+    request: &RequestContext,
     owner: &str,
     table: &TableIdent,
     labels: &crate::labels::Labels,
@@ -480,11 +491,10 @@ async fn owns(
         .with_tags(labels.object_labels.clone());
     state
         .authorizer
-        .permits(&AuthzContext::new(
-            principal.clone(),
-            resource,
-            Action::Manage,
-        ))
+        .permits(
+            &AuthzContext::new(principal.clone(), resource, Action::Manage)
+                .with_request(request.clone()),
+        )
         .await
 }
 

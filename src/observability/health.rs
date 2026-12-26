@@ -132,19 +132,12 @@ pub struct ReadinessComponents {
 ///
 /// `/health` and `/ready` are the two routes outside the authentication layer,
 /// because a liveness probe cannot hold a credential. That makes everything they
-/// return readable by anyone who can open a socket, so what they say has to be
-/// safe to say to a stranger.
+/// return readable by anyone who can open a socket.
 ///
-/// An earlier version put the backend's own error text here —
-/// `format!("Storage error: {e}")`. A `sqlx` connection failure names the host
-/// and the database; an object-store failure names the bucket and the key; the
-/// federated catalog's message names every unreachable *mount*. All of that is
-/// deployment topology, handed out unauthenticated, and it contradicted this
-/// server's own claim that the open endpoints reveal nothing about the catalog.
-///
-/// So the wire carries a fixed vocabulary — which component, and which of a
-/// handful of failure shapes — and the detail goes to the log, where it was
-/// already being written and where reading it requires access to the host.
+/// A backend's own error text names the database host, the bucket or the
+/// unreachable mount: deployment topology. So the wire carries a fixed
+/// vocabulary — which component, and which of a handful of failure shapes — and
+/// the detail goes to the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComponentStatus {
     /// Component status: "ready", "degraded", or "unavailable".
@@ -309,14 +302,14 @@ impl ReadinessStatus {
 ///
 /// Example:
 /// ```bash
-/// curl http://localhost:8080/health
+/// curl http://localhost:8000/health
 /// ```
 ///
 /// Response:
 /// ```json
 /// {
 ///   "status": "healthy",
-///   "version": "0.1.0",
+///   "version": "0.8.0",
 ///   "timestamp": 1704067200
 /// }
 /// ```
@@ -336,14 +329,14 @@ pub async fn health_handler() -> impl IntoResponse {
 ///
 /// Example:
 /// ```bash
-/// curl http://localhost:8080/ready
+/// curl http://localhost:8000/ready
 /// ```
 ///
 /// Response (ready):
 /// ```json
 /// {
 ///   "status": "ready",
-///   "version": "0.1.0",
+///   "version": "0.8.0",
 ///   "timestamp": 1704067200,
 ///   "components": {
 ///     "catalog": { "status": "ready" },

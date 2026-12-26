@@ -22,14 +22,16 @@
 //! worse than saying nothing because the reader has done everything right.
 //! Refusing the load would break every table the policy does not fit.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use iceberg::expr::Predicate;
 use iceberg::spec::{NestedFieldRef, Schema, TableMetadata, Type};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::auth::Obligations;
 use crate::error::{AppError, Result};
+use crate::predicate::{ColumnHistory, Filter};
 
 /// The restrictions a reader must apply, as `LoadTableResult.read-restrictions`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -59,32 +61,27 @@ pub struct ColumnProjection {
 const NULLABLE_ACTION: &str = "replace-with-null";
 const REQUIRED_ACTION: &str = "mask-to-fixed-value";
 
-/// The restrictions to publish for this caller on this table.
+/// The restrictions to publish for this caller on this table, or `None` when
+/// policy attaches none.
 ///
-/// `None` when policy attaches none. Otherwise every obligation is expressed, or
-/// the call fails — see the module docs.
-///
-/// `masked` is already resolved against this schema, so this function is about
-/// *expressing* what policy withholds, not about resolving it again.
+/// The handler's entry point: one call, so `loadTable`, `createTable` and
+/// `registerTable` cannot drift in what they publish.
 ///
 /// # Errors
 ///
-/// [`AppError::Forbidden`] when an obligation cannot be expressed in the spec's
-/// vocabulary.
-pub fn read_restrictions(
-    schema: &Schema,
+/// [`AppError::Forbidden`] when a mask cannot be expressed in the spec's
+/// vocabulary. A row filter that cannot is published as `false` instead.
+pub fn for_table(
+    metadata: &TableMetadata,
     obligations: &Obligations,
-    masked: &HashSet<i32>,
 ) -> Result<Option<ReadRestrictions>> {
-    // `Result` is kept although only the projections can fail today: a map-key
-    // mask is a policy mistake worth a status code, while an unusable row filter
-    // has a safe value to fall back to and takes it.
     if obligations.is_empty() {
         return Ok(None);
     }
-
-    let projections = column_projections(schema, masked)?;
-    let filter = row_filter(schema, obligations);
+    let columns = ColumnHistory::from(metadata);
+    let masked = super::plan::masked_field_ids(&columns, obligations);
+    let projections = column_projections(&columns, &masked)?;
+    let filter = RowFilter::bind(&columns, obligations).map(|filter| filter.to_json());
 
     if projections.is_empty() && filter.is_none() {
         return Ok(None);
@@ -94,27 +91,6 @@ pub fn read_restrictions(
         required_column_projections: projections,
         required_row_filter: filter,
     }))
-}
-
-/// The restrictions for a table, resolving the masks against its current schema.
-///
-/// The handler's entry point: one call, so `loadTable`, `createTable` and
-/// `registerTable` cannot drift in what they publish.
-///
-/// # Errors
-///
-/// [`AppError::Forbidden`] when a mask names no column in this schema, or when
-/// an obligation cannot be expressed in the spec's vocabulary.
-pub fn for_table(
-    metadata: &TableMetadata,
-    obligations: &Obligations,
-) -> Result<Option<ReadRestrictions>> {
-    if obligations.is_empty() {
-        return Ok(None);
-    }
-    let schema = metadata.current_schema();
-    let masked = super::plan::masked_field_ids(metadata, obligations)?;
-    read_restrictions(schema, obligations, &masked)
 }
 
 /// One action per masked column, with the spec's three structural rules applied.
@@ -129,22 +105,16 @@ pub fn for_table(
 ///    one or null them, which readers silently coalesce — data loss rather than
 ///    redaction. A policy that asks for it is refused rather than trimmed,
 ///    because trimming would leave the key readable while the policy says
-///    otherwise.
-fn column_projections(schema: &Schema, masked: &HashSet<i32>) -> Result<Vec<ColumnProjection>> {
+///    otherwise. A key under a masked map is covered by the map.
+///
+/// Read across every schema the table has had: a masked field the current one
+/// dropped is still in the files an older snapshot reads.
+fn column_projections(
+    columns: &ColumnHistory<'_>,
+    masked: &HashSet<i32>,
+) -> Result<Vec<ColumnProjection>> {
     if masked.is_empty() {
         return Ok(Vec::new());
-    }
-
-    let keys = map_key_field_ids(schema);
-    if let Some(id) = masked.iter().find(|id| keys.contains(id)) {
-        let name = schema
-            .name_by_field_id(*id)
-            .map_or_else(|| format!("#{id}"), str::to_string);
-        return Err(AppError::Forbidden(format!(
-            "Policy withholds '{name}', which is the key of a map. A projection on a map \
-             key can collapse or null distinct keys, so the specification forbids one and \
-             a reader must reject it. Mask the map or its value instead."
-        )));
     }
 
     // Rule 2: keep only the outermost masked field of each chain. A field whose
@@ -156,20 +126,32 @@ fn column_projections(schema: &Schema, masked: &HashSet<i32>) -> Result<Vec<Colu
     // from the name treats it as a child of `user` — so masking both `user` and
     // `user.address` published only `user`, and the column the policy explicitly
     // named came back unmasked.
-    let parents = super::plan::parent_ids(schema);
+    let parents: HashMap<i32, i32> = columns
+        .schemas()
+        .flat_map(super::plan::parent_ids)
+        .collect();
     let outermost: BTreeSet<i32> = masked
         .iter()
         .copied()
         .filter(|id| !has_masked_ancestor(&parents, *id, masked))
         .collect();
 
+    let keys: HashSet<i32> = columns.schemas().flat_map(map_key_field_ids).collect();
+    if let Some(id) = outermost.iter().find(|id| keys.contains(id)) {
+        return Err(AppError::Forbidden(format!(
+            "Policy withholds '{}', which is the key of a map. A projection on a map \
+             key can collapse or null distinct keys, so the specification forbids one and \
+             a reader must reject it. Mask the map or its value instead.",
+            columns.name(*id)
+        )));
+    }
+
     outermost
         .into_iter()
         .map(|field_id| {
-            let field = schema.field_by_id(field_id).ok_or_else(|| {
+            let field = columns.field(field_id).ok_or_else(|| {
                 AppError::Forbidden(format!(
-                    "Policy withholds field id {field_id}, which this table's schema does \
-                     not have."
+                    "Policy withholds field id {field_id}, which this table never had."
                 ))
             })?;
             Ok(ColumnProjection {
@@ -188,11 +170,7 @@ fn column_projections(schema: &Schema, masked: &HashSet<i32>) -> Result<Vec<Colu
 ///
 /// Walks up the schema's nesting until it reaches a top-level field, which has
 /// no parent and therefore terminates the loop.
-fn has_masked_ancestor(
-    parents: &std::collections::HashMap<i32, i32>,
-    id: i32,
-    masked: &HashSet<i32>,
-) -> bool {
+fn has_masked_ancestor(parents: &HashMap<i32, i32>, id: i32, masked: &HashSet<i32>) -> bool {
     let mut current = id;
     while let Some(&parent) = parents.get(&current) {
         if masked.contains(&parent) {
@@ -229,220 +207,104 @@ fn map_key_field_ids(schema: &Schema) -> HashSet<i32> {
     out
 }
 
-/// The policy's row filters as one spec predicate, or `None` when there are none.
+/// The policy's row filters, bound to one table.
 ///
-/// The matching permits' filters are OR-ed, for the reason
+/// Bound once: the filter `loadTable` publishes and the one a plan prunes by
+/// are two forms of this value, so they cannot disagree about a name or a
+/// literal. The matching permits' filters are OR-ed, for the reason
 /// [`Obligations::row_filters`] gives: permits grant, so a caller sees the union.
 ///
-/// Every column reference is rewritten to an `IdReference`, which the spec
-/// requires here — *"Column references within the expression must use field IDs
-/// (IdReference), not column names. This ensures the filter remains valid across
-/// column renames"*. That is the same argument [`super::plan::masked_field_ids`]
-/// makes about masks, arrived at independently by the spec authors.
+/// # A filter this table cannot carry denies every row
 ///
-/// # A filter this table cannot carry becomes `false`, not an error
-///
-/// The spec's vocabulary is bounded, and a broad permit's filter may name a
-/// column this table does not have — `resource in Tenant::"acme"` with
-/// `@row_filter("region = 'EU'")` reaches every table in the tenant, and most
-/// have no `region`.
-///
-/// Three answers were possible and two are wrong. **Omitting** the filter tells a
-/// conforming reader this table is unrestricted, which is the most damaging
-/// answer available because the reader has done everything right. **Refusing the
-/// load** makes an ordinary policy shape break every table it does not fit.
-///
-/// So the filter becomes the constant `false`: the caller may read the table's
-/// metadata and no rows of it. That is deny-by-default, it is expressible, and it
-/// agrees with what [`super::plan`] already does with the same filter — refuse to
-/// plan — rather than inventing a third behaviour for the same policy.
-pub(super) fn row_filter(schema: &Schema, obligations: &Obligations) -> Option<Value> {
-    let mut combined: Option<Value> = None;
-    for filter in &obligations.row_filters {
-        // `false` is absorbing under OR only if every branch is false, so an
-        // inexpressible branch cannot be dropped — it contributes `false` and the
-        // disjunction carries it, which is exactly the union semantics permits
-        // have.
-        let bound = to_id_predicate(filter, schema).unwrap_or_else(|reason| {
-            tracing::warn!(
-                reason = %reason,
-                "A policy row filter cannot be expressed as a read-restriction for this \
-                 table; publishing `false`, so a conforming reader returns no rows"
-            );
-            Value::Bool(false)
-        });
-        combined = Some(match combined {
-            None => bound,
-            Some(left) => json!({ "type": "or", "left": left, "right": bound }),
-        });
-    }
-    combined
+/// A broad permit's filter may name a column this table does not have:
+/// `resource in Tenant::"acme"` with `@row_filter("region = 'EU'")` reaches
+/// every table in the tenant, and most have no `region`. **Omitting** it tells a
+/// conforming reader this table is unrestricted. **Refusing the load** makes an
+/// ordinary policy shape break every table it does not fit. So its branch is
+/// `false`: the metadata is readable and, on that permit's account, no rows are.
+/// Whole-branch rather than per-term, because `false` under a `not` would grant.
+pub(super) struct RowFilter {
+    /// One per matching permit; `None` grants no row.
+    branches: Vec<Option<(Filter, Value)>>,
 }
 
-/// Rewrites one predicate into the spec's preferred form with id references.
-///
-/// # Errors
-///
-/// [`AppError::Forbidden`] for anything the spec's bounded vocabulary cannot
-/// carry — a transform, a function application, or a column this schema does not
-/// have. Refusing rather than dropping the term: a dropped conjunct widens the
-/// filter, which is a weaker restriction handed over as though it were the
-/// policy.
-fn to_id_predicate(filter: &Value, schema: &Schema) -> Result<Value> {
-    if let Some(flag) = filter.as_bool() {
-        return Ok(Value::Bool(flag));
+impl RowFilter {
+    /// Binds the filters, or `None` when policy restricts no rows.
+    pub(super) fn bind(columns: &ColumnHistory<'_>, obligations: &Obligations) -> Option<Self> {
+        let bind = |json| {
+            let filter = Filter::policy(json, columns)?;
+            let published = filter.to_json()?;
+            iceberg::Result::Ok((filter, published))
+        };
+        let branches: Vec<_> = obligations
+            .row_filters
+            .iter()
+            .map(|json| {
+                bind(json)
+                    .inspect_err(|reason| {
+                        tracing::warn!(
+                            %reason,
+                            "A policy row filter cannot be bound to this table; it grants no rows"
+                        );
+                    })
+                    .ok()
+            })
+            .collect();
+        (!branches.is_empty()).then_some(Self { branches })
     }
 
-    let object = filter.as_object().ok_or_else(|| {
-        AppError::Forbidden("A policy row filter is not a predicate.".to_string())
-    })?;
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::Forbidden("A policy row filter needs a 'type'.".to_string()))?;
-
-    match kind {
-        "true" => Ok(Value::Bool(true)),
-        "false" => Ok(Value::Bool(false)),
-        "and" | "or" => {
-            let left = to_id_predicate(branch(object, "left")?, schema)?;
-            let right = to_id_predicate(branch(object, "right")?, schema)?;
-            Ok(json!({ "type": kind, "left": left, "right": right }))
-        }
-        "not" => Ok(json!({
-            "type": "not",
-            "child": to_id_predicate(branch(object, "child")?, schema)?
-        })),
-        "is-null" | "not-null" | "is-nan" | "not-nan" => Ok(json!({
-            "type": kind,
-            "child": id_reference(operand(object, &["child", "term"])?, schema)?
-        })),
-        "lt" | "lt-eq" | "gt" | "gt-eq" | "eq" | "not-eq" | "starts-with" | "not-starts-with" => {
-            let left = id_reference(operand(object, &["left", "term"])?, schema)?;
-            let right = object
-                .get("right")
-                .or_else(|| object.get("value"))
-                .ok_or_else(|| {
-                    AppError::Forbidden(format!("A policy row filter's '{kind}' has no value."))
-                })?;
-            Ok(json!({ "type": kind, "left": left, "right": as_literal(right) }))
-        }
-        "in" | "not-in" => {
-            let child = id_reference(operand(object, &["child", "term"])?, schema)?;
-            let values = object.get("values").ok_or_else(|| {
-                AppError::Forbidden(format!("A policy row filter's '{kind}' has no 'values'."))
-            })?;
-            Ok(json!({ "type": kind, "child": child, "values": values.clone() }))
-        }
-        other => Err(AppError::Forbidden(format!(
-            "A policy row filter uses '{other}', which the read-restrictions vocabulary \
-             cannot express. The table is withheld rather than served with the restriction \
-             missing."
-        ))),
+    /// The spec's form, with every column an `IdReference` so the filter stays
+    /// valid across a rename.
+    pub(super) fn to_json(&self) -> Value {
+        self.branches
+            .iter()
+            .map(|branch| match branch {
+                Some((_, published)) => published.clone(),
+                None => Value::Bool(false),
+            })
+            .reduce(|left, right| json!({ "type": "or", "left": left, "right": right }))
+            .unwrap_or(Value::Bool(false))
     }
-}
 
-/// A sub-expression, by key.
-fn branch<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a Value> {
-    object
-        .get(key)
-        .ok_or_else(|| AppError::Forbidden(format!("A policy row filter is missing '{key}'.")))
-}
-
-/// The first present operand key — the current spelling, then the deprecated one.
-fn operand<'a>(object: &'a Map<String, Value>, keys: &[&str]) -> Result<&'a Value> {
-    keys.iter()
-        .find_map(|key| object.get(*key))
-        .ok_or_else(|| AppError::Forbidden("A policy row filter has no operand.".to_string()))
-}
-
-/// A column reference as an `IdReference`.
-///
-/// Accepts every spelling the parser does — a bare name, a `NamedReference`, or
-/// an `IdReference` that is already in the target form — and refuses a transform
-/// or a function application, which the spec's expression vocabulary has no room
-/// for here.
-fn id_reference(value: &Value, schema: &Schema) -> Result<Value> {
-    let name = match value {
-        Value::String(name) => name.clone(),
-        Value::Object(object) => match object.get("type").and_then(Value::as_str) {
-            Some("reference") => {
-                if let Some(id) = object.get("id").and_then(Value::as_i64) {
-                    // Already an id reference; confirm it resolves here.
-                    let id = i32::try_from(id).map_err(|_| {
-                        AppError::Forbidden(format!("Field id {id} is out of range."))
-                    })?;
-                    if schema.field_by_id(id).is_none() {
-                        return Err(AppError::Forbidden(format!(
-                            "A policy row filter references field id {id}, which this table \
-                             does not have."
-                        )));
-                    }
-                    return Ok(json!({ "type": "reference", "id": id }));
-                }
-                object
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        AppError::Forbidden(
-                            "A policy row filter reference has neither a name nor an id."
-                                .to_string(),
-                        )
-                    })?
-                    .to_string()
-            }
-            _ => {
-                return Err(AppError::Forbidden(
-                    "A policy row filter applies a transform or a function, which \
-                     read-restrictions cannot express. The table is withheld rather than \
-                     served with the restriction missing."
-                        .to_string(),
-                ));
-            }
-        },
-        _ => {
-            return Err(AppError::Forbidden(
-                "A policy row filter operand is not a column reference.".to_string(),
-            ));
-        }
-    };
-
-    let id = schema
-        .field_id_by_name(&name)
-        .or_else(|| {
-            schema
-                .field_by_name_case_insensitive(&name)
-                .map(|field| field.id)
-        })
-        .ok_or_else(|| {
-            AppError::Forbidden(format!(
-                "A policy row filter names '{name}', which this table does not have."
-            ))
-        })?;
-    Ok(json!({ "type": "reference", "id": id }))
-}
-
-/// A comparison's right-hand side as a `Literal`.
-///
-/// A bare scalar is already one; the typed object form is passed through.
-fn as_literal(value: &Value) -> Value {
-    if value
-        .as_object()
-        .and_then(|object| object.get("type"))
-        .and_then(Value::as_str)
-        == Some("literal")
-    {
-        return value.clone();
+    /// What a plan over files written with `schema` prunes by. A branch over a
+    /// column that schema does not have grants no file.
+    pub(super) fn predicate(&self, schema: &Schema) -> Predicate {
+        self.branches
+            .iter()
+            .map(|branch| {
+                branch
+                    .as_ref()
+                    .and_then(|(filter, _)| filter.exact_predicate(schema))
+                    .unwrap_or(Predicate::AlwaysFalse)
+            })
+            .reduce(Predicate::or)
+            .unwrap_or(Predicate::AlwaysFalse)
     }
-    json!({ "type": "literal", "value": value.clone() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use iceberg::spec::{ListType, MapType, NestedField, PrimitiveType, StructType};
-    use std::collections::HashMap;
     use std::sync::Arc;
+
+    fn row_filter(schema: &Schema, obligations: &Obligations) -> Option<Value> {
+        RowFilter::bind(&ColumnHistory::from(schema), obligations).map(|filter| filter.to_json())
+    }
+
+    fn metadata() -> TableMetadata {
+        iceberg::spec::TableMetadataBuilder::new(
+            schema(),
+            iceberg::spec::UnboundPartitionSpec::builder().build(),
+            iceberg::spec::SortOrder::unsorted_order(),
+            "memory://wh/db/t".to_string(),
+            iceberg::spec::FormatVersion::V2,
+            HashMap::new(),
+        )
+        .and_then(|builder| builder.build())
+        .expect("metadata builds")
+        .metadata
+    }
 
     fn schema() -> Schema {
         Schema::builder()
@@ -509,7 +371,8 @@ mod tests {
     fn a_required_column_is_masked_to_a_fixed_value() {
         let schema = schema();
         let masked = HashSet::from([1, 2]);
-        let projections = column_projections(&schema, &masked).expect("both express");
+        let projections =
+            column_projections(&ColumnHistory::from(&schema), &masked).expect("both express");
 
         let by_id: HashMap<i32, &str> =
             projections.iter().map(|p| (p.field_id, p.action)).collect();
@@ -525,7 +388,8 @@ mod tests {
         let schema = schema();
         // What `masked_field_ids` produces for `@column_mask("user")`.
         let masked = HashSet::from([3, 4]);
-        let projections = column_projections(&schema, &masked).expect("expressible");
+        let projections =
+            column_projections(&ColumnHistory::from(&schema), &masked).expect("expressible");
         assert_eq!(projections.len(), 1, "got {projections:?}");
         assert_eq!(projections[0].field_id, 3, "the struct, not its field");
     }
@@ -535,7 +399,7 @@ mod tests {
     #[test]
     fn a_mask_on_a_map_key_is_refused() {
         let schema = schema();
-        let refused = column_projections(&schema, &HashSet::from([6]));
+        let refused = column_projections(&ColumnHistory::from(&schema), &HashSet::from([6]));
         assert!(
             matches!(refused, Err(AppError::Forbidden(_))),
             "got {refused:?}"
@@ -674,21 +538,20 @@ mod tests {
     /// not add a field to every response.
     #[test]
     fn an_unrestricted_table_publishes_nothing() {
-        let schema = schema();
-        let none = read_restrictions(&schema, &obs(Vec::new(), &[]), &HashSet::new())
-            .expect("no obligations");
+        let none = for_table(&metadata(), &obs(Vec::new(), &[])).expect("no obligations");
         assert!(none.is_none());
     }
 
     /// Both halves together, as they appear on the wire.
     #[test]
     fn both_halves_serialise_in_the_spec_shape() {
-        let schema = schema();
+        let metadata = metadata();
+        let user = metadata.current_schema().field_id_by_name("user");
         let obligations = obs(
             vec![json!({ "type": "eq", "term": "region", "value": "EU" })],
             &["user"],
         );
-        let restrictions = read_restrictions(&schema, &obligations, &HashSet::from([3, 4]))
+        let restrictions = for_table(&metadata, &obligations)
             .expect("expressible")
             .expect("present");
         let wire = serde_json::to_value(&restrictions).expect("serialises");
@@ -696,7 +559,7 @@ mod tests {
             wire,
             json!({
                 "required-column-projections": [
-                    { "action": "replace-with-null", "field-id": 3 }
+                    { "action": "replace-with-null", "field-id": user }
                 ],
                 "required-row-filter": {
                     "type": "eq",
@@ -705,5 +568,16 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// Masking a whole map is what the refusal above tells an author to do, so
+    /// it must work: one projection on the map, none on its key.
+    #[test]
+    fn a_mask_on_a_whole_map_is_published() {
+        let projections =
+            column_projections(&ColumnHistory::from(&schema()), &HashSet::from([5, 6, 7]))
+                .expect("expressible");
+        assert_eq!(projections.len(), 1, "got {projections:?}");
+        assert_eq!(projections[0].field_id, 5);
     }
 }

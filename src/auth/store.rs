@@ -16,9 +16,9 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -37,8 +37,7 @@ pub struct ApiKey {
     /// Used for fast O(1) lookup before hash verification.
     pub key_prefix: String,
 
-    /// Hash of the full API key; see [`hash_api_key`].
-    /// Contains algorithm, parameters, salt, and hash.
+    /// SHA-256 of the full API key; see [`hash_api_key`].
     pub key_hash: String,
 
     /// Tenant this key belongs to.
@@ -60,12 +59,6 @@ pub struct ApiKey {
     /// When this key expires (None = never).
     pub expires_at: Option<DateTime<Utc>>,
 
-    /// When this key was last used.
-    pub last_used_at: Option<DateTime<Utc>>,
-
-    /// Number of times this key has been used.
-    pub usage_count: u64,
-
     /// Description/notes about this key.
     pub description: Option<String>,
 }
@@ -83,8 +76,6 @@ impl std::fmt::Debug for ApiKey {
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
-            .field("last_used_at", &self.last_used_at)
-            .field("usage_count", &self.usage_count)
             .field("description", &self.description)
             .finish()
     }
@@ -189,8 +180,6 @@ impl ApiKeyBuilder {
             enabled: true,
             created_at: Utc::now(),
             expires_at: self.expires_at,
-            last_used_at: None,
-            usage_count: 0,
             description: self.description,
         };
 
@@ -216,8 +205,6 @@ impl ApiKeyBuilder {
             enabled: true,
             created_at: Utc::now(),
             expires_at: self.expires_at,
-            last_used_at: None,
-            usage_count: 0,
             description: self.description,
         }
     }
@@ -301,202 +288,57 @@ fn hex_encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Storage trait for API keys.
+/// Where [`ApiKeyAuthenticator`](super::ApiKeyAuthenticator) looks up a presented key.
 #[async_trait]
 pub trait ApiKeyStore: Send + Sync {
-    /// Retrieves API keys by their prefix (first 8 chars of key material).
-    /// May return multiple keys if prefixes collide (rare but possible).
+    /// The keys whose prefix is `key_prefix`; a prefix may collide.
     async fn get_by_prefix(&self, key_prefix: &str) -> Vec<ApiKey>;
-
-    /// Retrieves an API key by its ID.
-    async fn get_by_id(&self, id: &Uuid) -> Option<ApiKey>;
-
-    /// Lists all API keys for a tenant.
-    async fn list_for_tenant(&self, tenant_id: &str) -> Vec<ApiKey>;
-
-    /// Stores a new API key.
-    async fn store(&self, key: ApiKey) -> Result<(), String>;
-
-    /// Updates an existing API key.
-    async fn update(&self, key: ApiKey) -> Result<(), String>;
-
-    /// Deletes an API key by ID.
-    async fn delete(&self, id: &Uuid) -> Result<(), String>;
-
-    /// Records a usage of the API key.
-    async fn record_usage(&self, id: &Uuid) -> Result<(), String>;
-
-    /// Disables an API key.
-    async fn disable(&self, id: &Uuid) -> Result<(), String>;
-
-    /// Enables an API key.
-    async fn enable(&self, id: &Uuid) -> Result<(), String>;
 }
 
 // ============================================================================
 // InMemoryApiKeyStore
 // ============================================================================
 
-/// In-memory implementation of ApiKeyStore.
-///
-/// Suitable for development, testing, and single-node deployments.
-/// Data is lost on restart.
+/// In-memory implementation of [`ApiKeyStore`], holding the configured keys.
+#[derive(Default)]
 pub struct InMemoryApiKeyStore {
-    /// Keys indexed by ID.
-    keys_by_id: DashMap<Uuid, ApiKey>,
-    /// Keys indexed by prefix (for lookup during authentication).
-    /// Multiple keys may share the same prefix (collision), so we store a Vec.
-    keys_by_prefix: DashMap<String, Vec<Uuid>>,
-    /// Keys indexed by tenant (for listing).
-    keys_by_tenant: DashMap<String, Vec<Uuid>>,
-    /// Usage counters (separate for concurrent updates).
-    usage_counters: DashMap<Uuid, AtomicU64>,
+    /// Keys by prefix. A prefix may collide, so each holds every key with it.
+    by_prefix: RwLock<HashMap<String, Vec<ApiKey>>>,
 }
 
 impl InMemoryApiKeyStore {
     /// Creates a new empty store.
     pub fn new() -> Self {
-        Self {
-            keys_by_id: DashMap::new(),
-            keys_by_prefix: DashMap::new(),
-            keys_by_tenant: DashMap::new(),
-            usage_counters: DashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Creates a store with pre-populated keys (useful for testing).
+    /// Creates a store holding `keys`.
     pub fn with_keys(keys: impl IntoIterator<Item = ApiKey>) -> Self {
         let store = Self::new();
         for key in keys {
-            store.store_sync(key);
+            store.insert(key);
         }
         store
     }
 
-    /// Indexes one key.
-    ///
-    /// Infallible: every index here is a map insert or a push, and a key with an
-    /// id that is already present replaces it. It returned `Result<(), String>`
-    /// and could only ever answer `Ok`, which made the one call site that
-    /// discarded the value read as though it were ignoring a failure.
-    fn store_sync(&self, key: ApiKey) {
-        let id = key.id;
-        let prefix = key.key_prefix.clone();
-        let tenant = key.tenant_id.clone();
-
-        // Store the key
-        self.keys_by_id.insert(id, key);
-
-        // Add to prefix index (allows collisions)
-        self.keys_by_prefix.entry(prefix).or_default().push(id);
-
-        self.usage_counters.insert(id, AtomicU64::new(0));
-
-        // Add to tenant index
-        self.keys_by_tenant.entry(tenant).or_default().push(id);
-    }
-}
-
-impl Default for InMemoryApiKeyStore {
-    fn default() -> Self {
-        Self::new()
+    /// Adds a key, which is accepted from now on.
+    pub fn insert(&self, key: ApiKey) {
+        self.by_prefix
+            .write()
+            .entry(key.key_prefix.clone())
+            .or_default()
+            .push(key);
     }
 }
 
 #[async_trait]
 impl ApiKeyStore for InMemoryApiKeyStore {
     async fn get_by_prefix(&self, key_prefix: &str) -> Vec<ApiKey> {
-        self.keys_by_prefix
+        self.by_prefix
+            .read()
             .get(key_prefix)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| self.keys_by_id.get(id).map(|r| r.clone()))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default()
-    }
-
-    async fn get_by_id(&self, id: &Uuid) -> Option<ApiKey> {
-        self.keys_by_id.get(id).map(|r| r.clone())
-    }
-
-    async fn list_for_tenant(&self, tenant_id: &str) -> Vec<ApiKey> {
-        self.keys_by_tenant
-            .get(tenant_id)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| self.keys_by_id.get(id).map(|r| r.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    async fn store(&self, key: ApiKey) -> Result<(), String> {
-        self.store_sync(key);
-        Ok(())
-    }
-
-    async fn update(&self, key: ApiKey) -> Result<(), String> {
-        let id = key.id;
-        if !self.keys_by_id.contains_key(&id) {
-            return Err("API key not found".into());
-        }
-
-        self.keys_by_id.insert(id, key);
-        Ok(())
-    }
-
-    async fn delete(&self, id: &Uuid) -> Result<(), String> {
-        let key = self.keys_by_id.remove(id).ok_or("API key not found")?;
-
-        // Remove from prefix index
-        if let Some(mut ids) = self.keys_by_prefix.get_mut(&key.1.key_prefix) {
-            ids.retain(|i| i != id);
-        }
-
-        // Remove from tenant index
-        if let Some(mut ids) = self.keys_by_tenant.get_mut(&key.1.tenant_id) {
-            ids.retain(|i| i != id);
-        }
-
-        // Remove usage counter
-        self.usage_counters.remove(id);
-
-        Ok(())
-    }
-
-    async fn record_usage(&self, id: &Uuid) -> Result<(), String> {
-        if let Some(counter) = self.usage_counters.get(id) {
-            counter.fetch_add(1, Ordering::Relaxed);
-
-            // Update last_used_at
-            if let Some(mut key) = self.keys_by_id.get_mut(id) {
-                key.last_used_at = Some(Utc::now());
-                key.usage_count = counter.load(Ordering::Relaxed);
-            }
-
-            Ok(())
-        } else {
-            Err("API key not found".into())
-        }
-    }
-
-    async fn disable(&self, id: &Uuid) -> Result<(), String> {
-        if let Some(mut key) = self.keys_by_id.get_mut(id) {
-            key.enabled = false;
-            Ok(())
-        } else {
-            Err("API key not found".into())
-        }
-    }
-
-    async fn enable(&self, id: &Uuid) -> Result<(), String> {
-        if let Some(mut key) = self.keys_by_id.get_mut(id) {
-            key.enabled = true;
-            Ok(())
-        } else {
-            Err("API key not found".into())
-        }
     }
 }
 
@@ -546,10 +388,9 @@ mod tests {
             .build_with_key(test_key);
 
         let key_prefix = key.key_prefix.clone();
-        let key_id = key.id;
 
         // Store the key
-        store.store(key.clone()).await.unwrap();
+        store.insert(key.clone());
 
         // Retrieve by prefix and verify the secret
         let candidates = store.get_by_prefix(&key_prefix).await;
@@ -559,40 +400,12 @@ mod tests {
             .find(|k| verify_api_key(test_key, &k.key_hash));
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap().name, "test-key");
-
-        // Retrieve by ID
-        let retrieved = store.get_by_id(&key_id).await;
-        assert!(retrieved.is_some());
-
-        // List for tenant
-        let keys = store.list_for_tenant("tenant-1").await;
-        assert_eq!(keys.len(), 1);
-
-        // Record usage
-        store.record_usage(&key_id).await.unwrap();
-        let retrieved = store.get_by_id(&key_id).await.unwrap();
-        assert_eq!(retrieved.usage_count, 1);
-        assert!(retrieved.last_used_at.is_some());
-
-        // Disable
-        store.disable(&key_id).await.unwrap();
-        let retrieved = store.get_by_id(&key_id).await.unwrap();
-        assert!(!retrieved.enabled);
-
-        // Enable
-        store.enable(&key_id).await.unwrap();
-        let retrieved = store.get_by_id(&key_id).await.unwrap();
-        assert!(retrieved.enabled);
-
-        // Delete
-        store.delete(&key_id).await.unwrap();
-        assert!(store.get_by_id(&key_id).await.is_none());
     }
 
     #[tokio::test]
     async fn test_store_same_prefix_different_keys() {
         // Storing keys that share a prefix is allowed
-        // (they have different Argon2 hashes)
+        // (they have different hashes)
         let store = InMemoryApiKeyStore::new();
 
         let key1 = ApiKeyBuilder::new("key-1", "tenant-1").build_with_key("rb_same-prefix-key1");
@@ -603,14 +416,14 @@ mod tests {
         assert_ne!(key1.key_hash, key2.key_hash);
 
         // Both can be stored
-        store.store(key1.clone()).await.unwrap();
-        store.store(key2.clone()).await.unwrap();
+        store.insert(key1.clone());
+        store.insert(key2.clone());
 
         // Both can be retrieved by prefix
         let candidates = store.get_by_prefix(&key1.key_prefix).await;
         assert_eq!(candidates.len(), 2);
 
-        // Can verify the correct one with Argon2
+        // The hash tells them apart
         let found = candidates
             .iter()
             .find(|k| verify_api_key("rb_same-prefix-key1", &k.key_hash));

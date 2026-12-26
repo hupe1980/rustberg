@@ -45,13 +45,13 @@ async fn fixture() -> Fixture {
         .with_role("restricted")
         .build();
 
-    let (app, _keys) = App::builder()
+    let app = App::builder()
         .with_catalog_url(rustberg::location::url_from_path(catalog.path()))
         .with_warehouse_location(rustberg::location::url_from_path(warehouse.path()))
         .with_default_tenant_id("acme")
         .with_policies(POLICY)
         .with_api_keys(vec![writer_key, restricted_key] as Vec<ApiKey>)
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 
@@ -328,6 +328,21 @@ async fn stats_for_a_masked_column_are_refused() {
     assert!(body.contains("region"), "{body}");
 }
 
+/// Which files a filter prunes answers a question about the column's values, so
+/// a filter over a masked column reads it one request at a time.
+#[tokio::test]
+async fn a_filter_on_a_masked_column_is_refused() {
+    let f = fixture().await;
+    let filter = json!({ "filter": { "type": "eq", "term": "region", "value": "EU" } });
+
+    let (status, body) = plan(&f.app, &f.restricted, filter.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("region"), "{body}");
+
+    let (status, body) = plan(&f.app, &f.writer, filter).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 // ── The two follow-ups ──────────────────────────────────────────────────
 
 /// Every plan completes in the response, so there is never one to poll for.
@@ -405,13 +420,13 @@ async fn partitioned_fixture() -> Fixture {
         .with_role("restricted")
         .build();
 
-    let (app, _keys) = App::builder()
+    let app = App::builder()
         .with_catalog_url(rustberg::location::url_from_path(catalog.path()))
         .with_warehouse_location(rustberg::location::url_from_path(warehouse.path()))
         .with_default_tenant_id("acme")
         .with_policies(POLICY)
         .with_api_keys(vec![writer_key, restricted_key])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 

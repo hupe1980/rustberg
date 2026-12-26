@@ -1,57 +1,23 @@
-1. Get the application URL by running these commands:
+{{- $scheme := include "rustberg.scheme" . -}}
 {{- if .Values.ingress.enabled }}
+Rustberg is at:
 {{- range $host := .Values.ingress.hosts }}
-  {{- range .paths }}
-  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
-  {{- end }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}
 {{- end }}
-{{- else if contains "NodePort" .Values.service.type }}
-  export NODE_PORT=$(kubectl get --namespace {{ .Release.Namespace }} -o jsonpath="{.spec.ports[0].nodePort}" services {{ include "rustberg.fullname" . }})
-  export NODE_IP=$(kubectl get nodes --namespace {{ .Release.Namespace }} -o jsonpath="{.items[0].status.addresses[0].address}")
-  echo http://$NODE_IP:$NODE_PORT
-{{- else if contains "LoadBalancer" .Values.service.type }}
-     NOTE: It may take a few minutes for the LoadBalancer IP to be available.
-           You can watch its status by running 'kubectl get --namespace {{ .Release.Namespace }} svc -w {{ include "rustberg.fullname" . }}'
-  export SERVICE_IP=$(kubectl get svc --namespace {{ .Release.Namespace }} {{ include "rustberg.fullname" . }} --template "{{"{{ range (index .status.loadBalancer.ingress 0) }}{{.}}{{ end }}"}}")
-  echo http://$SERVICE_IP:{{ .Values.service.port }}
-{{- else if contains "ClusterIP" .Values.service.type }}
-  export POD_NAME=$(kubectl get pods --namespace {{ .Release.Namespace }} -l "app.kubernetes.io/name={{ include "rustberg.name" . }},app.kubernetes.io/instance={{ .Release.Name }}" -o jsonpath="{.items[0].metadata.name}")
-  export CONTAINER_PORT=$(kubectl get pod --namespace {{ .Release.Namespace }} $POD_NAME -o jsonpath="{.spec.containers[0].ports[0].containerPort}")
-  echo "Visit http://127.0.0.1:8080 to use your application"
-  kubectl --namespace {{ .Release.Namespace }} port-forward $POD_NAME 8080:$CONTAINER_PORT
+{{- else }}
+Reach Rustberg from this machine:
+
+  kubectl port-forward --namespace {{ .Release.Namespace }} service/{{ include "rustberg.fullname" . }} 8000:{{ .Values.service.port }}
+  curl {{ if eq $scheme "https" }}-k {{ end }}{{ $scheme }}://localhost:8000/ready
 {{- end }}
 
-2. Verify the catalog is healthy. These carry no credential — along with
-   /metrics, they are the only endpoints that do not, which is what makes them
-   usable as probes and as a scrape target:
-  curl http://<RUSTBERG_URL>/health   # the process is up
-  curl http://<RUSTBERG_URL>/ready    # the catalog and warehouse are usable
+{{- if not (include "rustberg.hasCredentials" .) }}
 
-3. Get a credential. Authentication is on by default, so every /v1 call below
-   needs one and an anonymous request answers 401. With no API keys or OIDC
-   configured, the pod mints a temporary admin key at startup and logs it:
+No API keys or OIDC are configured, so the pod minted an admin key and logged it.
+It lives in memory: a restart mints another. Configure `[[server.auth.api_keys]]`
+or `[server.auth.jwt]` in `rustberg.config` before relying on this.
 
-  kubectl logs --namespace {{ .Release.Namespace }} -l "app.kubernetes.io/name={{ include "rustberg.name" . }}" | grep X-API-Key
+  kubectl logs --namespace {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }} | grep X-API-Key
+{{- end }}
 
-   That key lives in memory, so a restart mints a new one. Configure
-   `[[server.auth.api_keys]]` or OIDC in `rustberg.config` before relying on it.
-
-4. List namespaces:
-  curl -H "X-API-Key: $RUSTBERG_KEY" http://<RUSTBERG_URL>/v1/namespaces
-
-5. Configure your Iceberg client:
-
-   # PyIceberg
-   from pyiceberg.catalog import load_catalog
-   catalog = load_catalog("rustberg", uri="http://<RUSTBERG_URL>", token="$RUSTBERG_KEY")
-
-   # Spark
-   spark.sql("CREATE CATALOG rustberg USING iceberg WITH ('catalog-impl'='org.apache.iceberg.rest.RESTCatalog', 'uri'='http://<RUSTBERG_URL>')")
-
-   # Trino
-   CREATE CATALOG iceberg USING iceberg WITH (
-     "iceberg.catalog.type" = 'rest',
-     "iceberg.rest-catalog.uri" = 'http://<RUSTBERG_URL>'
-   );
-
-For more information, visit: https://hupe1980.github.io/rustberg
+Connect a client: https://hupe1980.github.io/rustberg/docs/clients/

@@ -22,6 +22,12 @@ spec:
   endpoints:
     - port: http
       path: /metrics
+      {{- if .Values.rustberg.server.tls.enabled }}
+      scheme: https
+      tlsConfig:
+        # Scraped by pod address, which no certificate names.
+        insecureSkipVerify: true
+      {{- end }}
       interval: {{ .Values.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
   namespaceSelector:

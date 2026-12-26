@@ -62,11 +62,14 @@ const SIGNED_VERSION: &str = "2020-12-06";
 /// Default lifetime of a vended SAS.
 const DEFAULT_DURATION_SECONDS: i64 = 3600;
 
-/// Refresh the delegation key this long before it expires.
+/// The lifetimes a SAS may have. The upper bound keeps every SAS inside a fresh
+/// delegation key's [`KEY_LIFETIME_HOURS`].
+const DURATION_SECONDS: std::ops::RangeInclusive<i64> = 900..=43_200;
+
+/// How much longer than the SAS it signs a delegation key must live.
 ///
-/// A key that expires mid-request produces a SAS that Azure rejects, and the
-/// client cannot tell that from a permissions problem. An hour of margin costs
-/// one extra fetch per week.
+/// Azure rejects a SAS once its key has expired, whatever the SAS itself says,
+/// and the client cannot tell that from a permissions problem.
 const KEY_REFRESH_MARGIN: i64 = 3600;
 
 /// How long a delegation key is requested for. Azure permits seven days; one
@@ -85,9 +88,9 @@ pub struct AzureConfig {
     pub client_id: String,
     /// Service principal's secret.
     pub client_secret: String,
-    /// Locations this provider may vend for. Empty allows any.
+    /// Locations this provider may vend for. Empty vends for nothing.
     pub allowed_prefixes: Vec<String>,
-    /// Lifetime of a vended SAS, in seconds.
+    /// Lifetime of a vended SAS, in seconds: 900 to 43200.
     pub duration_seconds: i64,
 }
 
@@ -148,6 +151,13 @@ struct CachedKey {
     expires_at: DateTime<Utc>,
 }
 
+impl CachedKey {
+    /// Whether the key outlives a SAS of `seconds` signed at `now`.
+    fn covers(&self, seconds: i64, now: DateTime<Utc>) -> bool {
+        self.expires_at > now + Duration::seconds(seconds + KEY_REFRESH_MARGIN)
+    }
+}
+
 /// Vends Azure user-delegation SAS tokens scoped to one table prefix.
 pub struct AzureSasCredentialProvider {
     config: AzureConfig,
@@ -183,6 +193,8 @@ impl AzureSasCredentialProvider {
                 "Azure credential vending requires a storage account name".to_string(),
             ));
         }
+
+        super::provider::require_lifetime(config.duration_seconds, &DURATION_SECONDS)?;
 
         Ok(Self {
             config,
@@ -375,11 +387,11 @@ impl AzureSasCredentialProvider {
         .join("&"))
     }
 
-    /// The delegation key, fetching a new one when the cached one is near
-    /// expiry.
+    /// The delegation key, fetching a new one when the cached one would expire
+    /// before the SAS it is about to sign.
     async fn delegation_key(&self) -> Result<DelegationKey, StorageCredentialVendingError> {
         if let Some(cached) = self.cached_key.read().await.as_ref()
-            && cached.expires_at > Utc::now() + Duration::seconds(KEY_REFRESH_MARGIN)
+            && cached.covers(self.config.duration_seconds, Utc::now())
         {
             return Ok(cached.key.clone());
         }
@@ -1021,5 +1033,36 @@ mod tests {
         assert!(provider.supports_location("abfss://fs@acct.dfs.core.windows.net/p"));
         assert!(!provider.supports_location("s3://bucket/wh"));
         assert!(!provider.supports_location("gs://bucket/wh"));
+    }
+
+    /// A SAS is only as good as the key that signed it, so a key about to expire
+    /// is not reused for a SAS that would outlive it.
+    #[test]
+    fn a_sas_never_outlives_its_delegation_key() {
+        let now = Utc::now();
+        let cached = CachedKey {
+            key: key(),
+            expires_at: now + Duration::hours(3),
+        };
+        assert!(cached.covers(3600, now));
+        assert!(!cached.covers(3 * 3600, now), "would expire with the key");
+        assert!(!cached.covers(43_200, now), "would outlive the key");
+    }
+
+    /// Refused at startup: past the delegation key's life Azure rejects every
+    /// SAS, and a zero or negative one is expired when it is handed out.
+    #[test]
+    fn a_lifetime_no_delegation_key_can_cover_is_refused() {
+        for seconds in [-1, 0, 899, 43_201, i64::MAX] {
+            let config = AzureConfig::new("acct", "t", "c", "s").with_duration_seconds(seconds);
+            assert!(
+                AzureSasCredentialProvider::new(config).is_err(),
+                "{seconds}"
+            );
+        }
+        for seconds in [900, 3600, 43_200] {
+            let config = AzureConfig::new("acct", "t", "c", "s").with_duration_seconds(seconds);
+            assert!(AzureSasCredentialProvider::new(config).is_ok(), "{seconds}");
+        }
     }
 }

@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, ViewMetadata};
+use iceberg::spec::{
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestListWriter,
+    ManifestWriterBuilder, NestedField, PrimitiveType, Schema, TableMetadataBuilder, ViewMetadata,
+};
 use iceberg::table::Table;
 use iceberg::{
     Error, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent, TableRequirement,
@@ -37,57 +40,126 @@ const TABLE_LOCATION: &str = "s3://wh/db/events";
 /// A table with one snapshot of three files, for the restricted-plan tests.
 const PLANNED: &str = "planned";
 const PLANNED_LOCATION: &str = "s3://wh/db/planned";
+/// A table with one data file and one position delete, both real Parquet.
+const DELETED: &str = "deleted";
+const DELETED_LOCATION: &str = "s3://wh/db/deleted";
+/// A table whose location is not in the warehouse governing its namespace.
+const FOREIGN: &str = "foreign";
+const FOREIGN_LOCATION: &str = "s3://elsewhere/db/foreign";
 
-/// The planned table's manifest list, written once to a local directory.
+/// The location of a table this catalog holds.
+fn location_of(table: &str) -> Option<&'static str> {
+    match table {
+        TABLE => Some(TABLE_LOCATION),
+        PLANNED => Some(PLANNED_LOCATION),
+        DELETED => Some(DELETED_LOCATION),
+        FOREIGN => Some(FOREIGN_LOCATION),
+        _ => None,
+    }
+}
+
+/// Each planned table's manifest list, written once to a local directory.
 ///
-/// The table's *data* is at an `s3://` location, which is what a plan pre-signs;
+/// A table's *data* is at an `s3://` location, which is what a plan pre-signs;
 /// its manifests only have to be readable, and the planner never opens a data
 /// file. So the manifests live on disk and the files they name do not exist.
-static PLANNED_MANIFESTS: tokio::sync::OnceCell<(tempfile::TempDir, String)> =
-    tokio::sync::OnceCell::const_new();
+static MANIFESTS: tokio::sync::Mutex<Vec<(String, tempfile::TempDir, String)>> =
+    tokio::sync::Mutex::const_new(Vec::new());
 
-async fn planned_manifest_list(
+/// The content files of a planned table: its data files, then its deletes.
+fn content_files(table: &str) -> (Vec<DataFile>, Vec<DataFile>) {
+    let location = location_of(table).expect("a table of this catalog");
+    if table == DELETED {
+        let (data, delete) = deleted_objects();
+        // File-scoped as an older writer spells it: no `referenced_data_file`,
+        // and `file_path` bounds that name one file.
+        let named = HashMap::from([(DELETE_FILE_PATH_ID, Datum::string(DELETED_DATA))]);
+        let delete = content_file(
+            DataContentType::PositionDeletes,
+            DELETED_DELETES,
+            2,
+            &delete,
+        )
+        .lower_bounds(named.clone())
+        .upper_bounds(named)
+        .build()
+        .expect("delete file");
+        let data = content_file(DataContentType::Data, DELETED_DATA, 5, &data)
+            .build()
+            .expect("data file");
+        return (vec![data], vec![delete]);
+    }
+    let data = (0..3)
+        .map(|i| {
+            let path = format!("{location}/data/f{i}.parquet");
+            content_file(DataContentType::Data, &path, 1, &[0; 10])
+                .build()
+                .expect("data file")
+        })
+        .collect();
+    (data, Vec::new())
+}
+
+fn content_file(
+    content: DataContentType,
+    path: &str,
+    records: u64,
+    bytes: &[u8],
+) -> DataFileBuilder {
+    let mut builder = DataFileBuilder::default();
+    builder
+        .content(content)
+        .file_path(path.to_string())
+        .file_format(DataFileFormat::Parquet)
+        .record_count(records)
+        .file_size_in_bytes(bytes.len() as u64)
+        .partition_spec_id(0);
+    builder
+}
+
+async fn manifest_list(
+    table: &str,
     schema: iceberg::spec::SchemaRef,
     spec: iceberg::spec::PartitionSpec,
 ) -> Result<String> {
-    use iceberg::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, ManifestListWriter, ManifestWriterBuilder,
-    };
+    let mut written = MANIFESTS.lock().await;
+    if let Some((_, _, list)) = written.iter().find(|(name, _, _)| name == table) {
+        return Ok(list.clone());
+    }
 
-    let (_, path) = PLANNED_MANIFESTS
-        .get_or_try_init(|| async {
-            let dir = tempfile::tempdir()
-                .map_err(|e| Error::new(ErrorKind::Unexpected, e.to_string()))?;
-            let io = rustberg::catalog::file_io::build_file_io()?;
-            let base = rustberg::location::url_from_path(dir.path());
+    let dir = tempfile::tempdir().map_err(|e| Error::new(ErrorKind::Unexpected, e.to_string()))?;
+    let io = rustberg::catalog::file_io::build_file_io()?;
+    let base = rustberg::location::url_from_path(dir.path());
 
-            let manifest_path = format!("{base}/m0.avro");
-            let mut writer =
-                ManifestWriterBuilder::new(io.new_output(&manifest_path)?, Some(1), schema, spec)
-                    .build_v2_data();
-            for i in 0..3 {
-                let file = DataFileBuilder::default()
-                    .content(DataContentType::Data)
-                    .file_path(format!("{PLANNED_LOCATION}/data/f{i}.parquet"))
-                    .file_format(DataFileFormat::Parquet)
-                    .record_count(1)
-                    .file_size_in_bytes(10)
-                    .partition_spec_id(0)
-                    .build()
-                    .map_err(|e| Error::new(ErrorKind::Unexpected, e.to_string()))?;
-                writer.add_file(file, 1)?;
-            }
-            let manifest = writer.write_manifest_file().await?;
+    let (data, deletes) = content_files(table);
+    let mut manifests = Vec::new();
+    for (name, files) in [("data", data), ("deletes", deletes)] {
+        if files.is_empty() {
+            continue;
+        }
+        let builder = ManifestWriterBuilder::new(
+            io.new_output(format!("{base}/{name}.avro"))?,
+            Some(1),
+            schema.clone(),
+            spec.clone(),
+        );
+        let mut writer = if name == "data" {
+            builder.build_v2_data()
+        } else {
+            builder.build_v2_deletes()
+        };
+        for file in files {
+            writer.add_file(file, 1)?;
+        }
+        manifests.push(writer.write_manifest_file().await?);
+    }
 
-            let list_path = format!("{base}/snap-1.avro");
-            let mut list =
-                ManifestListWriter::v2(io.new_output(&list_path)?.writer().await?, 1, None, 1);
-            list.add_manifests(std::iter::once(manifest))?;
-            list.close().await?;
-            Ok::<_, Error>((dir, list_path))
-        })
-        .await?;
-    Ok(path.clone())
+    let list_path = format!("{base}/snap-1.avro");
+    let mut list = ManifestListWriter::v2(io.new_output(&list_path)?.writer().await?, 1, None, 1);
+    list.add_manifests(manifests.into_iter())?;
+    list.close().await?;
+    written.push((table.to_string(), dir, list_path.clone()));
+    Ok(list_path)
 }
 
 /// A catalog holding exactly one namespace and one table, at an `s3://`
@@ -122,7 +194,7 @@ impl CatalogStore for FixedCatalog {
         &self,
         _: Option<&NamespaceIdent>,
         _: &PageRequest,
-    ) -> Result<Page<NamespaceIdent>> {
+    ) -> Result<Page<Namespace>> {
         Self::down()
     }
     async fn create_namespace(
@@ -150,7 +222,12 @@ impl CatalogStore for FixedCatalog {
     async fn namespace_exists(&self, _: &NamespaceIdent) -> Result<bool> {
         Self::down()
     }
-    async fn update_namespace(&self, _: &NamespaceIdent, _: HashMap<String, String>) -> Result<()> {
+    async fn update_namespace(
+        &self,
+        _: &NamespaceIdent,
+        _: Vec<String>,
+        _: HashMap<String, String>,
+    ) -> Result<Vec<String>> {
         Self::down()
     }
     async fn drop_namespace(&self, _: &NamespaceIdent) -> Result<()> {
@@ -166,12 +243,10 @@ impl CatalogStore for FixedCatalog {
         Self::down()
     }
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {
-        if table.namespace().as_ref().as_slice() != [NAMESPACE.to_string()]
-            || (table.name() != TABLE && table.name() != PLANNED)
-        {
-            return Err(Error::new(ErrorKind::TableNotFound, table.to_string()));
-        }
-        let planned = table.name() == PLANNED;
+        let location = location_of(table.name())
+            .filter(|_| table.namespace().as_ref().as_slice() == [NAMESPACE.to_string()])
+            .ok_or_else(|| Error::new(ErrorKind::TableNotFound, table.to_string()))?;
+        let planned = table.name() != TABLE;
 
         let schema = Schema::builder()
             .with_schema_id(0)
@@ -184,20 +259,14 @@ impl CatalogStore for FixedCatalog {
         let mut builder = TableMetadataBuilder::from_table_creation(
             TableCreation::builder()
                 .name(table.name().to_string())
-                .location(
-                    if planned {
-                        PLANNED_LOCATION
-                    } else {
-                        TABLE_LOCATION
-                    }
-                    .to_string(),
-                )
+                .location(location.to_string())
                 .schema(schema)
                 .build(),
         )?;
         if planned {
             let unbuilt = builder.clone().build()?.metadata;
-            let list = planned_manifest_list(
+            let list = manifest_list(
+                table.name(),
                 unbuilt.current_schema().clone(),
                 unbuilt.default_partition_spec().as_ref().clone(),
             )
@@ -221,14 +290,7 @@ impl CatalogStore for FixedCatalog {
             .runtime(iceberg::Runtime::try_current()?)
             .identifier(table.clone())
             .metadata(metadata)
-            .metadata_location(format!(
-                "{}/metadata/v1.metadata.json",
-                if planned {
-                    PLANNED_LOCATION
-                } else {
-                    TABLE_LOCATION
-                }
-            ))
+            .metadata_location(format!("{location}/metadata/v1.metadata.json"))
             .file_io(rustberg::catalog::file_io::build_file_io()?)
             .build()
     }
@@ -251,7 +313,7 @@ impl CatalogStore for FixedCatalog {
     }
     async fn commit_tables_atomic(
         &self,
-        _: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
+        _: Vec<rustberg::catalog::TableCommit>,
     ) -> Result<Vec<Table>> {
         Self::down()
     }
@@ -439,7 +501,7 @@ async fn unrecordable_fixture() -> Fixture {
         .with_role("reader")
         .build();
 
-    let (app, _keys) = App::builder()
+    let app = App::builder()
         .with_warehouse_location(WAREHOUSE)
         .with_default_tenant_id(TENANT)
         .with_catalog(Arc::new(FixedCatalog))
@@ -452,7 +514,7 @@ async fn unrecordable_fixture() -> Fixture {
             Box::new(BrokenSink),
             true,
         )))
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 
@@ -497,7 +559,7 @@ async fn fixture_with(prefixes: Vec<String>, audited: bool) -> Fixture {
         (None, None)
     };
 
-    let (app, _keys) = builder.build_with_api_keys().await.expect("build app");
+    let app = builder.build().await.expect("build app");
 
     Fixture {
         app,
@@ -878,6 +940,7 @@ async fn plain_app() -> (App, String) {
     let app = App::builder()
         .with_warehouse_location("memory://plain")
         .with_default_tenant_id("acme")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1413,4 +1476,168 @@ async fn the_grade_is_on_load_and_plan() {
 
     let unrestricted = grade_of("GET", path, f.reader.clone(), None).await;
     assert_eq!(unrestricted, "none");
+}
+
+/// A server signs for the storage it manages. A table whose location the
+/// signer's prefixes would admit, but its own namespace's warehouse does not,
+/// is planned without URLs — the answer `/sign` gives for it too.
+#[tokio::test]
+async fn a_plan_outside_its_namespaces_warehouse_carries_no_urls() {
+    let f = fixture_with_prefixes(vec![WAREHOUSE.to_string(), "s3://elsewhere".to_string()]).await;
+
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/v1/namespaces/{NAMESPACE}/tables/{FOREIGN}/plan"),
+        &f.restricted,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("X-Amz-"), "{body}");
+
+    let (status, _) = call(
+        &f.app,
+        "POST",
+        &format!("/v1/namespaces/{NAMESPACE}/tables/{FOREIGN}/sign"),
+        &f.reader,
+        Some(sign_body(
+            "GET",
+            "https://elsewhere.s3.eu-west-1.amazonaws.com/db/foreign/data/f0.parquet",
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// ── Reading a restricted table through its plan alone ────────────────────
+
+const DELETED_DATA: &str = "s3://wh/db/deleted/data/f0.parquet";
+const DELETED_DELETES: &str = "s3://wh/db/deleted/data/f0-deletes.parquet";
+/// Reserved by the table spec for a position-delete file's `file_path`.
+const DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
+
+/// The two objects of the `deleted` table: five rows, and a delete file that
+/// removes the first and the fourth.
+fn deleted_objects() -> (Vec<u8>, Vec<u8>) {
+    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use parquet::file::writer::SerializedFileWriter;
+
+    fn write(schema: &str, paths: Option<&[&str]>, longs: &[i64]) -> Vec<u8> {
+        let schema = parquet::schema::parser::parse_message_type(schema).expect("schema");
+        let mut out = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut out, Arc::new(schema), Arc::default()).expect("writer");
+        let mut group = writer.next_row_group().expect("row group");
+        if let Some(paths) = paths {
+            let paths: Vec<ByteArray> = paths.iter().map(|path| ByteArray::from(*path)).collect();
+            let mut column = group.next_column().expect("column").expect("file_path");
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(&paths, None, None)
+                .expect("paths");
+            column.close().expect("closes");
+        }
+        let mut column = group.next_column().expect("column").expect("a long");
+        column
+            .typed::<Int64Type>()
+            .write_batch(longs, None, None)
+            .expect("longs");
+        column.close().expect("closes");
+        group.close().expect("closes");
+        writer.close().expect("closes");
+        out
+    }
+
+    // Every row satisfies the policy's `id = 1`, so only deletes change a count.
+    let data = write("message t { required int64 id = 1; }", None, &[1; 5]);
+    let deletes = write(
+        "message d {
+            required binary file_path (UTF8) = 2147483546;
+            required int64 pos = 2147483545;
+        }",
+        Some(&[DELETED_DATA, DELETED_DATA]),
+        &[0, 3],
+    );
+    (data, deletes)
+}
+
+/// The object store: what a `GET` of a pre-signed URL returns.
+fn fetch(url: &str) -> Vec<u8> {
+    let url = reqwest::Url::parse(url).expect("the plan names a URL");
+    assert!(url.query().is_some_and(|q| q.contains("X-Amz-")), "{url}");
+    let (data, deletes) = deleted_objects();
+    match url.path() {
+        "/db/deleted/data/f0.parquet" => data,
+        "/db/deleted/data/f0-deletes.parquet" => deletes,
+        other => panic!("no object at {other}"),
+    }
+}
+
+/// Counts the rows of a plan after its deletes, knowing only the plan. With
+/// `trust_reference` off, a delete is matched by the one location a data file
+/// has left: its URL.
+fn rows_after_deletes(plan: &Value, trust_reference: bool) -> usize {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::RowAccessor;
+
+    let rows = |url: &Value| {
+        let bytes = axum::body::Bytes::from(fetch(url.as_str().expect("a file-path")));
+        SerializedFileReader::new(bytes)
+            .expect("a Parquet file")
+            .get_row_iter(None)
+            .expect("rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("rows")
+    };
+
+    let mut count = 0;
+    for task in plan["file-scan-tasks"].as_array().expect("tasks") {
+        let url = &task["data-file"]["file-path"];
+        let mut deleted = std::collections::BTreeSet::new();
+        for index in task["delete-file-references"].as_array().expect("deletes") {
+            let delete = &plan["delete-files"][index.as_u64().expect("an index") as usize];
+            let location = if trust_reference {
+                &delete["referenced-data-file"]
+            } else {
+                url
+            };
+            for row in rows(&delete["file-path"]) {
+                if Some(row.get_string(0).expect("file_path").as_str()) == location.as_str() {
+                    deleted.insert(row.get_long(1).expect("pos"));
+                }
+            }
+        }
+        count += (0_i64..)
+            .zip(rows(url))
+            .filter(|(position, _)| !deleted.contains(position))
+            .count();
+    }
+    count
+}
+
+/// Pre-signing turns every location into a URL, while a delete file's rows go on
+/// naming their data file by location. A reader that sees only the plan must
+/// still be able to put the two together, or deleted rows — erased ones
+/// included — come back.
+#[tokio::test]
+async fn a_presigned_plan_yields_the_rows_after_the_delete() {
+    let f = fixture().await;
+    let (status, body) = call(
+        &f.app,
+        "POST",
+        &format!("/v1/namespaces/{NAMESPACE}/tables/{DELETED}/plan"),
+        &f.restricted,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plan: Value = serde_json::from_str(&body).unwrap();
+
+    assert_eq!(rows_after_deletes(&plan, true), 3, "{body}");
+    assert_eq!(
+        rows_after_deletes(&plan, false),
+        5,
+        "the reference is what carries the deletes: without it every row is back"
+    );
 }

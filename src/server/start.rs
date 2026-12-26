@@ -217,7 +217,6 @@ async fn start_server_tls(
     Ok(())
 }
 
-/// Waits for shutdown signals (`Ctrl+C` or `SIGTERM`).
 /// Waits for a shutdown signal, then holds the door open for `delay`.
 ///
 /// # Why the wait is here and not in a `preStop` hook
@@ -315,7 +314,7 @@ pub fn write_self_signed_cert(
     let (cert_pem, key_pem) = generate_self_signed_cert(common_name)?;
 
     std::fs::write(&cert_path, cert_pem)?;
-    std::fs::write(&key_path, key_pem)?;
+    write_private(key_path.as_ref(), &key_pem)?;
 
     info!(
         "Generated self-signed certificate: {}",
@@ -324,6 +323,23 @@ pub fn write_self_signed_cert(
     info!("Generated private key: {}", key_path.as_ref().display());
 
     Ok(())
+}
+
+/// Writes a file only its owner can read, replacing any that is there: a mode
+/// given on open applies to a file being created and not to one being reused.
+#[cfg(feature = "tls")]
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(contents.as_bytes())
 }
 
 #[cfg(test)]
@@ -344,6 +360,22 @@ mod tests {
 
         let https_config = ServerConfig::default_https("cert.pem", "key.pem");
         assert!(https_config.is_tls());
+    }
+
+    #[cfg(all(feature = "tls", unix))]
+    #[test]
+    fn a_generated_key_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        // As left behind by an earlier run, readable by everybody.
+        std::fs::write(&key, "old").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_self_signed_cert("localhost", &cert, &key).unwrap();
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[cfg(feature = "tls")]

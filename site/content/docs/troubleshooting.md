@@ -1,7 +1,10 @@
 +++
 title = "Troubleshooting"
-description = "Diagnosing the failures Rustberg actually produces, by symptom, with the command that confirms each."
+description = "Fix Rustberg by symptom: 401, 403 and 404 answers, commit conflicts, restricted tables, storage access, mounts and startup failures."
 weight = 16
+
+[extra]
+seo_title = "Troubleshooting an Iceberg REST catalog, by symptom"
 +++
 ## Startup Issues
 
@@ -151,25 +154,21 @@ echo 'eyJhbGc...' | cut -d. -f2 | base64 -d | jq
 
 **Symptom:** Authentication succeeds but authorization fails.
 
-**Check 1: Cedar policy**
+**Check 1: What the policy says.** Ask the server, with a credential that may read
+the policy set:
 
 ```bash
-# Test policy with cedar CLI
-cedar evaluate \
-  --policies /etc/rustberg/policies/catalog.cedar \
-  --principal 'User::"user@example.com"' \
-  --action 'Action::"read"' \
-  --resource 'Table::"analytics.events"'
+curl -H "Authorization: Bearer $ADMIN_KEY" \
+  "http://localhost:8000/management/v1/namespaces/analytics/tables/events/explain?principal=ci-pipeline&kind=api_key&roles=reader" \
+  | jq '{decision, "matched-policies"}'
 ```
 
-For an API key, the principal is its configured name, of kind `ApiKey`:
-`--principal 'ApiKey::"ci-pipeline"'`. A rule written for `User::"ci-pipeline"`
-never matches a key.
+An API key is `Rustberg::ApiKey::"<name>"`. A rule written for
+`User::"ci-pipeline"` never matches a key.
 
-**Check 2: Tenant isolation**
+**Check 2: Who was refused what**
 
 ```bash
-# Verify tenant_id in JWT/API key matches resource
 jq -c 'select(.action == "decision" and .outcome == "denied")
        | {who: .principal_id, tenant: .tenant_id,
           did: .operation, what: .resource_id, rules: .matched_policies}' \
@@ -179,12 +178,8 @@ jq -c 'select(.action == "decision" and .outcome == "denied")
 `operation` is spelled as in the policy file: a denial naming `Update` greps
 against `Rustberg::Action::"Update"`.
 
-**Check 3: Role assignment**
-
-```bash
-# Verify user has correct roles
-# Check API key metadata or JWT claims
-```
+**Check 3: Roles.** `GET /auth/context` reports the tenant and roles the server
+sees. Roles are Cedar groups and match exactly: `analyst` is not `analysts`.
 
 ---
 
@@ -226,69 +221,22 @@ ls -la $(pwd)/warehouse
 sudo chown -R $(whoami) /path/to/warehouse
 ```
 
-### S3 Access Denied
+### The warehouse refuses access
 
-**Symptom:** `AccessDenied` errors when accessing S3.
+**Symptom:** `AccessDenied`, `403` or `AuthorizationFailure` in the server log, or
+`/ready` reports `storage` as degraded.
 
-```bash
-# Verify credentials
-aws sts get-caller-identity
-
-# Test bucket access
-aws s3 ls s3://my-bucket/rustberg-catalog/
-
-# Check bucket policy
-aws s3api get-bucket-policy --bucket my-bucket
-
-# Verify IAM permissions
-aws iam get-user-policy --user-name myuser --policy-name rustberg
-```
-
-### GCS Permission Denied
-
-**Symptom:** `403 Forbidden` when accessing GCS.
+**Cause:** the *server's* storage credentials. Test the same identity, in the same
+place the server runs:
 
 ```bash
-# Verify service account
-gcloud auth list
-
-# Test bucket access
-gsutil ls gs://my-bucket/rustberg-catalog/
-
-# Check IAM binding
-gsutil iam get gs://my-bucket
+aws sts get-caller-identity && aws s3 ls s3://my-bucket/warehouse/
+gcloud auth list            && gsutil ls gs://my-bucket/warehouse/
+az account show             && az storage blob list --account-name acme --container-name warehouse
 ```
 
-### Azure Blob Access Denied
-
-**Symptom:** `AuthorizationFailure` when accessing Azure.
-
-```bash
-# Verify credentials
-az account show
-
-# Test container access
-az storage blob list \
-  --account-name mystorageaccount \
-  --container-name mycontainer
-
-# Check the principal's roles (they become Cedar groups)
-az role assignment list --assignee <service-principal-id>
-```
-
-### Local Storage Full
-
-**Symptom:** `No space left on device`
-
-```bash
-# Check disk usage
-df -h /var/lib/rustberg
-
-# Clean old data (if safe)
-du -sh /var/lib/rustberg/*
-
-# Consider moving to larger disk or cloud storage
-```
+If a *client* is refused while reading data files, see
+[storage access](@/docs/clients.md#storage-access).
 
 ---
 
@@ -331,45 +279,23 @@ below.
 
 **Symptom:** `NoSuchTableException` for existing table.
 
-**Check 1: Correct namespace**
+**Cause:** the name is wrong, or the caller holds no `Read` on the table; both
+answer `404`. List what this credential sees, and check its tenant:
 
 ```bash
-# List namespaces
-curl -H "Authorization: Bearer $API_KEY" \
-     http://localhost:8000/v1/namespaces | jq
-
-# List tables in namespace
 curl -H "Authorization: Bearer $API_KEY" \
      http://localhost:8000/v1/namespaces/my_namespace/tables | jq
+curl -H "Authorization: Bearer $API_KEY" http://localhost:8000/auth/context | jq
 ```
 
-**Check 2: Tenant isolation**
+### Commit conflict
 
-```bash
-# Ensure API key has correct tenant_id
-# Tables are isolated by tenant
-```
+**Symptom:** `409 CommitFailedException` on a table update.
 
-### Commit Conflict
-
-**Symptom:** `CommitFailedException` on table update.
-
-**Cause:** Normal under optimistic concurrency.
-
-**Fix:**
-
-1. **Retry with backoff:**
-   ```python
-   from tenacity import retry, stop_after_attempt, wait_exponential
-
-   @retry(stop=stop_after_attempt(3), wait=wait_exponential())
-   def update_table():
-       # Your update code
-   ```
-
-2. **Check for concurrent writers:**
-   - Multiple processes updating same table
-   - Consider serializing updates
+**Cause:** another writer changed the table in a way your commit does not allow.
+This is normal under optimistic concurrency. Refresh the table, re-apply the change
+and retry with backoff; Iceberg clients do this themselves. Constant conflicts mean
+too many writers on one table.
 
 ### 409 on a view commit
 
@@ -383,18 +309,6 @@ itself is conditional on the metadata location the load returned.
 
 **Fix:** Reload and re-apply, as for a table. Constant conflicts on a view
 nothing else writes usually mean two replicas of your own job.
-
-### Namespace Already Exists
-
-**Symptom:** `AlreadyExistsException` when creating namespace.
-
-```bash
-# Check if namespace exists
-curl -H "Authorization: Bearer $API_KEY" \
-     http://localhost:8000/v1/namespaces/my_namespace | jq
-
-# If exists, use it or choose different name
-```
 
 ### "Row filter references columns that are not identity partitions" / `Rustberg-Enforcement: cooperative`
 
@@ -490,11 +404,12 @@ curl -H "Authorization: Bearer $ADMIN_KEY" \
 |---|---|---|
 | `400`, "not usable" | The Cedar text does not parse or typecheck | The message names the rule |
 | `400`, "no longer be permitted" | The new rules would lock you out of policy changes | Grant yourself `Manage` on the policy set. It is checked against *this* request, so a `context.source_ip` condition uses your current address |
-| `403` | You may not administer policy | You need `Manage` on `Rustberg::PolicySet` |
+| `403` | You may not administer policy | You need `Manage` on `Rustberg::PolicySet`, and a credential of the server's default tenant (`--tenant-id`) |
+| `409` | Somebody changed policy after the `expected_sequence` you sent | Read the current set, redo your change on it, send its `latest_sequence` |
 | `501` | This deployment evaluates no policy | You are running `--no-auth` |
 | `503` | The revision was appended but could not be audited, so it is not in force | Fix the audit sink and retry; the revision is in the history |
 
-A refused change installs nothing; `400` and `403` append no revision. After a
+A refused change installs nothing; `400`, `403` and `409` append no revision. After a
 `503`, `GET /management/v1/policies` shows an enforced sequence behind the
 store's latest.
 
@@ -835,7 +750,7 @@ Other responses:
 - **`400` naming an operation:** not signable. Object access, multipart upload,
   `DeleteObjects` and `ListObjectsV2` are signed; access-changing sub-resources
   (`?acl`, `?tagging`, `?retention`, …) and headers (`x-amz-acl`,
-  `x-amz-grant-*`) are not. An `x-amz-copy-source` outside the table is a `403`.
+  `x-amz-grant-*`, `x-amz-object-lock-*`) are not. An `x-amz-copy-source` outside the table is a `403`.
 - **`400` naming a repeated query parameter:** S3 does not specify which value
   wins (for `prefix`: one table or the whole bucket). No AWS SDK does this; fix
   whatever built the URI.
@@ -910,83 +825,21 @@ curl -s http://localhost:8000/metrics | grep 'operation="load_table"'
 A low `not_modified` share means clients do not send `If-None-Match`. Expiring
 old snapshots shrinks the document permanently.
 
-### High Latency
+### Requests are slow
 
-**Symptom:** Requests take longer than expected.
-
-**Check 1: Network latency**
-
-```bash
-# Test from client to server
-curl -w "@curl-format.txt" -o /dev/null -s \
-     http://localhost:8000/health
-
-# curl-format.txt:
-# time_namelookup:  %{time_namelookup}s\n
-# time_connect:     %{time_connect}s\n
-# time_appconnect:  %{time_appconnect}s\n
-# time_total:       %{time_total}s\n
-```
-
-**Check 2: Storage backend latency**
+`rustberg_request_duration_seconds` on `/metrics` says which route. Most of a
+request is object storage, so compare it with a plain read from the same host:
 
 ```bash
-# S3 latency
-aws s3api head-object \
-  --bucket my-bucket \
-  --key rustberg-catalog/test
+time aws s3api head-object --bucket my-bucket --key warehouse/some-object
 ```
 
-**Check 3: Rate limiting**
+See [what determines your latency](@/docs/benchmarks.md#what-determines-your-latency).
 
-```bash
-# Check for rate limit headers
-curl -i -H "Authorization: Bearer $API_KEY" \
-     http://localhost:8000/v1/config | grep -i ratelimit
-```
+### Memory grows
 
-### Memory Usage High
-
-**Symptom:** Memory usage exceeds the expected ~15 MB idle.
-
-```bash
-# Check actual usage
-ps aux | grep rustberg
-
-# Check for memory leaks
-# Monitor over time
-watch -n 5 'ps aux | grep rustberg'
-```
-
-Possible causes:
-- A large idempotency cache — every retained response is held in memory
-- Many concurrent connections
-- Large request bodies
-
----
-
-## Client Issues
-
-### PyIceberg Connection Failed
-
-```python
-# Debug connection
-import logging
-logging.basicConfig(level=logging.DEBUG)
-
-from pyiceberg.catalog import load_catalog
-catalog = load_catalog("rustberg", uri="http://localhost:8000")
-```
-
-### Trino Connection Failed
-
-```sql
--- Check catalog status
-SHOW CATALOGS;
-
--- If missing, check connector config
--- catalog/rustberg.properties
-```
+With the embedded catalog, idempotency receipts are held in memory for 24 hours, so
+many keyed mutations take space. On Postgres they are stored in the database.
 
 ---
 
@@ -1032,14 +885,14 @@ jq -c 'select(.action == "decision" and .outcome == "denied")' /var/log/rustberg
 
 ### Request Tracing
 
-```bash
-# Include request ID in all requests
-curl -H "X-Request-Id: debug-123" \
-     -H "Authorization: Bearer $API_KEY" \
-     http://localhost:8000/v1/namespaces
+Every response carries an `X-Request-Id` the server minted; the audit record has it
+as `request_id`. An id the client sends is kept beside it:
 
-# Find in logs
-journalctl -u rustberg | grep "debug-123"
+```bash
+curl -sD- -o/dev/null -H "X-Request-Id: debug-123" \
+     -H "Authorization: Bearer $API_KEY" http://localhost:8000/v1/namespaces
+
+jq -c 'select(.client_request_id == "debug-123")' /var/log/rustberg/audit.jsonl
 ```
 
 ---
@@ -1066,14 +919,7 @@ Before opening an issue, collect:
    docker logs --tail 100 rustberg      # Docker
    ```
 
-4. **System info:**
-   ```bash
-   uname -a
-   ```
-
-### Support Channels
-
-- [GitHub Issues](https://github.com/hupe1980/rustberg/issues) - Bug reports
+Then open a [GitHub issue](https://github.com/hupe1980/rustberg/issues).
 
 ---
 

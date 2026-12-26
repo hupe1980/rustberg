@@ -70,7 +70,6 @@ host = "127.0.0.1"
 port = ${port}
 
 [server.auth]
-api_key_enabled = true
 policy_file = "${dir}/policies.cedar"
 
 [[server.auth.api_keys]]

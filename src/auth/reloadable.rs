@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::authz::{Authorizer, AuthzContext, AuthzOutcome};
 use super::cedar::CedarAuthorizer;
@@ -30,10 +30,13 @@ use super::cedar::CedarAuthorizer;
 /// A [`CedarAuthorizer`] that can be replaced atomically.
 #[derive(Debug)]
 pub struct ReloadableAuthorizer {
-    current: RwLock<Arc<CedarAuthorizer>>,
-    /// Sequence of the revision currently loaded, for deciding whether a
-    /// polled revision is actually newer.
-    sequence: RwLock<u64>,
+    /// The set in force and the revision it is, under one lock: apart, racing
+    /// installs could leave old rules under a new sequence, and the poller would
+    /// never correct them.
+    current: RwLock<(Arc<CedarAuthorizer>, u64)>,
+    /// Held by an administrator's change from its check of the current revision
+    /// to its install, so changes on one replica are made one at a time.
+    pub(crate) changing: tokio::sync::Mutex<()>,
 }
 
 impl ReloadableAuthorizer {
@@ -44,33 +47,34 @@ impl ReloadableAuthorizer {
     /// defaults.
     pub fn new(authorizer: CedarAuthorizer, sequence: u64) -> Self {
         Self {
-            current: RwLock::new(Arc::new(authorizer)),
-            sequence: RwLock::new(sequence),
+            current: RwLock::new((Arc::new(authorizer), sequence)),
+            changing: tokio::sync::Mutex::new(()),
         }
     }
 
     /// The policy set in force right now.
     pub fn snapshot(&self) -> Arc<CedarAuthorizer> {
-        self.current.read().clone()
+        self.current.read().0.clone()
     }
 
     /// The revision sequence currently loaded.
     pub fn loaded_sequence(&self) -> u64 {
-        *self.sequence.read()
+        self.current.read().1
     }
 
-    /// Replaces the policy set, atomically.
+    /// Replaces the policy set, atomically, and returns whether it did: a
+    /// `sequence` that is not newer than the loaded one is ignored.
     ///
     /// Requests already evaluating continue against the set they started with;
     /// requests arriving after this returns see the new one. Nothing observes a
     /// mixture.
-    pub fn swap(&self, authorizer: CedarAuthorizer, sequence: u64) {
-        // Both writes happen under their own short lock. They are not one
-        // atomic unit, and do not need to be: `sequence` is only read to decide
-        // whether polling should reload, and a poller that briefly sees the old
-        // sequence merely reloads an identical set on its next tick.
-        *self.current.write() = Arc::new(authorizer);
-        *self.sequence.write() = sequence;
+    pub fn swap(&self, authorizer: CedarAuthorizer, sequence: u64) -> bool {
+        let mut current = self.current.write();
+        if sequence <= current.1 {
+            return false;
+        }
+        *current = (Arc::new(authorizer), sequence);
+        true
     }
 }
 
@@ -86,6 +90,10 @@ impl Authorizer for ReloadableAuthorizer {
     fn policy_set_version(&self) -> Option<String> {
         self.snapshot().policy_set_version()
     }
+
+    fn reads_tags(&self) -> bool {
+        self.snapshot().reads_tags()
+    }
 }
 
 /// How often a replica checks the store for a newer policy revision.
@@ -98,24 +106,37 @@ pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5)
 
 /// A running poller, stopped when this is dropped.
 ///
-/// The handle has to be *held*, not discarded. A spawned task keeps its own
-/// `Arc`s alive, so a dropped-and-forgotten poller outlives the application it
-/// was polling for and goes on querying the database every few seconds until
-/// the process exits. In a test suite that builds many applications, or a
-/// library embedding several, that is an unbounded accumulation of background
-/// work nothing can reach to stop.
+/// The handle has to be *held*, not discarded, or the polling ends with it.
 #[derive(Debug)]
 pub struct PolicyPoller {
-    handle: tokio::task::JoinHandle<()>,
+    stop: Arc<tokio::sync::Notify>,
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl PolicyPoller {
+    /// Stops polling, and returns once the poller no longer touches the store.
+    ///
+    /// A read already under way finishes first: cancelled, it would go on in the
+    /// background with the database still open. Calling this again does nothing.
+    pub async fn stop(&self) {
+        self.stop.notify_one();
+        let handle = self.handle.lock().take();
+        if let Some(handle) = handle {
+            // An error is a task that panicked or was cancelled: ended either way.
+            let _ = handle.await;
+        }
+    }
 }
 
 impl Drop for PolicyPoller {
     fn drop(&mut self) {
-        self.handle.abort();
+        if let Some(handle) = self.handle.get_mut().take() {
+            handle.abort();
+        }
     }
 }
 
-/// Keeps `authorizer` in step with `store`, forever.
+/// Keeps `authorizer` in step with `store`, for as long as the store exists.
 ///
 /// # Why replicas poll rather than being told
 ///
@@ -129,6 +150,9 @@ impl Drop for PolicyPoller {
 /// The alternative — failing closed on a transient database blip — would turn a
 /// read-only outage into a total one, and the policy set in hand was valid.
 ///
+/// The store is held weakly: an embedded database is a locked file, and the
+/// poller must not be what keeps a dropped application's file locked.
+///
 /// The returned [`PolicyPoller`] must be kept for as long as the polling should
 /// continue; dropping it stops the task.
 pub fn spawn_policy_poller(
@@ -136,6 +160,9 @@ pub fn spawn_policy_poller(
     authorizer: Arc<ReloadableAuthorizer>,
     interval: std::time::Duration,
 ) -> PolicyPoller {
+    let store = Arc::downgrade(&store);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = stop.clone();
     let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         // The first tick fires immediately; skip it, since the caller has just
@@ -143,9 +170,17 @@ pub fn spawn_policy_poller(
         ticker.tick().await;
 
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = stopped.notified() => return,
+            }
+            let Some(store) = store.upgrade() else {
+                return;
+            };
+            let latest = store.current().await;
+            drop(store);
 
-            let current = match store.current().await {
+            let current = match latest {
                 Ok(Some(revision)) => revision,
                 // Nothing stored yet, or the store is briefly unreachable.
                 // Keep serving what we have.
@@ -166,13 +201,14 @@ pub fn spawn_policy_poller(
             match CedarAuthorizer::new(&current.source) {
                 Ok(next) => {
                     let previous = authorizer.loaded_sequence();
-                    authorizer.swap(next, current.sequence);
-                    tracing::info!(
-                        from_sequence = previous,
-                        to_sequence = current.sequence,
-                        version = %current.version,
-                        "Policy set reloaded from the store"
-                    );
+                    if authorizer.swap(next, current.sequence) {
+                        tracing::info!(
+                            from_sequence = previous,
+                            to_sequence = current.sequence,
+                            version = %current.version,
+                            "Policy set reloaded from the store"
+                        );
+                    }
                 }
                 // A stored revision that will not compile cannot be installed,
                 // and the set in hand is still valid — so this keeps serving it
@@ -186,7 +222,10 @@ pub fn spawn_policy_poller(
         }
     });
 
-    PolicyPoller { handle }
+    PolicyPoller {
+        stop,
+        handle: Mutex::new(Some(handle)),
+    }
 }
 
 #[cfg(test)]
@@ -308,7 +347,11 @@ mod tests {
             1,
         ));
 
-        let poller = spawn_policy_poller(store, authorizer, std::time::Duration::from_millis(10));
+        let poller = spawn_policy_poller(
+            store.clone(),
+            authorizer,
+            std::time::Duration::from_millis(10),
+        );
 
         // Let it run.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -353,5 +396,145 @@ mod tests {
             "a request that started before the swap finishes against the set it started with"
         );
         assert!(!authz.decide(&admin_ctx()).await.is_allowed());
+    }
+
+    /// Two installs race: whichever is recorded later is the one in force,
+    /// whatever order they arrive in.
+    #[tokio::test]
+    async fn an_older_revision_never_replaces_a_newer_one() {
+        let authz = ReloadableAuthorizer::new(CedarAuthorizer::new(ADMIN_ONLY).unwrap(), 1);
+        authz.swap(CedarAuthorizer::new(NOBODY).unwrap(), 3);
+        authz.swap(CedarAuthorizer::new(ADMIN_ONLY).unwrap(), 2);
+
+        assert_eq!(authz.loaded_sequence(), 3);
+        assert!(
+            !authz.decide(&admin_ctx()).await.is_allowed(),
+            "revision 2 arrived late and must not undo revision 3"
+        );
+    }
+
+    /// A store that never has a revision to offer.
+    #[derive(Debug)]
+    struct Empty;
+
+    #[async_trait]
+    impl crate::auth::policy_store::PolicyStore for Empty {
+        async fn current(
+            &self,
+        ) -> crate::error::Result<Option<crate::auth::policy_store::PolicyRevision>> {
+            Ok(None)
+        }
+        async fn append(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> crate::error::Result<crate::auth::policy_store::PolicyRevision> {
+            unreachable!("the poller only reads")
+        }
+        async fn history(
+            &self,
+            _: usize,
+        ) -> crate::error::Result<Vec<crate::auth::policy_store::PolicyRevisionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn get(
+            &self,
+            _: u64,
+        ) -> crate::error::Result<Option<crate::auth::policy_store::PolicyRevision>> {
+            Ok(None)
+        }
+    }
+
+    fn authorizer() -> Arc<ReloadableAuthorizer> {
+        Arc::new(ReloadableAuthorizer::new(
+            CedarAuthorizer::new(ADMIN_ONLY).unwrap(),
+            1,
+        ))
+    }
+
+    /// The embedded database is a locked file: whoever holds the store holds the
+    /// lock, so a poller must not be what keeps it.
+    #[tokio::test]
+    async fn the_poller_does_not_keep_the_store_open() {
+        let store = Arc::new(Empty);
+        let poller = spawn_policy_poller(
+            store.clone(),
+            authorizer(),
+            std::time::Duration::from_millis(5),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let watch = Arc::downgrade(&store);
+        drop(store);
+        assert!(
+            watch.upgrade().is_none(),
+            "the poller still holds the store"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), poller.stop())
+            .await
+            .expect("with nothing left to poll, the poller has ended");
+    }
+
+    /// A shutdown has to know when the database is free, so `stop` returns only
+    /// after a read already under way is done with it.
+    #[tokio::test]
+    async fn stopping_the_poller_waits_for_the_read_in_flight() {
+        /// Announces a read, then takes a while over it.
+        #[derive(Debug, Default)]
+        struct Slow {
+            started: tokio::sync::Notify,
+            finished: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl crate::auth::policy_store::PolicyStore for Slow {
+            async fn current(
+                &self,
+            ) -> crate::error::Result<Option<crate::auth::policy_store::PolicyRevision>>
+            {
+                self.started.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                self.finished
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            }
+            async fn append(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+            ) -> crate::error::Result<crate::auth::policy_store::PolicyRevision> {
+                unreachable!("the poller only reads")
+            }
+            async fn history(
+                &self,
+                _: usize,
+            ) -> crate::error::Result<Vec<crate::auth::policy_store::PolicyRevisionSummary>>
+            {
+                Ok(Vec::new())
+            }
+            async fn get(
+                &self,
+                _: u64,
+            ) -> crate::error::Result<Option<crate::auth::policy_store::PolicyRevision>>
+            {
+                Ok(None)
+            }
+        }
+
+        let store = Arc::new(Slow::default());
+        let poller = spawn_policy_poller(
+            store.clone(),
+            authorizer(),
+            std::time::Duration::from_millis(5),
+        );
+        store.started.notified().await;
+
+        poller.stop().await;
+        assert!(store.finished.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(Arc::strong_count(&store), 1, "nobody else holds the store");
+        poller.stop().await;
     }
 }

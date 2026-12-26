@@ -1,15 +1,14 @@
 //! GCS credential provider for Google Cloud Storage access.
 //!
-//! This provider uses Google Cloud authentication to vend OAuth2 access tokens
-//! for accessing table data in Google Cloud Storage (GCS).
+//! Authenticates with a service account key file and vends OAuth2 access tokens
+//! downscoped to one table's prefix.
 //!
-//! # Authentication Methods
+//! # Two exchanges
 //!
-//! The provider supports multiple authentication methods:
-//! - Service Account JSON key file
-//! - Application Default Credentials (ADC)
-//! - Workload Identity (GKE)
-//! - Metadata server (Compute Engine, Cloud Run)
+//! Google's STS downscopes an OAuth **access token**. `google-cloud-auth` turns a
+//! key file into a self-signed JWT instead, which Google's APIs accept as a
+//! bearer token and STS does not. So the key signs an assertion, Google's token
+//! endpoint trades that for an access token, and STS narrows the token.
 //!
 //! # Example
 //!
@@ -28,41 +27,36 @@
 //! ```
 
 use async_trait::async_trait;
-use google_cloud_auth::credentials::AccessTokenCredentials;
-use google_cloud_auth::credentials::service_account::{
-    AccessSpecifier, Builder as ServiceAccountBuilder,
-};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use base64::Engine;
+use google_cloud_auth::credentials::service_account::Builder as ServiceAccountBuilder;
+use google_cloud_auth::signer::Signer;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 use super::provider::{
     StorageCredential, StorageCredentialProvider, StorageCredentialRequest,
     StorageCredentialVendingError,
 };
 
-/// Default OAuth2 scope for GCS access.
+/// The OAuth2 scope of the source token. The access boundary narrows it.
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 
-/// Read-only OAuth2 scope for GCS access.
-const GCS_SCOPE_READ_ONLY: &str = "https://www.googleapis.com/auth/devstorage.read_only";
+/// Where a key file that names no `token_uri` is exchanged.
+const TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+
+/// How long a source token must still live to be reused. A downscoped token
+/// expires with its source, so this is the shortest life a client is handed.
+const SOURCE_TOKEN_MARGIN: Duration = Duration::from_secs(1800);
 
 /// GCS credential provider configuration.
 #[derive(Debug, Clone, Default)]
 pub struct GcsConfig {
-    /// Path to service account JSON key file (optional).
-    /// If not provided, uses Application Default Credentials.
+    /// Path to the service account JSON key file. Required.
     pub service_account_key_path: Option<String>,
 
     /// GCS bucket prefixes that this provider can grant access to.
-    /// If empty, the provider will attempt to grant access to any GCS location.
+    /// If empty, it vends for nothing.
     pub allowed_prefixes: Vec<String>,
-
-    /// Whether to use read-only scope by default.
-    /// If false, uses read-write scope.
-    pub default_read_only: bool,
-
-    /// Custom OAuth2 scopes to use instead of defaults.
-    pub custom_scopes: Option<Vec<String>>,
 }
 
 impl GcsConfig {
@@ -88,59 +82,109 @@ impl GcsConfig {
         self.allowed_prefixes = prefixes;
         self
     }
+}
 
-    /// Sets whether to use read-only scope by default.
-    pub fn with_default_read_only(mut self, read_only: bool) -> Self {
-        self.default_read_only = read_only;
-        self
-    }
+/// The fields of a service account key file the token exchange needs.
+#[derive(serde::Deserialize)]
+struct KeyFile {
+    client_email: String,
+    private_key_id: String,
+    #[serde(default = "default_token_uri")]
+    token_uri: String,
+}
 
-    /// Sets custom OAuth2 scopes.
-    pub fn with_custom_scopes(mut self, scopes: Vec<String>) -> Self {
-        self.custom_scopes = Some(scopes);
-        self
-    }
+fn default_token_uri() -> String {
+    TOKEN_URI.to_string()
+}
 
-    /// Returns the OAuth2 scope to use based on configuration.
-    fn get_scope(&self, write_access: bool) -> &str {
-        if let Some(ref scopes) = self.custom_scopes {
-            return scopes.first().map(|s| s.as_str()).unwrap_or(GCS_SCOPE);
-        }
-
-        if write_access && !self.default_read_only {
-            GCS_SCOPE
-        } else {
-            GCS_SCOPE_READ_ONLY
-        }
+impl KeyFile {
+    /// The unsigned part of the assertion, issued at `now` (Unix seconds).
+    fn assertion(&self, now: i64) -> String {
+        let encode = |part: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part.to_string())
+        };
+        let header = serde_json::json!({
+            "alg": "RS256", "typ": "JWT", "kid": self.private_key_id
+        });
+        let claims = serde_json::json!({
+            "iss": self.client_email,
+            "scope": GCS_SCOPE,
+            "aud": self.token_uri,
+            "iat": now,
+            "exp": now + 3600,
+        });
+        format!("{}.{}", encode(header), encode(claims))
     }
 }
 
-/// Cached token with expiration tracking.
-#[derive(Debug)]
-struct CachedToken {
+/// The account's own access token, and when Google says it expires.
+struct SourceToken {
     token: String,
-    expires_at: std::time::Instant,
+    expires_at: Instant,
 }
 
-impl CachedToken {
-    fn is_valid(&self) -> bool {
-        // Consider token valid if it has at least 5 minutes of validity left
-        self.expires_at > std::time::Instant::now() + std::time::Duration::from_secs(300)
+impl SourceToken {
+    fn is_reusable(&self, now: Instant) -> bool {
+        self.expires_at > now + SOURCE_TOKEN_MARGIN
     }
+}
+
+/// Trades a signed assertion for an access token.
+async fn exchange_assertion(
+    http: &reqwest::Client,
+    token_uri: &str,
+    assertion: &str,
+) -> Result<SourceToken, StorageCredentialVendingError> {
+    #[derive(serde::Deserialize)]
+    struct TokenResponse {
+        access_token: String,
+        expires_in: u64,
+    }
+
+    // Before the request, so the token is never believed to outlive its expiry.
+    let asked = Instant::now();
+    let response = http
+        .post(token_uri)
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", assertion),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            StorageCredentialVendingError::GcsError(format!("Token request failed: {e}"))
+        })?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(StorageCredentialVendingError::GcsError(format!(
+            "Google refused the service account with {status}: {body}"
+        )));
+    }
+
+    let response: TokenResponse = response.json().await.map_err(|e| {
+        StorageCredentialVendingError::GcsError(format!("Malformed token response: {e}"))
+    })?;
+    Ok(SourceToken {
+        token: response.access_token,
+        expires_at: asked + Duration::from_secs(response.expires_in),
+    })
 }
 
 /// GCS credential provider.
 ///
-/// Uses Google Cloud authentication to vend OAuth2 access tokens for GCS access.
-/// Tokens are cached and refreshed automatically before expiration.
+/// Vends OAuth2 access tokens bounded to one table. The account's own token is
+/// cached and refreshed before it expires; it never leaves this process.
 pub struct GcsCredentialProvider {
     config: GcsConfig,
-    /// Credentials provider for obtaining OAuth2 tokens.
-    credentials: Arc<AccessTokenCredentials>,
-    /// Cached source token. Only ever the *input* to downscoping — the token
-    /// handed to a client is derived per request and never cached.
-    cached_token: Arc<RwLock<Option<CachedToken>>>,
-    /// Client for the STS downscoping exchange.
+    key: KeyFile,
+    /// Signs with the key file's private key, locally.
+    signer: Signer,
+    /// Only ever the *input* to downscoping — the token handed to a client is
+    /// derived per request and never cached.
+    source_token: Mutex<Option<SourceToken>>,
+    /// Client for both exchanges.
     http: reqwest::Client,
 }
 
@@ -148,8 +192,7 @@ impl std::fmt::Debug for GcsCredentialProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GcsCredentialProvider")
             .field("config", &self.config)
-            .field("credentials", &"<AccessTokenCredentials>")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -223,24 +266,22 @@ impl GcsCredentialProvider {
                 ))
             })?;
 
-        // Determine scope to use - for credential vending we typically need write access
-        let scope = config.get_scope(true);
-
-        // Build credentials using service account with appropriate scope
-        let credentials = ServiceAccountBuilder::new(service_account_key)
-            .with_access_specifier(AccessSpecifier::from_scopes([scope]))
-            .build_access_token_credentials()
+        let key: KeyFile = serde_json::from_value(service_account_key.clone()).map_err(|e| {
+            StorageCredentialVendingError::GcsError(format!("Not a service account key file: {e}"))
+        })?;
+        let signer = ServiceAccountBuilder::new(service_account_key)
+            .build_signer()
             .map_err(|e| {
                 StorageCredentialVendingError::GcsError(format!(
-                    "Failed to build service account credentials: {}",
-                    e
+                    "Failed to load the service account key: {e}"
                 ))
             })?;
 
         Ok(Self {
             config,
-            credentials: Arc::new(credentials),
-            cached_token: Arc::new(RwLock::new(None)),
+            key,
+            signer,
+            source_token: Mutex::new(None),
             http: super::provider::exchange_client(),
         })
     }
@@ -266,36 +307,34 @@ impl GcsCredentialProvider {
         }
     }
 
-    /// Gets a valid OAuth2 token, using cache if available.
-    async fn get_token(&self) -> Result<String, StorageCredentialVendingError> {
-        // Check cache first
+    /// The account's access token, exchanged again when the held one is running
+    /// out. The lock is held across the exchange, so callers arriving together
+    /// share one.
+    async fn source_token(&self) -> Result<String, StorageCredentialVendingError> {
+        let mut held = self.source_token.lock().await;
+        if let Some(source) = held.as_ref()
+            && source.is_reusable(Instant::now())
         {
-            let cached = self.cached_token.read().await;
-            if let Some(ref token) = *cached
-                && token.is_valid()
-            {
-                return Ok(token.token.clone());
-            }
+            return Ok(source.token.clone());
         }
 
-        // Need to refresh token
-        let token = self.credentials.access_token().await.map_err(|e| {
-            StorageCredentialVendingError::GcsError(format!("Failed to obtain token: {}", e))
+        let unsigned = self.key.assertion(chrono::Utc::now().timestamp());
+        let signature = self.signer.sign(unsigned.as_bytes()).await.map_err(|e| {
+            StorageCredentialVendingError::GcsError(format!(
+                "Failed to sign with the service account key: {e}"
+            ))
         })?;
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature);
 
-        let access_token = token.token;
-
-        // Cache the token (GCP tokens typically expire in 1 hour)
-        let expires_at = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-        {
-            let mut cached = self.cached_token.write().await;
-            *cached = Some(CachedToken {
-                token: access_token.clone(),
-                expires_at,
-            });
-        }
-
-        Ok(access_token)
+        let source = exchange_assertion(
+            &self.http,
+            &self.key.token_uri,
+            &format!("{unsigned}.{signature}"),
+        )
+        .await?;
+        let token = source.token.clone();
+        *held = Some(source);
+        Ok(token)
     }
 
     /// Splits a `gs://bucket/key/prefix` location into `(bucket, key_prefix)`.
@@ -435,9 +474,8 @@ impl StorageCredentialProvider for GcsCredentialProvider {
 
         // The service-account token is the ceiling, not the credential. It is
         // exchanged for one bounded to this table and this access level, so the
-        // client never receives the account's full rights — which is what an
-        // earlier version handed out, cached and shared across every caller.
-        let source = self.get_token().await?;
+        // client never receives the account's full rights.
+        let source = self.source_token().await?;
         let boundary = Self::access_boundary(bucket, key_prefix, request.write_access);
         let scoped = self.downscope(&source, boundary).await?;
 
@@ -459,28 +497,74 @@ mod tests {
         let config = GcsConfig::new()
             .with_service_account_key_path("/path/to/key.json")
             .with_allowed_prefix("gs://bucket1/")
-            .with_allowed_prefix("gs://bucket2/")
-            .with_default_read_only(true);
+            .with_allowed_prefix("gs://bucket2/");
 
         assert_eq!(
             config.service_account_key_path,
             Some("/path/to/key.json".to_string())
         );
         assert_eq!(config.allowed_prefixes.len(), 2);
-        assert!(config.default_read_only);
     }
 
+    /// STS downscopes an OAuth access token, never a self-signed JWT, so the
+    /// key's assertion is exchanged for one — and it is believed for exactly as
+    /// long as the endpoint says it lives.
+    #[tokio::test]
+    async fn the_source_token_is_an_access_token_with_its_real_expiry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_uri = format!("http://{}/token", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/token",
+            axum::routing::post(|body: String| async move {
+                assert!(body.contains("grant-type%3Ajwt-bearer"), "{body}");
+                assert!(body.contains("assertion=signed.jwt.here"), "{body}");
+                axum::Json(serde_json::json!({
+                    "access_token": "ya29.source", "expires_in": 2000, "token_type": "Bearer"
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await });
+
+        let before = Instant::now();
+        let source = exchange_assertion(&reqwest::Client::new(), &token_uri, "signed.jwt.here")
+            .await
+            .expect("exchanged");
+        server.abort();
+
+        assert_eq!(source.token, "ya29.source");
+        assert!(source.is_reusable(before), "2000 s left");
+        assert!(
+            !source.is_reusable(before + Duration::from_secs(300)),
+            "a client would be handed less than the margin"
+        );
+    }
+
+    /// The claims Google's token endpoint checks.
     #[test]
-    fn test_get_scope() {
-        let config = GcsConfig::new();
-        assert_eq!(config.get_scope(true), GCS_SCOPE);
-        assert_eq!(config.get_scope(false), GCS_SCOPE_READ_ONLY);
-
-        let config_read_only = GcsConfig::new().with_default_read_only(true);
-        assert_eq!(config_read_only.get_scope(true), GCS_SCOPE_READ_ONLY);
-
-        let config_custom = GcsConfig::new().with_custom_scopes(vec!["custom-scope".to_string()]);
-        assert_eq!(config_custom.get_scope(true), "custom-scope");
+    fn the_assertion_names_the_account_and_the_endpoint() {
+        let key: KeyFile = serde_json::from_value(serde_json::json!({
+            "client_email": "sa@p.iam.gserviceaccount.com", "private_key_id": "k1"
+        }))
+        .unwrap();
+        let assertion = key.assertion(1000);
+        let part = |index: usize| -> serde_json::Value {
+            let part = assertion.split('.').nth(index).unwrap();
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(part)
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        assert_eq!(part(0)["kid"], "k1");
+        assert_eq!(
+            part(1),
+            serde_json::json!({
+                "iss": "sa@p.iam.gserviceaccount.com",
+                "scope": GCS_SCOPE,
+                "aud": TOKEN_URI,
+                "iat": 1000,
+                "exp": 4600,
+            })
+        );
     }
 
     #[test]

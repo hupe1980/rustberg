@@ -12,11 +12,14 @@
 
   $effect(() => {
     const text = source;
+    let stale = false;
     answer = null;
     failure = null;
+    // An answer about a text no longer shown is dropped, whatever order the two arrive in.
     impact(text)
-      .then((a) => (answer = a))
-      .catch((e) => (failure = e));
+      .then((a) => stale || (answer = a))
+      .catch((e) => stale || (failure = e));
+    return () => (stale = true);
   });
 
   const groups = $derived(answer ? grouped(answer) : []);

@@ -1,7 +1,10 @@
 +++
 title = "Getting started"
-description = "Watch Rustberg enforce a restriction in five minutes, then install it, start a catalog with one command, and connect an engine."
+description = "Watch Rustberg enforce a row filter in five minutes, then install it, start an Apache Iceberg REST catalog with one command and connect an engine."
 weight = 1
+
+[extra]
+seo_title = "Get started with Rustberg: an Iceberg REST catalog in one command"
 +++
 Start by watching what Rustberg is for. Then install it, start a catalog with one
 command, and connect an engine.
@@ -38,11 +41,10 @@ same script:
   ✓ bob's read was decided by policy1 — the analyst rule
 ```
 
-It is honest about what it shows. The **row filter** is architectural: `region` is
-an identity partition, so bob is handed no file holding a US row, and nothing he
-holds can reach one. The **mask** is cooperative: the file he downloads holds
-`email`, and only an engine applying `read-restrictions` masks it — which is what
-the header says. When it finishes it prints both API keys: open
+The **row filter** is architectural: `region` is an identity partition, so bob is
+handed no file holding a US row. The **mask** is cooperative: the file he
+downloads holds `email`, and only an engine applying `read-restrictions` masks
+it, which is what the header says. The run ends by printing both API keys: open
 `http://localhost:8000/ui/`, sign in as each, and try **View as…** and a policy
 edit's **Review**. The catalog keeps running after the narration; stop it with
 `docker compose --profile demo down -v`. The demo's files are in
@@ -81,21 +83,19 @@ mv "rustberg-$TARGET" rustberg
 ### Docker
 
 ```bash
-docker pull ghcr.io/hupe1980/rustberg:latest
-docker run -d -p 8000:8000 --name rustberg ghcr.io/hupe1980/rustberg:latest
+docker run -d -p 8000:8000 --name rustberg \
+  -v rustberg-data:/var/lib/rustberg \
+  -e RUSTBERG_INSECURE_HTTP=true ghcr.io/hupe1980/rustberg:latest
+docker logs rustberg 2>&1 | grep X-API-Key
 ```
 
-### Helm Chart (Kubernetes)
+The image has no certificate, so it refuses to start until you allow plain HTTP
+(here) or name one. Its defaults are a file: mount your own over
+`/etc/rustberg/config.toml` to replace them.
 
-```bash
-git clone https://github.com/hupe1980/rustberg && cd rustberg
-# Postgres catalog (a Secret `rustberg-catalog` with key `dsn`), S3 warehouse
-helm install rustberg charts/rustberg \
-  --set rustberg.catalog.postgres.existingSecret=rustberg-catalog \
-  --set rustberg.warehouse.location=s3://my-bucket/warehouse
-```
+### Kubernetes
 
-See [Kubernetes documentation](@/docs/kubernetes.md) for full configuration options.
+Use the Helm chart: see [Kubernetes](@/docs/kubernetes.md).
 
 ### From source
 
@@ -188,7 +188,7 @@ catalog = RestCatalog("rustberg", uri="http://localhost:8000", token="rb_...")
 print(catalog.list_namespaces())
 ```
 
-See [clients](@/docs/clients.md) for Spark, Trino and DuckDB.
+See [clients](@/docs/clients.md) for Spark, Trino, Flink and DuckDB.
 
 ### Check who you are
 
@@ -215,56 +215,22 @@ mkdir -p /var/lib/rustberg/data
 ./rustberg \
     --catalog-url file:///var/lib/rustberg/data \
     --warehouse s3://my-bucket/warehouse \
-    --host 0.0.0.0 \
-    --port 8000
+    --tls-cert /etc/rustberg/tls/cert.pem \
+    --tls-key /etc/rustberg/tls/key.pem
 
 # Or use a config file
 ./rustberg --config /etc/rustberg/config.toml
 ```
 
 Without `--catalog-url` (or `storage.catalog_url` in a config file) the server
-refuses to start. Pass `--dev` for an ephemeral catalog.
+refuses to start; pass `--dev` for an ephemeral catalog. It also refuses to start
+without a certificate, unless `--insecure-http` says that a proxy in front
+terminates TLS.
 
-### Kubernetes (Postgres catalog, S3 warehouse)
+### Several replicas
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: rustberg
-spec:
-  replicas: 3   # stateless: the catalog is in Postgres
-  selector:
-    matchLabels:
-      app: rustberg
-  template:
-    metadata:
-      labels:
-        app: rustberg
-    spec:
-      containers:
-      - name: rustberg
-        image: ghcr.io/hupe1980/rustberg:latest
-        ports:
-        - containerPort: 8000
-        env:
-        - name: RUSTBERG_CATALOG_URL
-          valueFrom:
-            secretKeyRef:
-              name: rustberg-catalog
-              key: dsn
-        - name: RUSTBERG_WAREHOUSE
-          value: "s3://my-bucket/warehouse"
-        - name: AWS_REGION
-          value: "us-east-1"
-        resources:
-          requests:
-            memory: "32Mi"
-            cpu: "100m"
-          limits:
-            memory: "128Mi"
-            cpu: "500m"
-```
+Point `--catalog-url` at Postgres (`postgres://…`) and run as many as you like.
+On Kubernetes the [Helm chart](@/docs/kubernetes.md) does this.
 
 ---
 
@@ -281,6 +247,8 @@ A first deployment needs these:
 | `RUSTBERG_PORT` | Listen port | `8000` |
 | `RUSTBERG_CATALOG_URL` | Catalog: `file:///path`, `postgres://…` or `memory://` | none — required outside `--dev` |
 | `RUSTBERG_WAREHOUSE` | Warehouse root | none |
+| `RUSTBERG_TLS_CERT`, `RUSTBERG_TLS_KEY` | Certificate and key, PEM | none |
+| `RUSTBERG_INSECURE_HTTP` | Serve without a certificate | `false` |
 | `RUST_LOG` | Log verbosity | `info` |
 | `RUSTBERG_DEV` | Development mode | `false` |
 | `RUSTBERG_NO_AUTH` | Disable authentication — development only | `false` |
@@ -297,9 +265,6 @@ port = 8000
 [server.cors]
 allowed_origins = ["https://analytics.example.com"]
 
-[server.auth]
-api_key_enabled = true
-
 [[server.auth.api_keys]]
 name    = "spark-etl"
 tenant  = "acme"
@@ -310,6 +275,10 @@ key_env = "RUSTBERG_KEY_SPARK"
 # A local file for the catalog; the bucket is the warehouse, not the catalog.
 catalog_url = "file:///var/lib/rustberg/data"
 warehouse_location = "s3://my-bucket/warehouse"
+
+[tls]
+cert_path = "/etc/rustberg/tls/cert.pem"
+key_path  = "/etc/rustberg/tls/key.pem"
 
 [rate_limit]
 requests_per_second = 100
@@ -322,86 +291,10 @@ json_format = true
 
 ---
 
-## Client Integration
+## Next steps
 
-### PyIceberg
-
-```python
-from pyiceberg.catalog import load_catalog
-
-catalog = load_catalog(
-    "rustberg",
-    **{
-        "uri": "http://localhost:8000",
-        "token": "rb_...",
-    }
-)
-
-# List namespaces
-namespaces = catalog.list_namespaces()
-print(namespaces)
-
-# Create table
-from pyiceberg.schema import Schema
-from pyiceberg.types import NestedField, StringType, LongType
-
-schema = Schema(
-    NestedField(1, "id", LongType(), required=True),
-    NestedField(2, "name", StringType(), required=False),
-)
-
-# The catalog places it at <warehouse>/analytics/users.
-table = catalog.create_table("analytics.users", schema=schema)
-```
-
-### Spark
-
-```scala
-spark.conf.set("spark.sql.catalog.rustberg", "org.apache.iceberg.spark.SparkCatalog")
-spark.conf.set("spark.sql.catalog.rustberg.type", "rest")
-spark.conf.set("spark.sql.catalog.rustberg.uri", "http://localhost:8000")
-spark.conf.set("spark.sql.catalog.rustberg.token", "rb_...")
-
-// Use the catalog
-spark.sql("USE rustberg")
-spark.sql("CREATE NAMESPACE analytics")
-spark.sql("CREATE TABLE analytics.events (id LONG, event STRING) USING iceberg")
-```
-
-### Trino
-
-```properties
-# catalog/rustberg.properties
-connector.name=iceberg
-iceberg.catalog.type=rest
-iceberg.rest-catalog.uri=http://rustberg:8000
-iceberg.rest-catalog.security=OAUTH2
-iceberg.rest-catalog.oauth2.token=rb_...
-```
-
-```sql
--- Query tables
-SELECT * FROM rustberg.analytics.events LIMIT 10;
-```
-
----
-
-## Next Steps
-
-- [Authentication Guide](@/docs/authentication.md) - API keys, JWT, OAuth
-- [Authorization Guide](@/docs/authorization.md) - Cedar policies
-- [Storage Backends](@/docs/storage.md) - S3, GCS, Azure, local
-- [Encryption Guide](@/docs/encryption.md) - what is encrypted, and what is not
-- [API Reference](@/docs/api.md) - Full REST API documentation
-
----
-
-## Troubleshooting
-
-See the [Troubleshooting Guide](@/docs/troubleshooting.md).
-
----
-
-## Getting Help
-
-- [GitHub Issues](https://github.com/hupe1980/rustberg/issues) - Bug reports and feature requests
+- [Clients and engines](@/docs/clients.md): PyIceberg, Spark, Trino, Flink, DuckDB
+- [Authorization](@/docs/authorization.md): write your first policy
+- [Configuration](@/docs/configuration.md): every setting
+- [Kubernetes](@/docs/kubernetes.md): several replicas
+- [Troubleshooting](@/docs/troubleshooting.md): failures by symptom

@@ -58,7 +58,7 @@ use iceberg::{
 };
 
 use super::capabilities::{Capabilities, Capability};
-use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus};
+use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus, TableCommit};
 use crate::catalog::v1::ownership;
 use crate::governance::{Governance, GovernanceEdit};
 use crate::labels::Labels;
@@ -194,9 +194,9 @@ impl FederatedCatalog {
     ///
     /// The phase tag is also what positions the mounts by cursor rather than
     /// re-emitting them on every page.
-    async fn list_root(&self, page: &PageRequest) -> Result<Page<NamespaceIdent>> {
+    async fn list_root(&self, page: &PageRequest) -> Result<Page<Namespace>> {
         let limit = page.effective_limit();
-        let mut entries: Vec<Entry<NamespaceIdent>> = Vec::with_capacity(limit);
+        let mut entries: Vec<Entry<Namespace>> = Vec::with_capacity(limit);
 
         let resume = RootCursor::parse(page.after.as_deref());
 
@@ -217,7 +217,7 @@ impl FederatedCatalog {
                 }
                 entries.push(Entry {
                     cursor: RootCursor::mount_token(name),
-                    item: NamespaceIdent::from_vec(vec![name.clone()])?,
+                    item: Self::mount_root(&self.mounts[name])?,
                 });
             }
         }
@@ -260,7 +260,7 @@ impl FederatedCatalog {
             // the skip keeps the listing honest if one is ever reached anyway.
             if entry
                 .item
-                .as_ref()
+                .name()
                 .first()
                 .is_some_and(|first| self.mounts.contains_key(first))
             {
@@ -533,13 +533,22 @@ fn refuse_cross_mount(what: &str, src: &TableIdent, dest: &TableIdent) -> Error 
 
 #[async_trait]
 impl CatalogStore for FederatedCatalog {
+    async fn close(&self) {
+        futures::future::join_all(
+            std::iter::once(&self.default)
+                .chain(self.mounts.values().map(|mount| &mount.store))
+                .map(|store| store.close()),
+        )
+        .await;
+    }
+
     // ── Namespaces ──────────────────────────────────────────────────────
 
     async fn list_namespaces(
         &self,
         parent: Option<&NamespaceIdent>,
         page: &PageRequest,
-    ) -> Result<Page<NamespaceIdent>> {
+    ) -> Result<Page<Namespace>> {
         let Some(parent) = parent else {
             return self.list_root(page).await;
         };
@@ -561,7 +570,13 @@ impl CatalogStore for FederatedCatalog {
                 for entry in page.entries {
                     entries.push(Entry {
                         cursor: entry.cursor,
-                        item: Self::prefixed(mount, &entry.item)?,
+                        item: Self::own(
+                            mount,
+                            Namespace::with_properties(
+                                Self::prefixed(mount, entry.item.name())?,
+                                entry.item.properties().clone(),
+                            ),
+                        ),
                     });
                 }
                 Ok(Page {
@@ -642,10 +657,15 @@ impl CatalogStore for FederatedCatalog {
     async fn update_namespace(
         &self,
         namespace: &NamespaceIdent,
-        properties: HashMap<String, String>,
-    ) -> Result<()> {
+        removals: Vec<String>,
+        updates: HashMap<String, String>,
+    ) -> Result<Vec<String>> {
         match self.route(namespace) {
-            Routed::Default => self.default.update_namespace(namespace, properties).await,
+            Routed::Default => {
+                self.default
+                    .update_namespace(namespace, removals, updates)
+                    .await
+            }
             Routed::Mounted { mount, inner } => {
                 Self::require(mount, Capability::Write)?;
                 if inner.is_empty() {
@@ -660,7 +680,7 @@ impl CatalogStore for FederatedCatalog {
                 }
                 mount
                     .store
-                    .update_namespace(&NamespaceIdent::from_vec(inner)?, properties)
+                    .update_namespace(&NamespaceIdent::from_vec(inner)?, removals, updates)
                     .await
             }
         }
@@ -889,10 +909,7 @@ impl CatalogStore for FederatedCatalog {
         }
     }
 
-    async fn commit_tables_atomic(
-        &self,
-        commits: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-    ) -> Result<Vec<Table>> {
+    async fn commit_tables_atomic(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>> {
         if commits.is_empty() {
             return Ok(Vec::new());
         }
@@ -902,8 +919,8 @@ impl CatalogStore for FederatedCatalog {
         // two of them. A sequenced approximation would usually work and would
         // sometimes leave one catalog advanced and the other not.
         let mut target: Option<Option<String>> = None;
-        for (ident, _, _) in &commits {
-            let mount = match self.route(ident.namespace()) {
+        for commit in &commits {
+            let mount = match self.route(commit.table.namespace()) {
                 Routed::Default => None,
                 Routed::Mounted { mount, .. } => Some(mount.name.clone()),
             };
@@ -925,19 +942,18 @@ impl CatalogStore for FederatedCatalog {
             }
         }
 
-        match self.route(commits[0].0.namespace()) {
+        match self.route(commits[0].table.namespace()) {
             Routed::Default => self.default.commit_tables_atomic(commits).await,
             Routed::Mounted { mount, .. } => {
                 Self::require(mount, Capability::MultiTableCommit)?;
 
                 let mut inner = Vec::with_capacity(commits.len());
-                for (ident, requirements, updates) in commits {
-                    let stripped = ident.namespace().as_ref()[1..].to_vec();
-                    inner.push((
-                        Self::inner_ident(stripped, ident.name())?,
-                        requirements,
-                        updates,
-                    ));
+                for commit in commits {
+                    let stripped = commit.table.namespace().as_ref()[1..].to_vec();
+                    inner.push(TableCommit {
+                        table: Self::inner_ident(stripped, commit.table.name())?,
+                        ..commit
+                    });
                 }
                 let committed = mount.store.commit_tables_atomic(inner).await?;
                 committed
@@ -970,6 +986,20 @@ impl CatalogStore for FederatedCatalog {
                     .await
             }
             _ => Err(refuse_cross_mount("rename a table", src, dest)),
+        }
+    }
+
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table> {
+        match self.route(table.namespace()) {
+            Routed::Default => self.default.unregister_table(table).await,
+            Routed::Mounted { mount, inner } => {
+                Self::require(mount, Capability::Write)?;
+                let released = mount
+                    .store
+                    .unregister_table(&Self::inner_ident(inner, table.name())?)
+                    .await?;
+                Self::prefixed_table(mount, released)
+            }
         }
     }
 
@@ -1278,7 +1308,7 @@ mod tests {
             &self,
             _: Option<&NamespaceIdent>,
             _: &PageRequest,
-        ) -> Result<Page<NamespaceIdent>> {
+        ) -> Result<Page<Namespace>> {
             Ok(Page::empty())
         }
         async fn create_namespace(
@@ -1297,9 +1327,10 @@ mod tests {
         async fn update_namespace(
             &self,
             _: &NamespaceIdent,
+            _: Vec<String>,
             _: HashMap<String, String>,
-        ) -> Result<()> {
-            Ok(())
+        ) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
         async fn drop_namespace(&self, _: &NamespaceIdent) -> Result<()> {
             Ok(())
@@ -1337,10 +1368,7 @@ mod tests {
         ) -> Result<Table> {
             Err(Error::new(ErrorKind::FeatureUnsupported, "test stub"))
         }
-        async fn commit_tables_atomic(
-            &self,
-            _: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-        ) -> Result<Vec<Table>> {
+        async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
             Ok(Vec::new())
         }
         async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> Result<()> {
@@ -1457,7 +1485,7 @@ mod tests {
             &self,
             _: Option<&NamespaceIdent>,
             _: &PageRequest,
-        ) -> Result<Page<NamespaceIdent>> {
+        ) -> Result<Page<Namespace>> {
             Ok(Page::empty())
         }
         async fn create_namespace(
@@ -1476,9 +1504,10 @@ mod tests {
         async fn update_namespace(
             &self,
             _: &NamespaceIdent,
+            _: Vec<String>,
             _: HashMap<String, String>,
-        ) -> Result<()> {
-            Ok(())
+        ) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
         async fn drop_namespace(&self, _: &NamespaceIdent) -> Result<()> {
             Ok(())
@@ -1516,11 +1545,8 @@ mod tests {
         ) -> Result<Table> {
             a_table(t.clone())
         }
-        async fn commit_tables_atomic(
-            &self,
-            commits: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-        ) -> Result<Vec<Table>> {
-            commits.into_iter().map(|(t, _, _)| a_table(t)).collect()
+        async fn commit_tables_atomic(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>> {
+            commits.into_iter().map(|c| a_table(c.table)).collect()
         }
         async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> Result<()> {
             Ok(())
@@ -1659,7 +1685,7 @@ mod tests {
             &ident
         );
         let committed = catalog
-            .commit_tables_atomic(vec![(ident.clone(), vec![], vec![])])
+            .commit_tables_atomic(vec![TableCommit::new(ident.clone(), vec![], vec![])])
             .await
             .unwrap();
         assert_eq!(committed[0].identifier(), &ident);
@@ -1866,7 +1892,7 @@ mod tests {
                 &self,
                 _: Option<&NamespaceIdent>,
                 _: &PageRequest,
-            ) -> Result<Page<NamespaceIdent>> {
+            ) -> Result<Page<Namespace>> {
                 Ok(Page::empty())
             }
             async fn create_namespace(
@@ -1882,9 +1908,10 @@ mod tests {
             async fn update_namespace(
                 &self,
                 _: &NamespaceIdent,
+                _: Vec<String>,
                 _: HashMap<String, String>,
-            ) -> Result<()> {
-                Ok(())
+            ) -> Result<Vec<String>> {
+                Ok(Vec::new())
             }
             async fn drop_namespace(&self, _: &NamespaceIdent) -> Result<()> {
                 Ok(())
@@ -1926,10 +1953,7 @@ mod tests {
             ) -> Result<Table> {
                 Err(Error::new(ErrorKind::FeatureUnsupported, "stub"))
             }
-            async fn commit_tables_atomic(
-                &self,
-                _: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-            ) -> Result<Vec<Table>> {
+            async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
                 Ok(Vec::new())
             }
             async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> Result<()> {
@@ -2036,7 +2060,11 @@ mod tests {
             .list_namespaces(None, &PageRequest::first(100))
             .await
             .unwrap();
-        let names: Vec<String> = page.entries.iter().map(|e| e.item.join(".")).collect();
+        let names: Vec<String> = page
+            .entries
+            .iter()
+            .map(|e| e.item.name().join("."))
+            .collect();
 
         assert!(names.contains(&"prod".to_string()));
         assert!(names.contains(&"legacy".to_string()));
@@ -2104,12 +2132,12 @@ mod tests {
 
         let err = catalog
             .commit_tables_atomic(vec![
-                (
+                TableCommit::new(
                     TableIdent::new(ns(&["a", "db"]), "t".into()),
                     vec![],
                     vec![],
                 ),
-                (
+                TableCommit::new(
                     TableIdent::new(ns(&["b", "db"]), "t".into()),
                     vec![],
                     vec![],
@@ -2128,12 +2156,12 @@ mod tests {
 
         let err = catalog
             .commit_tables_atomic(vec![
-                (
+                TableCommit::new(
                     TableIdent::new(ns(&["a", "db"]), "t".into()),
                     vec![],
                     vec![],
                 ),
-                (TableIdent::new(ns(&["local"]), "t".into()), vec![], vec![]),
+                TableCommit::new(TableIdent::new(ns(&["local"]), "t".into()), vec![], vec![]),
             ])
             .await
             .unwrap_err();

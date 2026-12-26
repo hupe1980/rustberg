@@ -1,6 +1,6 @@
 [package]
 name = "rustberg"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "A policy-first Apache Iceberg REST catalog: Cedar authorization on every request, scoped storage access, and an audit trail — in a single binary or as a library"
@@ -66,10 +66,10 @@ default = ["cli", "tls", "storage-all", "ui"]
 ui = []
 
 # Command-line interface.
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:tracing-subscriber"]
 
 # TLS termination, including self-signed certificate generation.
-tls = ["axum-server/tls-rustls", "dep:rcgen", "dep:rustls"]
+tls = ["dep:axum-server", "axum-server/tls-rustls", "dep:rcgen", "dep:rustls"]
 
 # Cloud object-store backends for table metadata (FileIO).
 # The local filesystem and in-memory backends are always available.
@@ -123,16 +123,17 @@ path = "src/lib.rs"
 # Core async runtime
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+# File deletions that outlive the request that started them, and are waited for
+# when the catalog closes.
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 # Stream combinators. Scan planning collects `plan_files()`, which upstream
 # returns as a stream.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 
 # HTTP framework
 axum = { version = "0.8", features = ["json", "tokio"] }
-axum-server = { version = "0.8", default-features = false }
-# Declared directly so `rustberg bench` can drive the router in-process and
-# measure the same `loadTable` path the CI gate does. Already in the tree via
-# axum and tower-http, so this adds no build cost.
+axum-server = { version = "0.8", default-features = false, optional = true }
+# `rustberg bench` drives the router in-process.
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.7", features = ["trace", "limit", "set-header", "timeout", "cors", "request-id", "compression-gzip", "compression-deflate"] }
 
@@ -151,7 +152,9 @@ iceberg-storage-opendal = { version = "0.11", default-features = false, features
 ] }
 
 # Authentication & Security
-jsonwebtoken = "11"
+# Without a crypto feature `jsonwebtoken` compiles and then panics on the first
+# signature it verifies. aws-lc-rs is already in the tree, through rustls.
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 base64 = "0.23"
 sha2 = "0.11"
 # HMAC-SHA256, for signing Azure user-delegation SAS tokens. `sha2` provides
@@ -166,16 +169,9 @@ cedar-policy = "4.15"
 
 # Caching
 moka = { version = "0.12", features = ["future", "sync"] }
-dashmap = "6.2"
 
-# Name validation. A table name becomes a path segment, a Cedar entity id and an
-# audit field, so two names that render identically but differ in bytes are an
-# authorization hazard rather than a cosmetic one — `catalog::v1::validation`.
-# Both crates are already in the tree via `url`/`idna`, so this costs no build
-# time; declaring them directly only makes the dependency visible.
-#
-# `default-features = false` on unicode-properties drops the emoji tables, which
-# nothing here asks about.
+# Name validation (`src/names.rs`): two names that render identically but differ
+# in bytes are an authorization hazard.
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = [
     "general-category",
@@ -197,7 +193,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 
 # Observability
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 
 # TLS (optional)
 rcgen = { version = "0.14", optional = true }
@@ -210,22 +206,12 @@ sqlx = { version = "0.8", optional = true, default-features = false, features = 
     "tls-rustls-ring",   # rustls, never native-tls
     "json",
 ] }
-redb = "4"
+redb = "4.6"
 
 # AWS SDK for credential vending (optional)
 aws-config = { version = "1.10", optional = true }
-# `default-features = false`, and the reason is a whole second TLS stack.
-#
-# `aws-sdk-sts`'s default feature set contains `rustls`, which despite the name
-# is the *legacy* client: `aws-smithy-runtime/tls-rustls` → hyper 0.14, h2 0.3,
-# rustls 0.21 and rustls-webpki 0.101 — none of which anything here calls, and
-# all of which carried open advisories while the modern stack beside them was
-# patched. `default-https-client` is the current path (hyper 1.x, rustls 0.23),
-# and it is what `aws-config` itself defaults to; STS was the one crate in the
-# tree still dragging the old one in.
-#
-# `sigv4a` is dropped with it: it signs for multi-region access points, and the
-# only call made here is `AssumeRole` against a regional STS endpoint.
+# Without `default-features = false`, the `rustls` feature brings in a second,
+# legacy TLS stack (hyper 0.14, rustls 0.21) with open advisories.
 aws-sdk-sts = { version = "1.110", optional = true, default-features = false, features = [
     "default-https-client",
     "rt-tokio",
@@ -252,6 +238,9 @@ http = "1.1"
 http-body-util = "0.1"
 testcontainers = "0.23"
 cedar-policy-symcc = "=0.9.0"
+# Writes and reads the real files behind the restricted-plan test. The version
+# `iceberg` already builds.
+parquet = { version = "58", default-features = false }
 
 [profile.release]
 lto = true

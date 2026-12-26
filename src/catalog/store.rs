@@ -55,8 +55,63 @@ use async_trait::async_trait;
 use iceberg::spec::ViewMetadata;
 use iceberg::table::Table;
 use iceberg::{
-    Namespace, NamespaceIdent, Result, TableCreation, TableIdent, TableRequirement, TableUpdate,
+    Error, ErrorKind, Namespace, NamespaceIdent, Result, TableCreation, TableIdent,
+    TableRequirement, TableUpdate,
 };
+
+/// One table's part of a commit: what must hold, and what then changes.
+///
+/// `iceberg::TableCommit` models the same thing and cannot be constructed
+/// outside its crate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableCommit {
+    /// The table to change, or to create.
+    pub table: TableIdent,
+    /// Checked against the table's current metadata; one failure refuses the commit.
+    pub requirements: Vec<TableRequirement>,
+    /// Applied in order.
+    pub updates: Vec<TableUpdate>,
+}
+
+impl TableCommit {
+    /// A commit to an existing table.
+    pub fn new(
+        table: TableIdent,
+        requirements: Vec<TableRequirement>,
+        updates: Vec<TableUpdate>,
+    ) -> Self {
+        Self {
+            table,
+            requirements,
+            updates,
+        }
+    }
+
+    /// Makes a staged table real, with `updates` applied. Refused when the name
+    /// has been taken since.
+    pub fn create(table: TableIdent, updates: Vec<TableUpdate>) -> Self {
+        Self::new(table, vec![TableRequirement::NotExist], updates)
+    }
+
+    /// Whether this commit creates its table rather than changing it.
+    pub fn creates(&self) -> bool {
+        self.requirements
+            .iter()
+            .any(|r| matches!(r, TableRequirement::NotExist))
+    }
+}
+
+/// The store was closed; carried as the source of the error it answers with, so
+/// it is recognised by type and never by its wording.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("this catalog is closed")]
+pub struct CatalogClosed;
+
+impl CatalogClosed {
+    pub(crate) fn error() -> Error {
+        Error::new(ErrorKind::Unexpected, "This catalog is closed").with_source(CatalogClosed)
+    }
+}
 
 use super::capabilities::Capabilities;
 
@@ -116,6 +171,66 @@ pub(crate) fn reject_stale_row_lineage(
         }
     }
 
+    Ok(())
+}
+
+/// Refuses to forget a name a live column used to have.
+///
+/// Column masks and row filters follow a column across a rename by looking its
+/// earlier names up in the table's schemas. Removing the only schema that
+/// records one would take the column out from under the policy that names it, and
+/// a caller the policy restricts can be allowed to commit.
+///
+/// # Errors
+///
+/// [`ErrorKind::DataInvalid`] naming the column and the schema that must stay.
+pub(crate) fn reject_erased_column_names(
+    ident: &TableIdent,
+    base: &iceberg::spec::TableMetadata,
+    updates: &[TableUpdate],
+) -> Result<()> {
+    let removed: std::collections::HashSet<i32> = updates
+        .iter()
+        .filter_map(|update| match update {
+            TableUpdate::RemoveSchemas { schema_ids } => Some(schema_ids),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+
+    let live = base.current_schema();
+    let kept: std::collections::HashSet<(i32, &str)> = base
+        .schemas_iter()
+        .filter(|schema| !removed.contains(&schema.schema_id()))
+        .flat_map(|schema| schema.field_id_to_name_map())
+        .map(|(id, name)| (*id, name.as_str()))
+        .collect();
+
+    for schema in base
+        .schemas_iter()
+        .filter(|schema| removed.contains(&schema.schema_id()))
+    {
+        for (id, name) in schema.field_id_to_name_map() {
+            if let Some(now) = live.name_by_field_id(*id)
+                && !kept.contains(&(*id, name.as_str()))
+            {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Schema {} of {ident} cannot be removed: it is the only record that \
+                         column '{now}' was once called '{name}', and a policy that names the \
+                         old name still protects the column through it. Keep the schema, or \
+                         run the clean-up without removing unused schemas.",
+                        schema.schema_id()
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -313,6 +428,23 @@ fn labels_unsupported() -> iceberg::Error {
     )
 }
 
+/// The edit [`CatalogStore::update_namespace`] makes, for a backend to run inside
+/// its own transaction.
+pub(crate) fn edit_properties(
+    properties: &mut HashMap<String, String>,
+    removals: Vec<String>,
+    updates: HashMap<String, String>,
+) -> Vec<String> {
+    let before = properties.clone();
+    let removed = removals
+        .into_iter()
+        .filter(|key| properties.remove(key).is_some())
+        .collect();
+    properties.extend(updates);
+    super::v1::ownership::preserve_reserved(&before, properties);
+    removed
+}
+
 /// The catalog Rustberg serves: namespaces, tables, views, and commits.
 ///
 /// Errors are [`iceberg::Error`], because its `ErrorKind` already names exactly
@@ -325,12 +457,20 @@ pub trait CatalogStore: Debug + Send + Sync {
     // ── Namespaces ──────────────────────────────────────────────────────
 
     /// Lists namespaces directly beneath `parent`, or top-level ones when it is
-    /// `None`.
+    /// `None`, each with its properties — a listing is filtered by the owner
+    /// recorded there. A remote mount knows names only.
     async fn list_namespaces(
         &self,
         parent: Option<&NamespaceIdent>,
         page: &PageRequest,
-    ) -> Result<Page<NamespaceIdent>>;
+    ) -> Result<Page<Namespace>>;
+
+    /// Closes the store and releases what it holds: a file lock, a connection
+    /// pool. Waits for operations in progress; every later one fails with
+    /// [`CatalogClosed`]. Closing twice is not an error.
+    ///
+    /// The default is for a store that holds nothing.
+    async fn close(&self) {}
 
     /// Creates a namespace with the given properties.
     async fn create_namespace(
@@ -345,12 +485,15 @@ pub trait CatalogStore: Debug + Send + Sync {
     /// Returns true if the namespace exists.
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool>;
 
-    /// Replaces a namespace's properties wholesale.
+    /// Removes, then sets, namespace properties in **one atomic step**, leaving
+    /// the rest and every server-managed key as they are. Returns the removals
+    /// that were there to remove.
     async fn update_namespace(
         &self,
         namespace: &NamespaceIdent,
-        properties: HashMap<String, String>,
-    ) -> Result<()>;
+        removals: Vec<String>,
+        updates: HashMap<String, String>,
+    ) -> Result<Vec<String>>;
 
     /// Drops a namespace, which must be empty.
     async fn drop_namespace(&self, namespace: &NamespaceIdent) -> Result<()>;
@@ -469,16 +612,24 @@ pub trait CatalogStore: Debug + Send + Sync {
     /// A backend that cannot span tables in one transaction must reject a
     /// multi-table request rather than degrade into a sequence that can be
     /// observed half-applied.
-    async fn commit_tables_atomic(
-        &self,
-        commits: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-    ) -> Result<Vec<Table>>;
+    async fn commit_tables_atomic(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>>;
 
     /// Renames a table, possibly across namespaces.
     async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> Result<()>;
 
     /// Drops a table, leaving its data files in place.
     async fn drop_table(&self, table: &TableIdent) -> Result<()>;
+
+    /// Lets go of a table, for another catalog to adopt, and returns it as it
+    /// was at that moment: a commit is either in what is returned or refused.
+    ///
+    /// The default loads and then drops, which only keeps that promise for a
+    /// store nothing else writes to. One that others commit to must override it.
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table> {
+        let loaded = self.load_table(table).await?;
+        self.drop_table(table).await?;
+        Ok(loaded)
+    }
 
     /// Drops a table and deletes the files its metadata references.
     async fn purge_table(&self, table: &TableIdent) -> Result<()>;
@@ -637,7 +788,7 @@ impl CatalogStore for UnreachableStore {
         &self,
         _: Option<&NamespaceIdent>,
         _: &PageRequest,
-    ) -> Result<Page<NamespaceIdent>> {
+    ) -> Result<Page<Namespace>> {
         Self::down()
     }
     async fn create_namespace(
@@ -653,7 +804,12 @@ impl CatalogStore for UnreachableStore {
     async fn namespace_exists(&self, _: &NamespaceIdent) -> Result<bool> {
         Self::down()
     }
-    async fn update_namespace(&self, _: &NamespaceIdent, _: HashMap<String, String>) -> Result<()> {
+    async fn update_namespace(
+        &self,
+        _: &NamespaceIdent,
+        _: Vec<String>,
+        _: HashMap<String, String>,
+    ) -> Result<Vec<String>> {
         Self::down()
     }
     async fn drop_namespace(&self, _: &NamespaceIdent) -> Result<()> {
@@ -688,10 +844,7 @@ impl CatalogStore for UnreachableStore {
     ) -> Result<Table> {
         Self::down()
     }
-    async fn commit_tables_atomic(
-        &self,
-        _: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-    ) -> Result<Vec<Table>> {
+    async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
         Self::down()
     }
     async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> Result<()> {

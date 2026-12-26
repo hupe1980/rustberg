@@ -1,7 +1,10 @@
 +++
 title = "Federation"
-description = "Mount several Iceberg catalogs under one endpoint and one identity, routed by top-level namespace."
+description = "Mount several Apache Iceberg catalogs under one endpoint, one identity and one policy, routed by top-level namespace."
 weight = 8
+
+[extra]
+seo_title = "Federate Iceberg REST catalogs under one endpoint"
 +++
 Mount other catalogs behind Rustberg's own, so an engine configures one catalog
 and sees one namespace tree, governed by one identity.
@@ -45,18 +48,38 @@ backend     = "rest"
 catalog_url = "https://catalog.partner.example"
 owner       = "acme"
 token_env   = "RUSTBERG_PARTNER_TOKEN"
-read_only   = true
 ```
 
 | Backend | What it mounts | Writes |
 |---|---|---|
 | `native` | Another Rustberg catalog — a redb file or a Postgres database | Yes |
-| `rest` | Somebody else's Iceberg REST catalog | No, read-only |
+| `rest` | Another Iceberg REST catalog, over HTTP | No, read-only |
 
 - **Mounting is additive.** Names no mount claims still reach the catalog
   underneath; nothing has to move.
 - **The mount name is stripped on the way down and restored on the way up.** The
   mounted catalog never sees the name it is mounted under.
+
+### Selecting a warehouse on a `rest` mount
+
+A catalog that serves several warehouses is told which one with `warehouse`:
+
+```toml
+[mount.lake]
+backend     = "rest"
+catalog_url = "https://catalog.partner.example/api/catalog"
+warehouse   = "analytics"
+owner       = "acme"
+token_env   = "RUSTBERG_LAKE_TOKEN"
+```
+
+It is sent as `GET /v1/config?warehouse=analytics` at startup. If the answer names
+a `prefix`, in `overrides` or `defaults`, every later request goes to
+`/v1/{prefix}/…`. Nothing else in that configuration is applied; a `uri` there is
+not followed.
+
+Authentication is a static bearer token. The OAuth2 client-credentials flow and
+SigV4 are not supported.
 
 ---
 
@@ -109,7 +132,8 @@ namespace supports.
   Those operations **still work** on mounts that support them; refusal is
   per-request, with `501` naming the responsible mount.
 - A `rest` mount's capabilities are negotiated from the remote's own
-  `/v1/config`.
+  `/v1/config`. A remote that sends no `endpoints` list is taken to have no
+  views, which is the default the REST specification sets.
 - A `rest` mount cannot [plan scans](@/docs/api.md#scan-planning): its manifests
   live in storage this server does not manage. One such mount removes `/plan`
   from the advertised list.
@@ -158,8 +182,9 @@ Mount failures are bounded and reported as failures:
 
 - **Connect and request timeouts** are enforced per call, well inside the
   server's request timeout; a hung remote surfaces as an error naming the mount.
-- **An error is never reported as an absence.** Only a remote `404` means "not
-  there". Connection failures, `5xx` and rejected mount credentials propagate as
+- **An error is never reported as an absence.** Only a remote `404` for a named
+  namespace, table or view means "not there"; a `404` for the root listing means a
+  wrong URL or prefix, and is an error. Connection failures, `5xx` and rejected mount credentials propagate as
   errors.
 - **`/ready` stays ready.** An unreachable mount is named in the health response
   but does not make the server unready.
@@ -179,18 +204,12 @@ Mount failures are bounded and reported as failures:
 
 ---
 
-## What is not built
+## Supported backends
 
-| Backend | Status |
-|---|---|
-| `native` (redb, Postgres) | Shipping |
-| `rest` (Polaris, Lakekeeper, Unity, Nessie) | Shipping, read-only |
-| `glue` (AWS Glue) | Not built — needs the AWS SDK |
-| `hms` (Hive Metastore) | Not built — needs a Thrift client |
-| `s3tables` (S3 Tables) | Not built — needs the AWS SDK |
-
-Read-only on `rest` is deliberate: Rustberg does not write into catalogs it does
-not own.
+`native` (redb, Postgres) and `rest` (read-only: Rustberg does not write into
+catalogs it does not own). `rest` is tested against Rustberg itself, with and
+without a warehouse prefix, and not against other catalogs. AWS Glue, Hive Metastore
+and S3 Tables cannot be mounted.
 
 ---
 

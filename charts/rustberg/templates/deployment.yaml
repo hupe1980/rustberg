@@ -1,4 +1,4 @@
-{{- include "rustberg.validateCatalog" . }}
+{{- include "rustberg.validate" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -62,13 +62,20 @@ spec:
             - "--catalog-url"
             - "file://{{ .Values.rustberg.catalog.path }}"
             {{- end }}
+            {{- with .Values.rustberg.warehouse.location }}
             - "--warehouse"
-            - "{{ include "rustberg.warehouseLocation" . }}"
+            - {{ . | quote }}
+            {{- end }}
             {{- if .Values.rustberg.config }}
             - "--config"
             - "/config/rustberg.toml"
             {{- end }}
-            {{- if not .Values.rustberg.server.tls.enabled }}
+            {{- if .Values.rustberg.server.tls.enabled }}
+            - "--tls-cert"
+            - "/certs/tls.crt"
+            - "--tls-key"
+            - "/certs/tls.key"
+            {{- else }}
             - "--insecure-http"
             {{- end }}
             - "--shutdown-delay"
@@ -78,8 +85,6 @@ spec:
               containerPort: {{ .Values.rustberg.server.port }}
               protocol: TCP
           env:
-            - name: RUST_LOG
-              value: "info"
             {{- if eq .Values.rustberg.catalog.backend "postgres" }}
             # Read from a Secret rather than passed as an argument: process
             # arguments are visible to anything that can list processes, and the
@@ -95,9 +100,9 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           livenessProbe:
-            {{- toYaml .Values.livenessProbe | nindent 12 }}
+            {{- include "rustberg.probe" (dict "probe" .Values.livenessProbe "root" .) | nindent 12 }}
           readinessProbe:
-            {{- toYaml .Values.readinessProbe | nindent 12 }}
+            {{- include "rustberg.probe" (dict "probe" .Values.readinessProbe "root" .) | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:

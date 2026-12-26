@@ -8,22 +8,20 @@
 //!
 //! Each test names the failure it prevents.
 
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use rustberg::App;
-use rustberg::auth::{ApiKey, ApiKeyBuilder, InMemoryApiKeyStore};
+use rustberg::auth::{ApiKey, ApiKeyBuilder};
 use tower::ServiceExt;
 
 /// Builds an app with the given Cedar policies and API keys.
-async fn app_with(policies: &str, keys: Vec<ApiKey>) -> (App, Arc<InMemoryApiKeyStore>) {
+async fn app_with(policies: &str, keys: Vec<ApiKey>) -> App {
     App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("acme")
         .with_policies(policies)
         .with_api_keys(keys)
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app")
 }
@@ -117,7 +115,7 @@ async fn a_forbidden_namespace_is_indistinguishable_from_a_missing_one() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (outsider_key, outsider_secret) = key("outsider", "other", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key, outsider_key]).await;
+    let app = app_with(policies, vec![admin_key, outsider_key]).await;
 
     seed(&app, &admin_secret, "secret_ns", &["secret_table"]).await;
 
@@ -164,7 +162,7 @@ async fn a_forbidden_table_is_indistinguishable_from_a_missing_one() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (outsider_key, outsider_secret) = key("outsider", "other", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key, outsider_key]).await;
+    let app = app_with(policies, vec![admin_key, outsider_key]).await;
 
     seed(&app, &admin_secret, "shared_ns", &["real_table"]).await;
 
@@ -216,7 +214,7 @@ async fn creating_in_a_missing_or_hidden_namespace_is_no_such_namespace() {
     "#;
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (outsider_key, outsider_secret) = key("outsider", "other", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key, outsider_key]).await;
+    let app = app_with(policies, vec![admin_key, outsider_key]).await;
     seed(&app, &admin_secret, "shared_ns", &["real_table"]).await;
 
     let create = |ns: &'static str| {
@@ -265,7 +263,7 @@ async fn a_visible_resource_with_a_missing_grant_is_forbidden_not_missing() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (reader_key, reader_secret) = key("reader", "acme", &["reader"]);
-    let (app, _store) = app_with(policies, vec![admin_key, reader_key]).await;
+    let app = app_with(policies, vec![admin_key, reader_key]).await;
 
     seed(&app, &admin_secret, "ns", &["t"]).await;
 
@@ -301,8 +299,6 @@ async fn a_visible_resource_with_a_missing_grant_is_forbidden_not_missing() {
 // ============================================================================
 
 /// `List` on a namespace permits *asking*; each table is then checked on its own.
-/// This previously returned every table in the namespace to anyone holding `List`,
-/// so a table-scoped `forbid` was enforced on load and invisible in the listing.
 #[tokio::test]
 async fn listing_tables_omits_those_the_caller_cannot_read() {
     let policies = r#"
@@ -322,7 +318,7 @@ async fn listing_tables_omits_those_the_caller_cannot_read() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (analyst_key, analyst_secret) = key("analyst", "acme", &["analyst"]);
-    let (app, _store) = app_with(policies, vec![admin_key, analyst_key]).await;
+    let app = app_with(policies, vec![admin_key, analyst_key]).await;
 
     seed(&app, &admin_secret, "ns", &["public", "restricted"]).await;
 
@@ -379,7 +375,7 @@ async fn listing_namespaces_honours_a_narrower_grant() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (analyst_key, analyst_secret) = key("analyst", "acme", &["analyst"]);
-    let (app, _store) = app_with(policies, vec![admin_key, analyst_key]).await;
+    let app = app_with(policies, vec![admin_key, analyst_key]).await;
 
     seed(&app, &admin_secret, "visible", &[]).await;
     seed(&app, &admin_secret, "hidden", &[]).await;
@@ -424,7 +420,7 @@ async fn a_row_filtered_table_is_refused_credentials() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (analyst_key, analyst_secret) = key("analyst", "acme", &["eu-analyst"]);
-    let (app, _store) = app_with(policies, vec![admin_key, analyst_key]).await;
+    let app = app_with(policies, vec![admin_key, analyst_key]).await;
 
     seed(&app, &admin_secret, "ns", &["events"]).await;
 
@@ -480,7 +476,7 @@ async fn a_column_masked_table_is_refused_credentials() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (limited_key, limited_secret) = key("limited", "acme", &["limited"]);
-    let (app, _store) = app_with(policies, vec![admin_key, limited_key]).await;
+    let app = app_with(policies, vec![admin_key, limited_key]).await;
 
     seed(&app, &admin_secret, "ns", &["people"]).await;
 
@@ -508,7 +504,7 @@ async fn an_unrestricted_grant_is_not_refused_credentials() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     seed(&app, &admin_secret, "ns", &["events"]).await;
 
@@ -548,7 +544,7 @@ async fn probes_and_metrics_do_not_require_a_credential() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, _secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     for path in ["/health", "/ready", "/metrics"] {
         let router = app.clone().into_router();
@@ -580,7 +576,7 @@ async fn catalog_endpoints_still_require_a_credential() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, _secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     for path in ["/v1/config", "/v1/namespaces", "/auth/context"] {
         let router = app.clone().into_router();
@@ -614,7 +610,7 @@ async fn load_table_omits_credentials_for_a_restricted_table() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     seed(&app, &admin_secret, "ns", &["events"]).await;
 
@@ -659,7 +655,7 @@ async fn a_restricted_table_publishes_read_restrictions() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     let (status, _) = request(
         &app,
@@ -743,7 +739,7 @@ async fn a_variant_column_is_served_and_masked() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     let (status, _) = request(
         &app,
@@ -819,7 +815,7 @@ async fn a_restricted_table_requires_server_side_planning() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
     seed(&app, &admin_secret, "ns", &["events"]).await;
 
     let (status, body) = request(
@@ -850,7 +846,7 @@ async fn an_unrestricted_table_does_not_require_server_side_planning() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
     seed(&app, &admin_secret, "ns", &["events"]).await;
 
     let (status, body) = request(
@@ -880,7 +876,7 @@ async fn an_unrestricted_table_publishes_no_read_restrictions() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
     seed(&app, &admin_secret, "ns", &["events"]).await;
 
     let (status, body) = request(
@@ -912,7 +908,7 @@ async fn a_filter_that_does_not_fit_a_table_denies_every_row() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     // `seed` creates tables with an empty schema, so `region` is absent.
     seed(&app, &admin_secret, "ns", &["events"]).await;
@@ -953,7 +949,7 @@ async fn paging_visits_every_table_exactly_once() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     let names: Vec<String> = (0..25).map(|i| format!("t{i:03}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -969,7 +965,7 @@ async fn paging_visits_every_table_exactly_once() {
 
         let uri = match &token {
             Some(t) => format!("/v1/namespaces/ns/tables?pageSize=4&pageToken={t}"),
-            None => "/v1/namespaces/ns/tables?pageSize=4".to_string(),
+            None => "/v1/namespaces/ns/tables?pageSize=4&pageToken=".to_string(),
         };
         let (status, body) = request(&app, Method::GET, &uri, &admin, None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -1045,7 +1041,7 @@ async fn paging_across_hidden_tables_loses_nothing() {
 
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
     let (partial_key, partial) = key("partial", "acme", &["partial"]);
-    let (app, _store) = app_with(&policy, vec![admin_key, partial_key]).await;
+    let app = app_with(&policy, vec![admin_key, partial_key]).await;
 
     let refs: Vec<&str> = all.iter().map(String::as_str).collect();
     seed(&app, &admin, "ns", &refs).await;
@@ -1060,7 +1056,7 @@ async fn paging_across_hidden_tables_loses_nothing() {
 
         let uri = match &token {
             Some(t) => format!("/v1/namespaces/ns/tables?pageSize=2&pageToken={t}"),
-            None => "/v1/namespaces/ns/tables?pageSize=2".to_string(),
+            None => "/v1/namespaces/ns/tables?pageSize=2&pageToken=".to_string(),
         };
         let (status, body) = request(&app, Method::GET, &uri, &partial, None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -1105,7 +1101,7 @@ async fn an_idempotency_key_is_scoped_to_one_principal() {
 
     let (a_key, alice) = key("alice", "acme", &["admin"]);
     let (b_key, bob) = key("bob", "other", &["admin"]);
-    let (app, _store) = app_with(policies, vec![a_key, b_key]).await;
+    let app = app_with(policies, vec![a_key, b_key]).await;
 
     let shared_key = "01895c3e-8844-7fff-a5cb-7a583a3e51fe";
 
@@ -1185,7 +1181,7 @@ async fn an_idempotent_replay_is_still_authorized() {
 
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
     let (reader_key, reader) = key("reader", "acme", &["reader"]);
-    let (app, _store) = app_with(policies, vec![admin_key, reader_key]).await;
+    let app = app_with(policies, vec![admin_key, reader_key]).await;
 
     seed(&app, &admin, "ns", &[]).await;
 
@@ -1248,7 +1244,7 @@ async fn a_replay_by_the_same_principal_is_idempotent() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
     seed(&app, &admin, "ns", &[]).await;
 
     let idem = "11111111-2222-3333-4444-555555555555";
@@ -1317,7 +1313,7 @@ async fn every_advertised_endpoint_is_actually_routed() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     // Read the advertised list from the running server rather than a copy.
     let (status, body) = request(&app, Method::GET, "/v1/config", &admin, None).await;
@@ -1389,7 +1385,7 @@ async fn the_token_endpoint_explains_itself_without_a_credential() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, _secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     // No credential: a client asking for a token does not have one yet.
     let response = app
@@ -1433,13 +1429,13 @@ async fn config_advertises_the_identity_providers_token_endpoint() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("acme")
         .with_policies(policies)
         .with_api_keys(vec![admin_key])
         .with_oauth2_server_uri("https://idp.example.com/oauth2/token")
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 
@@ -1462,7 +1458,7 @@ async fn config_advertises_no_token_endpoint_when_none_is_configured() {
           when { resource.tenant == principal.tenant };
     "#;
     let (admin_key, secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     let (_, body) = request(&app, Method::GET, "/v1/config", &secret, None).await;
     let config: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1486,7 +1482,7 @@ async fn a_nested_namespace_cannot_be_planted_in_another_tenants_tree() {
     "#;
     let (acme_key, acme) = key("acme-admin", "acme", &["admin"]);
     let (other_key, other) = key("other-admin", "other", &["admin"]);
-    let (app, _store) = app_with(policies, vec![acme_key, other_key]).await;
+    let app = app_with(policies, vec![acme_key, other_key]).await;
 
     let (status, _) = request(
         &app,
@@ -1549,7 +1545,7 @@ async fn a_nested_namespace_inherits_its_parents_tenant() {
     "#;
     let (acme_key, acme) = key("acme-admin", "acme", &["admin"]);
     let (partner_key, partner) = key("partner-admin", "other", &["acme-partner"]);
-    let (app, _store) = app_with(policies, vec![acme_key, partner_key]).await;
+    let app = app_with(policies, vec![acme_key, partner_key]).await;
 
     request(
         &app,
@@ -1620,7 +1616,7 @@ async fn a_forbidden_parent_is_indistinguishable_from_a_missing_one() {
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
     let (outsider_key, outsider_secret) = key("outsider", "other", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key, outsider_key]).await;
+    let app = app_with(policies, vec![admin_key, outsider_key]).await;
 
     seed(&app, &admin_secret, "secret_ns", &[]).await;
     // A child, so a leak would hand over a name rather than only a status.
@@ -1672,7 +1668,7 @@ async fn listing_a_parent_the_caller_owns_still_works() {
     "#;
 
     let (admin_key, admin_secret) = key("admin", "acme", &["admin"]);
-    let (app, _store) = app_with(policies, vec![admin_key]).await;
+    let app = app_with(policies, vec![admin_key]).await;
 
     seed(&app, &admin_secret, "mine", &[]).await;
     let (status, body) = request(
@@ -1737,7 +1733,7 @@ async fn a_caller_cannot_move_its_table_onto_a_namespace_it_cannot_see() {
 
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
     let (alice_key, alice) = key("alice", "acme", &["alice"]);
-    let (app, _) = app_with(POLICY, vec![admin_key, alice_key]).await;
+    let app = app_with(POLICY, vec![admin_key, alice_key]).await;
 
     seed(&app, &admin, "public", &[]).await;
     seed(&app, &admin, "finance", &["secret"]).await;
@@ -1860,7 +1856,7 @@ async fn a_view_cannot_claim_a_namespace_the_caller_cannot_see() {
 
     let (admin_key, admin) = key("admin", "acme", &["admin"]);
     let (alice_key, alice) = key("alice", "acme", &["alice"]);
-    let (app, _) = app_with(POLICY, vec![admin_key, alice_key]).await;
+    let app = app_with(POLICY, vec![admin_key, alice_key]).await;
 
     seed(&app, &admin, "public", &[]).await;
     seed(&app, &admin, "finance", &[]).await;
@@ -1944,10 +1940,9 @@ async fn the_loose_location_scope_accepts_what_the_default_refuses() {
         .with_location_scope(rustberg::location::LocationScope::Warehouse)
         .with_policies(POLICY)
         .with_api_keys(vec![admin_key, alice_key])
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     seed(&app, &admin, "public", &[]).await;
 
@@ -2001,7 +1996,7 @@ async fn the_loose_location_scope_accepts_what_the_default_refuses() {
 #[tokio::test]
 async fn a_policy_names_an_api_key_by_its_name() {
     let (svc, svc_secret) = key("svc-etl", "acme", &[]);
-    let (app, _) = app_with(
+    let app = app_with(
         r#"permit(
   principal == Rustberg::ApiKey::"svc-etl",
   action == Rustberg::Action::"List",
@@ -2021,7 +2016,7 @@ async fn a_policy_names_an_api_key_by_its_name() {
 async fn both_secrets_of_a_rotating_key_are_the_one_principal() {
     let (old, old_secret) = key("svc-etl", "acme", &[]);
     let (new, new_secret) = key("svc-etl", "acme", &[]);
-    let (app, _) = app_with(
+    let app = app_with(
         r#"permit(principal == Rustberg::ApiKey::"svc-etl", action == Rustberg::Action::"List", resource);"#,
         vec![old, new],
     )
@@ -2031,4 +2026,202 @@ async fn both_secrets_of_a_rotating_key_are_the_one_principal() {
         let (status, body) = request(&app, Method::GET, "/v1/namespaces", secret, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
+}
+
+// ============================================================================
+// A listing and a load give one answer
+// ============================================================================
+
+/// Policy may read a table's labels as tags. A listing that decided without
+/// them would hide a table the caller can load, and name one it cannot.
+#[tokio::test]
+async fn a_listing_names_exactly_the_tables_a_load_would_open() {
+    let policies = r#"
+        permit(principal in Rustberg::Group::"admin", action, resource)
+          when { resource.tenant == principal.tenant };
+
+        permit(principal, action == Rustberg::Action::"List", resource)
+          when { resource.tenant == principal.tenant };
+
+        permit(principal in Rustberg::Group::"public",
+               action == Rustberg::Action::"Read",
+               resource is Rustberg::Table)
+          when { resource.hasTag("tier") && resource.getTag("tier") == "public" };
+
+        permit(principal in Rustberg::Group::"staff",
+               action == Rustberg::Action::"Read",
+               resource is Rustberg::Table)
+          when { resource.tenant == principal.tenant };
+        forbid(principal in Rustberg::Group::"staff",
+               action == Rustberg::Action::"Read",
+               resource is Rustberg::Table)
+          when { resource.hasTag("tier") && resource.getTag("tier") == "secret" };
+    "#;
+    let (admin_key, admin) = key("admin", "acme", &["admin"]);
+    let (public_key, public) = key("visitor", "acme", &["public"]);
+    let (staff_key, staff) = key("employee", "acme", &["staff"]);
+    let app = app_with(policies, vec![admin_key, public_key, staff_key]).await;
+
+    let tables = ["brochure", "minutes", "payroll"];
+    seed(&app, &admin, "docs", &tables).await;
+    for (table, tier) in [("brochure", "public"), ("payroll", "secret")] {
+        let (status, body) = request(
+            &app,
+            Method::PUT,
+            &format!("/management/v1/namespaces/docs/tables/{table}/labels"),
+            &admin,
+            Some(serde_json::json!({ "object-labels": { "tier": tier } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    for (caller, expected) in [
+        (&public, vec!["brochure"]),
+        (&staff, vec!["brochure", "minutes"]),
+    ] {
+        let (status, body) = request(
+            &app,
+            Method::GET,
+            "/v1/namespaces/docs/tables",
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let listed: Vec<&str> = listed["identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+
+        let mut loadable = Vec::new();
+        for table in tables {
+            let uri = format!("/v1/namespaces/docs/tables/{table}");
+            if request(&app, Method::GET, &uri, caller, None).await.0 == StatusCode::OK {
+                loadable.push(table);
+            }
+        }
+        assert_eq!(loadable, expected);
+        assert_eq!(listed, loadable);
+    }
+}
+
+/// Every mutation the server advertises, asked for by an authenticated caller no
+/// policy names. Each is refused, and the catalog is as it was.
+///
+/// The list comes from `/v1/config`, so an endpoint added later fails here until
+/// it is covered.
+#[tokio::test]
+async fn no_permit_means_no_effect_on_any_mutating_endpoint() {
+    use serde_json::json;
+
+    let policies = r#"
+        permit(principal in Rustberg::Group::"admin", action, resource)
+          when { resource.tenant == principal.tenant };
+    "#;
+    let (admin_key, admin) = key("admin", "acme", &["admin"]);
+    let (nobody_key, nobody) = key("nobody", "acme", &[]);
+    let app = app_with(policies, vec![admin_key, nobody_key]).await;
+    seed(&app, &admin, "ns", &["t"]).await;
+
+    let view = json!({
+        "name": "v",
+        "schema": { "type": "struct", "fields": [] },
+        "view-version": {
+            "version-id": 1, "schema-id": 0, "timestamp-ms": 1, "summary": {},
+            "default-namespace": ["ns"],
+            "representations": [{ "type": "sql", "sql": "SELECT 1", "dialect": "spark" }]
+        },
+        "properties": {}
+    });
+    let (status, body) = request(
+        &app,
+        Method::POST,
+        "/v1/namespaces/ns/views",
+        &admin,
+        Some(view.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, config) = request(&app, Method::GET, "/v1/config", &admin, None).await;
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    let endpoints: Vec<String> = config["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_string())
+        // Planning changes nothing, and neither does reporting a metric.
+        .filter(|e| !e.starts_with("GET") && !e.starts_with("HEAD"))
+        .filter(|e| {
+            !["/plan", "/plan/{plan-id}", "/tasks", "/metrics"]
+                .iter()
+                .any(|r| e.ends_with(r))
+        })
+        .collect();
+    assert!(endpoints.len() >= 15, "{endpoints:?}");
+
+    async fn snapshot(app: &App, admin: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        for uri in [
+            "/v1/namespaces",
+            "/v1/namespaces/ns",
+            "/v1/namespaces/ns/tables",
+            "/v1/namespaces/ns/views",
+            "/v1/namespaces/ns/tables/t",
+            "/v1/namespaces/ns/views/v",
+        ] {
+            seen.push(request(app, Method::GET, uri, admin, None).await.1);
+        }
+        seen
+    }
+    let before = snapshot(&app, &admin).await;
+
+    let id = |name: &str| json!({ "namespace": ["ns"], "name": name });
+    let set = json!([{ "action": "set-properties", "updates": { "a": "b" } }]);
+    for endpoint in endpoints {
+        let (method, path) = endpoint.split_once(' ').unwrap();
+        let rest = path.strip_prefix("/v1/{prefix}").unwrap();
+        let body = match (method, rest) {
+            ("DELETE", _) | (_, "/namespaces/{namespace}/tables/{table}/unregister") => None,
+            (_, "/namespaces") => Some(json!({ "namespace": ["planted"] })),
+            (_, "/namespaces/{namespace}/properties") => Some(json!({ "updates": { "a": "b" } })),
+            (_, "/namespaces/{namespace}/tables") => {
+                Some(json!({ "name": "planted", "schema": { "type": "struct", "fields": [] } }))
+            }
+            (_, "/namespaces/{namespace}/tables/{table}")
+            | (_, "/namespaces/{namespace}/views/{view}") => {
+                Some(json!({ "requirements": [], "updates": set }))
+            }
+            (_, "/namespaces/{namespace}/register" | "/namespaces/{namespace}/register-view") => {
+                Some(
+                    json!({ "name": "planted", "metadata-location": "memory://test/ns/planted/metadata/v1.json" }),
+                )
+            }
+            (_, "/tables/rename") => Some(json!({ "source": id("t"), "destination": id("moved") })),
+            (_, "/views/rename") => Some(json!({ "source": id("v"), "destination": id("moved") })),
+            (_, "/transactions/commit") => Some(json!({ "table-changes": [
+                { "identifier": id("t"), "requirements": [], "updates": set }
+            ] })),
+            (_, "/namespaces/{namespace}/views") => {
+                let mut planted = view.clone();
+                planted["name"] = json!("planted");
+                Some(planted)
+            }
+            _ => panic!("{endpoint} is not covered by this test"),
+        };
+        let uri = format!("/v1{rest}")
+            .replace("{namespace}", "ns")
+            .replace("{table}", "t")
+            .replace("{view}", "v");
+        let (status, answer) = request(&app, method.parse().unwrap(), &uri, &nobody, body).await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "{endpoint} answered {status}: {answer}"
+        );
+    }
+    assert_eq!(snapshot(&app, &admin).await, before);
 }

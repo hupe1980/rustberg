@@ -158,14 +158,13 @@ export type RevisionSummary = {
 
 async function pages<T>(path: string, field: string): Promise<T[]> {
   const out: T[] = [];
-  let token: string | undefined;
-  for (let i = 0; i < 100; i++) {
-    const sep = path.includes("?") ? "&" : "?";
-    const url = token ? `${path}${sep}pageToken=${encodeURIComponent(token)}` : path;
-    const page = await get<Record<string, unknown>>(url);
+  const sep = path.includes("?") ? "&" : "?";
+  // An empty token asks for the first page; none at all asks for everything in one answer.
+  let token: string | undefined = "";
+  while (token !== undefined) {
+    const page: Record<string, unknown> = await get(`${path}${sep}pageToken=${encodeURIComponent(token)}`);
     out.push(...((page[field] as T[]) ?? []));
-    token = page["next-page-token"] as string | undefined;
-    if (!token) break;
+    token = (page["next-page-token"] as string | null | undefined) || undefined;
   }
   return out;
 }
@@ -213,7 +212,7 @@ export const inbox = () => get<Inbox>("/management/v1/grants");
 /** Asks for Read. Answers the same whether or not the table exists. */
 export const askAccess = async (ns: string[], name: string, body: { purpose: string; days: number; reason?: string }) =>
   (await call<{ id: string; state: GrantState }>("POST", grantsPath(ns, name), body)).data;
-/** Approves, denies or revokes; the server checks `Manage` and refuses your own request. */
+/** Approves, denies or revokes; the server checks `Manage` and refuses to let you approve your own request. */
 export const decideGrant = async (
   g: TableGrant,
   verb: "approve" | "deny" | "revoke",

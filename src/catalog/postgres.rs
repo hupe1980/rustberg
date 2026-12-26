@@ -36,27 +36,24 @@
 //!
 //! So a third-party `Catalog` can be *read* from but never *committed to* by a
 //! REST server. Rustberg therefore owns this registry, exactly as it owns the
-//! redb one — the commit protocol below is the same three phases, with a SQL
-//! transaction where redb has a write transaction.
+//! redb one; the protocol above the registry is shared, in `native`.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use async_trait::async_trait;
-use iceberg::io::FileIO;
-use iceberg::spec::{TableMetadata, TableMetadataBuilder, ViewMetadata};
-use iceberg::table::Table;
-use iceberg::{
-    Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime, TableCreation, TableIdent,
-    TableRequirement, TableUpdate,
-};
+use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result, TableIdent};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
+use super::native::{
+    Kind, Registry, Shared, Swap, SwapError, location_overlap, lost_race, name_taken,
+    namespace_not_found, not_found,
+};
+use super::store::{Entry, PART_SEPARATOR, Page, PageRequest};
+use super::v1::idempotency::{Claim, Receipt};
 use crate::governance::{Governance, GovernanceEdit, Grant};
 use crate::labels::Labels;
-
-use super::store::{CatalogStore, Entry, PART_SEPARATOR, Page, PageRequest, StorageHealthStatus};
+use crate::location::{claim_ancestors, claim_end, claim_key};
 
 /// The catalog schema this binary knows how to read.
 ///
@@ -66,21 +63,22 @@ use super::store::{CatalogStore, Entry, PART_SEPARATOR, Page, PageRequest, Stora
 /// by a different build is refused with a sentence naming both versions, rather
 /// than served with relations that are silently not there. See
 /// [`PostgresCatalog::reject_a_schema_this_build_does_not_know`].
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 1;
 
-/// Maximum attempts for a commit losing its compare-and-swap.
-const COMMIT_MAX_RETRIES: u32 = 10;
+/// Taken by a transaction that creates the schema.
+const SCHEMA_LOCK: i64 = 0x7275_7374_0001;
+
+/// Taken by a transaction that claims storage. No constraint can say "neither
+/// inside nor around another row", so the check and the insert that follows it
+/// have to be the only ones running. Creates and moves take it; ordinary commits
+/// do not.
+const LOCATION_LOCK: i64 = 0x7275_7374_0002;
 
 /// A catalog whose registry lives in Postgres.
 #[derive(Debug)]
 pub struct PostgresCatalog {
     pool: PgPool,
-    file_io: FileIO,
-    warehouse_location: String,
-    location_scope: crate::location::LocationScope,
-    /// Captured at construction so a catalog built outside a Tokio runtime
-    /// fails here rather than at the first table read.
-    runtime: Runtime,
+    shared: Shared,
 }
 
 impl PostgresCatalog {
@@ -101,10 +99,7 @@ impl PostgresCatalog {
 
         let catalog = Self {
             pool,
-            file_io: super::file_io::build_file_io()?,
-            warehouse_location: warehouse_location.trim_end_matches('/').to_string(),
-            location_scope: crate::location::LocationScope::default(),
-            runtime: Runtime::try_current()?,
+            shared: Shared::new(warehouse_location)?,
         };
 
         catalog.create_schema().await?;
@@ -119,7 +114,7 @@ impl PostgresCatalog {
     /// of a namespace-scoped grant. Read that type before widening it.
     #[must_use]
     pub fn with_location_scope(mut self, scope: crate::location::LocationScope) -> Self {
-        self.location_scope = scope;
+        self.shared.scope = scope;
         self
     }
 
@@ -182,6 +177,13 @@ impl PostgresCatalog {
         //
         // Byte order also makes every index here directly usable for the range
         // scans the listings do, with no collation-aware comparison per row.
+        //
+        // One transaction under one lock: replicas start together, and
+        // `IF NOT EXISTS` alone lets two of them race into a duplicate-key error.
+        let mut tx = self.pool.begin().await.map_err(sql_err)?;
+        lock(&mut tx, SCHEMA_LOCK).await?;
+        Self::reject_a_schema_this_build_does_not_know(&mut tx).await?;
+
         for statement in [
             // `parent` is the namespace one level up, or NULL for a root. It
             // serves two things a separator-counting `LIKE` does badly: finding
@@ -227,7 +229,6 @@ impl PostgresCatalog {
                  namespace                  TEXT COLLATE \"C\" NOT NULL,
                  name                       TEXT COLLATE \"C\" NOT NULL,
                  metadata_location          TEXT NOT NULL,
-                 previous_metadata_location TEXT,
                  -- Classification beside the pointer, never in the metadata.
                  -- Commits update the pointer columns only, so they keep it.
                  labels                     JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -238,6 +239,21 @@ impl PostgresCatalog {
                      REFERENCES rustberg_object_names (namespace, name)
                      ON DELETE CASCADE
              )",
+            // Storage in use, one row per location a table or view has declared,
+            // keyed so that everything inside a location starts with its key.
+            // A move keeps the earlier row: those files are still part of the
+            // history. Goes with the name that holds it.
+            "CREATE TABLE IF NOT EXISTS rustberg_locations (
+                 location  TEXT COLLATE \"C\" PRIMARY KEY,
+                 namespace TEXT COLLATE \"C\" NOT NULL,
+                 name      TEXT COLLATE \"C\" NOT NULL,
+                 FOREIGN KEY (namespace, name)
+                     REFERENCES rustberg_object_names (namespace, name)
+                     ON DELETE CASCADE
+             )",
+            // Without it, every drop and rename would scan the locations.
+            "CREATE INDEX IF NOT EXISTS rustberg_locations_owner
+                 ON rustberg_locations (namespace, name)",
             // Staged tables live in their own table, not behind a flag on
             // `rustberg_tables`. Every listing, load and existence check reads
             // that table, and a `staged` column would put each of them one
@@ -279,26 +295,27 @@ impl PostgresCatalog {
             // Idempotency receipts, shared so that replicas agree. Held
             // in-process only, a retry that landed on another replica would
             // execute twice — the one thing the key exists to prevent, on the
-            // deployment shape that has replicas at all. The in-process cache
-            // stays in front of this as the fast path; see
-            // `catalog::v1::idempotency`.
+            // deployment shape that has replicas at all.
+            //
+            // `status IS NULL` is a claim: an attempt is running, and until
+            // `expires_at_ms` the key is its own. See `catalog::v1::idempotency`.
             "CREATE TABLE IF NOT EXISTS rustberg_idempotency (
                  key           TEXT COLLATE \"C\" PRIMARY KEY,
-                 status        INTEGER NOT NULL,
-                 content_type  TEXT,
-                 body          BYTEA NOT NULL,
+                 fingerprint   BYTEA NOT NULL,
+                 status        INTEGER,
+                 body          BYTEA,
                  expires_at_ms BIGINT NOT NULL
              )",
             "CREATE INDEX IF NOT EXISTS rustberg_idempotency_expiry
                  ON rustberg_idempotency (expires_at_ms)",
         ] {
             sqlx::query(statement)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(sql_err)?;
         }
 
-        self.reject_a_schema_this_build_does_not_know().await
+        tx.commit().await.map_err(sql_err)
     }
 
     /// Refuses to serve a database this build's schema does not describe.
@@ -316,7 +333,9 @@ impl PostgresCatalog {
     /// migrations, and recreating the database is the only answer that is safe
     /// without knowing how the existing rows got there. What matters is that the
     /// operator is told, in a sentence naming both versions.
-    async fn reject_a_schema_this_build_does_not_know(&self) -> Result<()> {
+    async fn reject_a_schema_this_build_does_not_know(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<()> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS rustberg_schema_version (
                  id          BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
@@ -325,7 +344,7 @@ impl PostgresCatalog {
                  created_at_ms BIGINT NOT NULL
              )",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await
         .map_err(sql_err)?;
 
@@ -346,13 +365,13 @@ impl PostgresCatalog {
                 .unwrap_or_default()
                 .as_millis() as i64,
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await
         .map_err(sql_err)?;
 
         let (found, created_by): (i32, String) =
             sqlx::query_as("SELECT version, created_by FROM rustberg_schema_version WHERE id")
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(sql_err)?;
 
@@ -375,8 +394,6 @@ impl PostgresCatalog {
         Ok(())
     }
 
-    // ── Keys and locations ──────────────────────────────────────────────
-
     fn namespace_key(ns: &NamespaceIdent) -> String {
         ns.as_ref().join(&PART_SEPARATOR.to_string())
     }
@@ -389,23 +406,6 @@ impl PostgresCatalog {
     /// A storage key rendered the way a client wrote it, for an error message.
     fn key_to_display(key: &str) -> String {
         Self::key_to_namespace(key).join(".")
-    }
-
-    /// Reads a write that broke a namespace foreign key as "no such namespace".
-    ///
-    /// The insert is the check: `rustberg_tables`, `rustberg_views` and
-    /// `rustberg_staged_tables` all reference `rustberg_namespaces`, so a
-    /// namespace dropped concurrently makes the write fail rather than succeed
-    /// into nothing.
-    fn missing_namespace_or(e: sqlx::Error, namespace: &NamespaceIdent) -> Error {
-        if is_foreign_key_violation(&e) {
-            Error::new(
-                ErrorKind::NamespaceNotFound,
-                namespace.join(".").to_string(),
-            )
-        } else {
-            sql_err(e)
-        }
     }
 
     /// What is still inside a namespace whose drop the database refused.
@@ -439,26 +439,6 @@ impl PostgresCatalog {
         "other objects"
     }
 
-    /// The prefix a resource registered into this catalog may declare.
-    ///
-    /// The check lives here rather than in the handler for one reason: what a
-    /// vended credential is later scoped to is the location recorded *inside*
-    /// the metadata document, not the path the caller handed in. So the file
-    /// being at a legitimate path proves nothing — a file at one may declare any
-    /// location it likes. Checking after the pointer is published leaves a window
-    /// in which a table declaring somebody else's prefix is loadable; checking
-    /// before it, from the handler, reads a file the caller controls and can
-    /// change in between. There is exactly one read that is safe to check: the
-    /// one the registry is about to record, which happens here.
-    fn declared_bound(&self, namespace: &[String], name: &str) -> crate::location::LocationBound {
-        crate::location::LocationBound::new(
-            self.location_scope,
-            &self.warehouse_location,
-            &crate::location::namespace_prefix(&self.warehouse_location, namespace),
-            name,
-        )
-    }
-
     /// Claims `name` in `namespace_key` for a table or a view.
     ///
     /// `Ok(false)` when the name is already taken — by either kind, which is the
@@ -473,224 +453,154 @@ impl PostgresCatalog {
     /// still exists is stale the moment it returns.
     async fn claim_name(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        namespace: &NamespaceIdent,
-        namespace_key: &str,
-        name: &str,
-    ) -> Result<bool> {
+        ident: &TableIdent,
+    ) -> Result<()> {
         let claimed = sqlx::query(
             "INSERT INTO rustberg_object_names (namespace, name)
              VALUES ($1, $2) ON CONFLICT (namespace, name) DO NOTHING",
         )
-        .bind(namespace_key)
-        .bind(name)
+        .bind(Self::namespace_key(ident.namespace()))
+        .bind(ident.name())
         .execute(&mut **tx)
         .await
-        .map_err(|e| Self::missing_namespace_or(e, namespace))?;
+        .map_err(|e| {
+            if is_foreign_key_violation(&e) {
+                namespace_not_found(ident.namespace())
+            } else {
+                sql_err(e)
+            }
+        })?;
 
-        Ok(claimed.rows_affected() > 0)
-    }
-
-    /// Gives up a claim, so a rollback or a rename leaves nothing behind.
-    async fn release_name(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        namespace_key: &str,
-        name: &str,
-    ) -> Result<()> {
-        sqlx::query("DELETE FROM rustberg_object_names WHERE namespace = $1 AND name = $2")
-            .bind(namespace_key)
-            .bind(name)
-            .execute(&mut **tx)
-            .await
-            .map_err(sql_err)?;
+        if claimed.rows_affected() == 0 {
+            return Err(name_taken(ident));
+        }
         Ok(())
     }
 
-    /// Drops one object by releasing its name, which cascades to whichever
-    /// relation holds it.
-    ///
-    /// `holder` names the relation the caller expects it in, so `dropTable` on a
-    /// view reports the view missing instead of deleting it. The `EXISTS` and the
-    /// `DELETE` are one statement, so that guard cannot be raced either.
-    async fn release_if_held_by(&self, ident: &TableIdent, holder: &str) -> Result<bool> {
-        let sql = format!(
-            "DELETE FROM rustberg_object_names
-             WHERE namespace = $1 AND name = $2
-               AND EXISTS (SELECT 1 FROM {holder} WHERE namespace = $1 AND name = $2)"
-        );
-        let deleted = sqlx::query(&sql)
-            .bind(Self::namespace_key(ident.namespace()))
+    /// Whether anything but `owner` holds storage that overlaps `location`.
+    async fn overlaps<'e>(
+        db: impl sqlx::PgExecutor<'e>,
+        owner: &TableIdent,
+        location: &str,
+    ) -> Result<bool> {
+        let key = claim_key(location);
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM rustberg_locations
+                 WHERE (location = ANY($1) OR (location >= $2 AND location < $3))
+                   AND (namespace, name) <> ($4, $5)
+             )",
+        )
+        .bind(claim_ancestors(&key))
+        .bind(&key)
+        .bind(claim_end(&key))
+        .bind(Self::namespace_key(owner.namespace()))
+        .bind(owner.name())
+        .fetch_one(db)
+        .await
+        .map_err(sql_err)
+    }
+
+    /// Applies one swap inside the caller's transaction.
+    async fn apply_swap(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        kind: Kind,
+        swap: &Swap,
+    ) -> Result<()> {
+        let ident = &swap.ident;
+        let ns = Self::namespace_key(ident.namespace());
+        let relation = relation(kind);
+
+        match &swap.expected {
+            Some(expected) => {
+                // One statement, so there is no window: Postgres locks the row
+                // and re-evaluates the predicate against what is committed.
+                let moved = sqlx::query(&format!(
+                    "UPDATE {relation} SET metadata_location = $4
+                     WHERE namespace = $1 AND name = $2 AND metadata_location = $3"
+                ))
+                .bind(&ns)
+                .bind(ident.name())
+                .bind(expected)
+                .bind(&swap.next)
+                .execute(&mut **tx)
+                .await
+                .map_err(sql_err)?;
+                if moved.rows_affected() == 0 {
+                    return Err(lost_race(ident));
+                }
+            }
+            None => {
+                Self::claim_name(tx, ident).await?;
+                sqlx::query(&format!(
+                    "INSERT INTO {relation} (namespace, name, metadata_location)
+                     VALUES ($1, $2, $3)"
+                ))
+                .bind(&ns)
+                .bind(ident.name())
+                .bind(&swap.next)
+                .execute(&mut **tx)
+                .await
+                .map_err(sql_err)?;
+
+                if kind == Kind::Table {
+                    if !swap.labels.is_empty() {
+                        sqlx::query(
+                            "UPDATE rustberg_tables SET labels = $3
+                             WHERE namespace = $1 AND name = $2",
+                        )
+                        .bind(&ns)
+                        .bind(ident.name())
+                        .bind(sqlx::types::Json(&swap.labels))
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(sql_err)?;
+                    }
+                    // A table is never both staged and real.
+                    sqlx::query(
+                        "DELETE FROM rustberg_staged_tables WHERE namespace = $1 AND name = $2",
+                    )
+                    .bind(&ns)
+                    .bind(ident.name())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(sql_err)?;
+                }
+            }
+        }
+
+        if let Some(location) = &swap.claim {
+            if Self::overlaps(&mut **tx, ident, location).await? {
+                return Err(location_overlap(ident, location));
+            }
+            // A conflict is this entry's own row: `overlaps` excludes the rest.
+            sqlx::query(
+                "INSERT INTO rustberg_locations (location, namespace, name)
+                 VALUES ($1, $2, $3) ON CONFLICT (location) DO NOTHING",
+            )
+            .bind(claim_key(location))
+            .bind(&ns)
             .bind(ident.name())
-            .execute(&self.pool)
+            .execute(&mut **tx)
             .await
             .map_err(sql_err)?;
-
-        Ok(deleted.rows_affected() > 0)
-    }
-
-    fn table_location(&self, ident: &TableIdent) -> String {
-        crate::location::table_location(
-            &self.warehouse_location,
-            ident.namespace().as_ref(),
-            ident.name(),
-        )
-    }
-
-    async fn read_metadata(&self, location: &str) -> Result<TableMetadata> {
-        TableMetadata::read_from(&self.file_io, location).await
-    }
-
-    async fn table_pointer(&self, ident: &TableIdent) -> Result<Option<String>> {
-        let row: Option<PgRow> = sqlx::query(
-            "SELECT metadata_location FROM rustberg_tables WHERE namespace = $1 AND name = $2",
-        )
-        .bind(Self::namespace_key(ident.namespace()))
-        .bind(ident.name())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(sql_err)?;
-
-        Ok(row.map(|r| r.get::<String, _>("metadata_location")))
-    }
-
-    async fn build_table(&self, ident: &TableIdent, metadata_location: &str) -> Result<Table> {
-        let metadata = self.read_metadata(metadata_location).await?;
-
-        Table::builder()
-            .runtime(self.runtime.clone())
-            .identifier(ident.clone())
-            .metadata(metadata)
-            .metadata_location(metadata_location.to_string())
-            .file_io(self.file_io.clone())
-            .build()
-    }
-
-    /// Validates `requirements` against current metadata and produces the next
-    /// metadata, without touching the registry.
-    ///
-    /// Kept separate from the pointer swap so the expensive part — reading and
-    /// writing object storage — happens outside any database transaction.
-    async fn stage_commit(
-        &self,
-        ident: &TableIdent,
-        requirements: &[TableRequirement],
-        updates: &[TableUpdate],
-    ) -> Result<StagedCommit> {
-        // Two shapes of commit arrive here. The ordinary one updates a table
-        // that exists. The other *creates* one: a client that staged a table
-        // with `stage-create` commits it carrying `assert-create`, and the table
-        // deliberately does not exist until this moment.
-        let creating = requirements
-            .iter()
-            .any(|r| matches!(r, TableRequirement::NotExist));
-
-        let (current_location, exists) = match self.table_pointer(ident).await? {
-            Some(location) => (location, true),
-            None if creating => {
-                let staged = self.staged_pointer(ident).await?.ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::TableNotFound,
-                        format!(
-                            "{ident} was not staged. A commit asserting the table does not exist \
-                             must follow a `stage-create`."
-                        ),
-                    )
-                })?;
-                (staged, false)
-            }
-            None => return Err(Error::new(ErrorKind::TableNotFound, format!("{ident}"))),
-        };
-
-        let metadata = self.read_metadata(&current_location).await?;
-
-        // Requirements are checked against what the *catalog* holds, which for a
-        // create is nothing — `assert-create` passes precisely because there is
-        // no table, and any other requirement correctly fails against `None`.
-        let current = if exists { Some(&metadata) } else { None };
-        for requirement in requirements {
-            super::store::check_requirement(requirement, current)?;
         }
-
-        // The staged metadata is the base, and the client's updates are applied
-        // over it. They overlap — a staged create sends back the schema and spec
-        // it was given — but the builder reuses an identical schema, spec or
-        // sort order rather than duplicating it, so re-applying them is a no-op
-        // and only the new snapshot lands.
-        // A stale v3 row-id assignment is a lost race, not a malformed request.
-        // Reported before the builder sees it, so it leaves as a `409` the client
-        // will retry rather than a `400` it will not — see
-        // `store::reject_stale_row_lineage`.
-        super::store::reject_stale_row_lineage(ident, &metadata, updates)?;
-
-        // The four locations a commit carries, checked here because this is
-        // where the table's *current* location is already in hand. A handler
-        // would have to load the table a second time to learn it, on the hottest
-        // write path — and the bound needs it: rename never moves files, so a
-        // renamed table's files are not under the prefix its new name implies.
-        // See `location::LocationBound::ensure_commit`.
-        self.declared_bound(ident.namespace().as_ref(), ident.name())
-            .ensure_commit(metadata.location(), updates)?;
-
-        let mut builder = metadata
-            .clone()
-            // A create has no previous metadata file: the staged document was
-            // never the table's, so it does not belong in the metadata log.
-            .into_builder(exists.then(|| current_location.clone()));
-        for update in updates {
-            builder = update.clone().apply(builder)?;
-        }
-        let new_metadata = builder.build()?.metadata;
-
-        let new_location = super::metadata_file::next_table(&current_location, &new_metadata)?;
-        new_metadata.write_to(&self.file_io, &new_location).await?;
-
-        Ok(StagedCommit {
-            ident: ident.clone(),
-            current_location,
-            new_location: new_location.to_string(),
-            creating: !exists,
-        })
+        Ok(())
     }
-
-    /// Exponential backoff with full jitter.
-    ///
-    /// Jitter matters: without it, writers that collide once tend to collide
-    /// again because they all wake at the same instant.
-    fn commit_backoff(attempt: u32) -> std::time::Duration {
-        let exp = std::time::Duration::from_millis(10).saturating_mul(1u32 << attempt.min(6));
-        exp.min(std::time::Duration::from_millis(500))
-            .mul_f64(rand::random::<f64>().clamp(0.0, 1.0))
-    }
-}
-
-/// A commit whose metadata file is written and whose pointer is not yet moved.
-struct StagedCommit {
-    ident: TableIdent,
-    current_location: String,
-    new_location: String,
-    /// True when this commit *creates* the table, promoting a `stage-create`
-    /// rather than advancing an existing pointer.
-    creating: bool,
 }
 
 #[async_trait]
-impl CatalogStore for PostgresCatalog {
-    async fn list_namespaces(
+impl Registry for PostgresCatalog {
+    fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
+    async fn child_namespaces(
         &self,
         parent: Option<&NamespaceIdent>,
         page: &PageRequest,
-    ) -> Result<Page<NamespaceIdent>> {
-        let parent_key = match parent {
-            Some(p) => {
-                if !self.namespace_exists(p).await? {
-                    return Err(Error::new(
-                        ErrorKind::NamespaceNotFound,
-                        p.join(".").to_string(),
-                    ));
-                }
-                Some(Self::namespace_key(p))
-            }
-            None => None,
-        };
+    ) -> Result<Page<Namespace>> {
+        let parent_key = parent.map(Self::namespace_key);
 
         // "Direct children only" is the `parent` column, so this is an index
         // seek on `(parent, name)`. A `LIKE` prefix plus a separator count
@@ -700,7 +610,7 @@ impl CatalogStore for PostgresCatalog {
         // `IS NOT DISTINCT FROM` rather than `=`, because the roots have a NULL
         // parent and `NULL = NULL` is not true.
         let rows = sqlx::query(
-            "SELECT name FROM rustberg_namespaces \
+            "SELECT name, properties FROM rustberg_namespaces \
              WHERE parent IS NOT DISTINCT FROM $1 \
                AND ($2::text IS NULL OR name > $2) \
              ORDER BY name LIMIT $3",
@@ -716,21 +626,32 @@ impl CatalogStore for PostgresCatalog {
             .into_iter()
             .map(|r| {
                 let key: String = r.get("name");
-                Entry {
-                    item: Self::key_to_namespace(&key),
+                let properties = serde_json::from_value(r.get("properties")).map_err(json_err)?;
+                Ok(Entry {
+                    item: Namespace::with_properties(Self::key_to_namespace(&key), properties),
                     cursor: key,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         Ok(Page::from_probe(entries, page))
     }
 
-    async fn create_namespace(
+    async fn namespace(&self, ns: &NamespaceIdent) -> Result<Option<HashMap<String, String>>> {
+        let row: Option<(sqlx::types::Json<HashMap<String, String>>,)> =
+            sqlx::query_as("SELECT properties FROM rustberg_namespaces WHERE name = $1")
+                .bind(Self::namespace_key(ns))
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(sql_err)?;
+        Ok(row.map(|(properties,)| properties.0))
+    }
+
+    async fn insert_namespace(
         &self,
         namespace: &NamespaceIdent,
-        properties: HashMap<String, String>,
-    ) -> Result<Namespace> {
+        properties: &HashMap<String, String>,
+    ) -> Result<()> {
         // A nested namespace requires its parent, so the tree cannot grow holes.
         // That is the self-reference on `parent`, not a check here: a `SELECT`
         // proving the parent exists is stale the instant it returns, and the
@@ -750,7 +671,7 @@ impl CatalogStore for PostgresCatalog {
         )
         .bind(Self::namespace_key(namespace))
         .bind(parent.as_deref())
-        .bind(serde_json::to_value(&properties).map_err(json_err)?)
+        .bind(serde_json::to_value(properties).map_err(json_err)?)
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -776,58 +697,39 @@ impl CatalogStore for PostgresCatalog {
             ));
         }
 
-        Ok(Namespace::with_properties(namespace.clone(), properties))
+        Ok(())
     }
 
-    async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
-        let row = sqlx::query("SELECT properties FROM rustberg_namespaces WHERE name = $1")
-            .bind(Self::namespace_key(namespace))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(sql_err)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::NamespaceNotFound,
-                    namespace.join(".").to_string(),
-                )
-            })?;
-
-        let properties: HashMap<String, String> =
-            serde_json::from_value(row.get("properties")).map_err(json_err)?;
-
-        Ok(Namespace::with_properties(namespace.clone(), properties))
-    }
-
-    async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 AS present FROM rustberg_namespaces WHERE name = $1")
-            .bind(Self::namespace_key(namespace))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(sql_err)?;
-
-        Ok(row.is_some())
-    }
-
-    async fn update_namespace(
+    async fn edit_namespace(
         &self,
         namespace: &NamespaceIdent,
-        properties: HashMap<String, String>,
-    ) -> Result<()> {
-        let updated = sqlx::query("UPDATE rustberg_namespaces SET properties = $2 WHERE name = $1")
-            .bind(Self::namespace_key(namespace))
+        removals: Vec<String>,
+        updates: HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let key = Self::namespace_key(namespace);
+        let mut tx = self.pool.begin().await.map_err(sql_err)?;
+
+        // The row lock makes the next edit wait and read this one's result.
+        let row =
+            sqlx::query("SELECT properties FROM rustberg_namespaces WHERE name = $1 FOR UPDATE")
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(sql_err)?
+                .ok_or_else(|| namespace_not_found(namespace))?;
+        let mut properties: HashMap<String, String> =
+            serde_json::from_value(row.get("properties")).map_err(json_err)?;
+        let removed = super::store::edit_properties(&mut properties, removals, updates);
+
+        sqlx::query("UPDATE rustberg_namespaces SET properties = $2 WHERE name = $1")
+            .bind(&key)
             .bind(serde_json::to_value(&properties).map_err(json_err)?)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(sql_err)?;
+        tx.commit().await.map_err(sql_err)?;
 
-        if updated.rows_affected() == 0 {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                namespace.join(".").to_string(),
-            ));
-        }
-
-        Ok(())
+        Ok(removed)
     }
 
     /// Drops a namespace, provided nothing lives in it.
@@ -843,7 +745,7 @@ impl CatalogStore for PostgresCatalog {
     /// queries run only *afterwards*, to turn `foreign_key_violation` into a
     /// sentence naming what is still in there — which the constraint cannot say
     /// and the caller needs to hear.
-    async fn drop_namespace(&self, namespace: &NamespaceIdent) -> Result<()> {
+    async fn remove_namespace(&self, namespace: &NamespaceIdent) -> Result<()> {
         let key = Self::namespace_key(namespace);
 
         let mut tx = self.pool.begin().await.map_err(sql_err)?;
@@ -890,189 +792,188 @@ impl CatalogStore for PostgresCatalog {
             Err(e) => Err(sql_err(e)),
         }
     }
-    async fn list_tables(
+
+    /// Keyset pagination: resume from the last name rather than `OFFSET`, so
+    /// page N costs the same as page 1 and a concurrent insert cannot shift rows
+    /// across a page boundary.
+    async fn names(
         &self,
-        namespace: &NamespaceIdent,
+        kind: Kind,
+        ns: &NamespaceIdent,
         page: &PageRequest,
     ) -> Result<Page<TableIdent>> {
-        if !self.namespace_exists(namespace).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                namespace.join(".").to_string(),
-            ));
-        }
-
-        // Keyset pagination: resume from the last name rather than OFFSET, so
-        // page N costs the same as page 1 and a concurrent insert cannot shift
-        // rows across a page boundary.
-        let rows = sqlx::query(
-            "SELECT name FROM rustberg_tables \
+        let names: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT name FROM {} \
              WHERE namespace = $1 AND ($2::text IS NULL OR name > $2) \
              ORDER BY name LIMIT $3",
-        )
-        .bind(Self::namespace_key(namespace))
+            relation(kind)
+        ))
+        .bind(Self::namespace_key(ns))
         .bind(page.after.as_deref())
         .bind(page.probe_limit() as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(sql_err)?;
 
-        let entries = rows
+        let rows = names
             .into_iter()
-            .map(|r| {
-                let name: String = r.get("name");
-                Entry {
-                    item: TableIdent::new(namespace.clone(), name.clone()),
-                    cursor: name,
-                }
+            .map(|name| Entry {
+                item: TableIdent::new(ns.clone(), name.clone()),
+                cursor: name,
             })
             .collect();
-
-        Ok(Page::from_probe(entries, page))
+        Ok(Page::from_probe(rows, page))
     }
 
-    async fn create_table(
-        &self,
-        namespace: &NamespaceIdent,
-        creation: TableCreation,
-    ) -> Result<Table> {
-        self.create_labelled_table(namespace, creation, Labels::default())
-            .await
+    async fn pointer(&self, kind: Kind, ident: &TableIdent) -> Result<Option<String>> {
+        sqlx::query_scalar(&format!(
+            "SELECT metadata_location FROM {} WHERE namespace = $1 AND name = $2",
+            relation(kind)
+        ))
+        .bind(Self::namespace_key(ident.namespace()))
+        .bind(ident.name())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql_err)
     }
 
-    async fn create_labelled_table(
-        &self,
-        namespace: &NamespaceIdent,
-        creation: TableCreation,
-        labels: Labels,
-    ) -> Result<Table> {
-        // Not checked here: the foreign key on `rustberg_tables.namespace` is
-        // what decides, so a namespace dropped concurrently loses the race
-        // instead of falling through a check-then-act window.
-        let ident = TableIdent::new(namespace.clone(), creation.name.clone());
+    async fn swap(&self, kind: Kind, mut swaps: Vec<Swap>) -> std::result::Result<(), SwapError> {
+        // Rows are locked in one global order, not the order the client listed
+        // the tables in: `{A, B}` against `{B, A}` would otherwise deadlock.
+        swaps.sort_by_cached_key(|swap| {
+            (
+                Self::namespace_key(swap.ident.namespace()),
+                swap.ident.name().to_string(),
+            )
+        });
 
-        // Without an explicit location the table lives under the warehouse *and*
-        // its namespace, so same-named tables in different namespaces cannot
-        // collide on one path.
-        let location = creation
-            .location
-            .clone()
-            .unwrap_or_else(|| self.table_location(&ident));
-        let creation = TableCreation {
-            location: Some(location.clone()),
-            ..creation
-        };
-
-        let metadata = TableMetadataBuilder::from_table_creation(creation)?
-            .build()?
-            .metadata;
-
-        let metadata_location = super::metadata_file::first_table(&metadata)?;
-        metadata.write_to(&self.file_io, &metadata_location).await?;
-        let metadata_location = metadata_location.to_string();
-
-        // The name claim is what decides the race: two concurrent creates both
-        // write a metadata file, but only one wins the shared primary key. The
-        // loser's file is unreferenced rather than corrupting anything — and the
-        // key is shared with views, so "already exists as a table or view" is one
-        // answer rather than two checks.
-        let namespace_key = Self::namespace_key(namespace);
         let mut tx = self.pool.begin().await.map_err(sql_err)?;
-
-        if !Self::claim_name(&mut tx, namespace, &namespace_key, ident.name()).await? {
-            return Err(Error::new(
-                ErrorKind::TableAlreadyExists,
-                ident.name().to_string(),
-            ));
+        if swaps.iter().any(|swap| swap.claim.is_some()) {
+            // First, before any row lock, for the same reason.
+            lock(&mut tx, LOCATION_LOCK).await?;
+        }
+        for swap in &swaps {
+            Self::apply_swap(&mut tx, kind, swap).await?;
         }
 
-        sqlx::query(
-            "INSERT INTO rustberg_tables (namespace, name, metadata_location, labels)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(&namespace_key)
+        match tx.commit().await {
+            Ok(()) => Ok(()),
+            // An answer from the server is a rollback; no answer is no answer.
+            Err(e) if e.as_database_error().is_some() => Err(SwapError::Refused(sql_err(e))),
+            Err(e) => Err(SwapError::Unknown(sql_err(e))),
+        }
+    }
+
+    async fn location_taken(&self, owner: &TableIdent, location: &str) -> Result<bool> {
+        Self::overlaps(&self.pool, owner, location).await
+    }
+
+    async fn rename(&self, kind: Kind, src: &TableIdent, dest: &TableIdent) -> Result<()> {
+        let (src_ns, dest_ns) = (
+            Self::namespace_key(src.namespace()),
+            Self::namespace_key(dest.namespace()),
+        );
+        let mut tx = self.pool.begin().await.map_err(sql_err)?;
+        // The collision check, for tables and views alike, and through its
+        // foreign key the check that the destination namespace exists.
+        Self::claim_name(&mut tx, dest).await?;
+
+        // The files stay where they are, and so does the claim on them.
+        for relation in [relation(kind), "rustberg_locations"] {
+            let moved = sqlx::query(&format!(
+                "UPDATE {relation} SET namespace = $3, name = $4
+                 WHERE namespace = $1 AND name = $2"
+            ))
+            .bind(&src_ns)
+            .bind(src.name())
+            .bind(&dest_ns)
+            .bind(dest.name())
+            .execute(&mut *tx)
+            .await
+            .map_err(sql_err)?;
+            if moved.rows_affected() == 0 {
+                return Err(not_found(kind, src));
+            }
+        }
+
+        // Last: releasing the old name cascades to whatever still holds it.
+        sqlx::query("DELETE FROM rustberg_object_names WHERE namespace = $1 AND name = $2")
+            .bind(&src_ns)
+            .bind(src.name())
+            .execute(&mut *tx)
+            .await
+            .map_err(sql_err)?;
+        tx.commit().await.map_err(sql_err)
+    }
+
+    /// Releasing the name cascades to the row and its locations. Guarded on the
+    /// relation, so dropping a table against a *view* of that name reports the
+    /// table missing rather than deleting the view.
+    async fn remove(&self, kind: Kind, ident: &TableIdent, expected: Option<&str>) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(sql_err)?;
+        // Locked before it is compared: a commit moves the pointer in this row.
+        let current: Option<(String,)> = sqlx::query_as(&format!(
+            "SELECT metadata_location FROM {} WHERE namespace = $1 AND name = $2 FOR UPDATE",
+            relation(kind)
+        ))
+        .bind(Self::namespace_key(ident.namespace()))
         .bind(ident.name())
-        .bind(&metadata_location)
-        .bind(sqlx::types::Json(&labels))
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(sql_err)?;
+        let Some((current,)) = current else {
+            return Err(not_found(kind, ident));
+        };
+        if expected.is_some_and(|expected| expected != current) {
+            return Err(lost_race(ident));
+        }
 
-        tx.commit().await.map_err(sql_err)?;
-
-        Table::builder()
-            .runtime(self.runtime.clone())
-            .identifier(ident)
-            .metadata(metadata)
-            .metadata_location(metadata_location)
-            .file_io(self.file_io.clone())
-            .build()
+        sqlx::query("DELETE FROM rustberg_object_names WHERE namespace = $1 AND name = $2")
+            .bind(Self::namespace_key(ident.namespace()))
+            .bind(ident.name())
+            .execute(&mut *tx)
+            .await
+            .map_err(sql_err)?;
+        tx.commit().await.map_err(sql_err)
     }
 
-    async fn stage_create_table(
-        &self,
-        namespace: &NamespaceIdent,
-        creation: TableCreation,
-    ) -> Result<Table> {
-        if !self.namespace_exists(namespace).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                namespace.join(".").to_string(),
-            ));
-        }
+    async fn staged(&self, ident: &TableIdent) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT metadata_location FROM rustberg_staged_tables
+             WHERE namespace = $1 AND name = $2",
+        )
+        .bind(Self::namespace_key(ident.namespace()))
+        .bind(ident.name())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql_err)
+    }
 
-        let ident = TableIdent::new(namespace.clone(), creation.name.clone());
-
-        // A name already taken by a real table cannot be staged onto: the
-        // eventual commit asserts the table does not exist and would fail, so
-        // failing now says the same thing while the client can still act on it.
-        if self.table_pointer(&ident).await?.is_some() {
-            return Err(Error::new(
-                ErrorKind::TableAlreadyExists,
-                ident.name().to_string(),
-            ));
-        }
-
-        let location = creation
-            .location
-            .clone()
-            .unwrap_or_else(|| self.table_location(&ident));
-        let creation = TableCreation {
-            location: Some(location.clone()),
-            ..creation
-        };
-
-        let metadata = TableMetadataBuilder::from_table_creation(creation)?
-            .build()?
-            .metadata;
-
-        let metadata_location = super::metadata_file::first_table(&metadata)?;
-        metadata.write_to(&self.file_io, &metadata_location).await?;
-        let metadata_location = metadata_location.to_string();
-
-        // Overwrites any earlier staging of the same name. Staging reserves
-        // nothing, so a client that stages twice simply gets the later one;
-        // refusing would strand a client that retried after a timeout.
+    /// Overwrites an earlier staging of the name: staging reserves nothing, and
+    /// refusing would strand a client that retried after a timeout.
+    async fn stage(&self, ident: &TableIdent, metadata_location: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO rustberg_staged_tables (namespace, name, metadata_location)
              VALUES ($1, $2, $3)
-             ON CONFLICT (namespace, name) DO UPDATE SET metadata_location = EXCLUDED.metadata_location",
+             ON CONFLICT (namespace, name)
+             DO UPDATE SET metadata_location = EXCLUDED.metadata_location",
         )
-        .bind(Self::namespace_key(namespace))
+        .bind(Self::namespace_key(ident.namespace()))
         .bind(ident.name())
-        .bind(&metadata_location)
+        .bind(metadata_location)
         .execute(&self.pool)
         .await
-        .map_err(|e| Self::missing_namespace_or(e, namespace))?;
-
-        self.build_table(&ident, &metadata_location).await
+        .map_err(|e| {
+            if is_foreign_key_violation(&e) {
+                namespace_not_found(ident.namespace())
+            } else {
+                sql_err(e)
+            }
+        })?;
+        Ok(())
     }
 
-    async fn metadata_pointer(&self, table: &TableIdent) -> Result<Option<String>> {
-        self.table_pointer(table).await
-    }
-
-    async fn table_governance(&self, table: &TableIdent) -> Result<Governance> {
+    async fn governance(&self, table: &TableIdent) -> Result<Governance> {
         let row: Option<(sqlx::types::Json<Labels>, sqlx::types::Json<Vec<Grant>>)> =
             sqlx::query_as(
                 "SELECT labels, grants FROM rustberg_tables WHERE namespace = $1 AND name = $2",
@@ -1090,7 +991,7 @@ impl CatalogStore for PostgresCatalog {
             .unwrap_or_default())
     }
 
-    async fn update_governance(
+    async fn edit_governance(
         &self,
         table: &TableIdent,
         edit: GovernanceEdit,
@@ -1131,7 +1032,7 @@ impl CatalogStore for PostgresCatalog {
         Ok(governance)
     }
 
-    async fn governed_tables(&self) -> Result<Vec<(TableIdent, Governance)>> {
+    async fn all_governed(&self) -> Result<Vec<(TableIdent, Governance)>> {
         let rows: Vec<(
             String,
             String,
@@ -1158,696 +1059,16 @@ impl CatalogStore for PostgresCatalog {
             .collect())
     }
 
-    async fn load_table(&self, table: &TableIdent) -> Result<Table> {
-        let location = self
-            .table_pointer(table)
-            .await?
-            .ok_or_else(|| Error::new(ErrorKind::TableNotFound, format!("{table}")))?;
-
-        self.build_table(table, &location).await
-    }
-
-    async fn drop_table(&self, table: &TableIdent) -> Result<()> {
-        // Releasing the name cascades to the row that holds it. Guarded on
-        // `rustberg_tables` so `dropTable` against a *view* of the same name
-        // reports the table missing rather than deleting the view.
-        if !self.release_if_held_by(table, "rustberg_tables").await? {
-            return Err(Error::new(ErrorKind::TableNotFound, format!("{table}")));
-        }
-
-        Ok(())
-    }
-
-    async fn table_exists(&self, table: &TableIdent) -> Result<bool> {
-        Ok(self.table_pointer(table).await?.is_some())
-    }
-
-    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(sql_err)?;
-
-        let dest_namespace = Self::namespace_key(dest.namespace());
-        let target_namespace_exists =
-            sqlx::query("SELECT 1 AS present FROM rustberg_namespaces WHERE name = $1")
-                .bind(&dest_namespace)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(sql_err)?;
-
-        if target_namespace_exists.is_none() {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                dest.namespace().join(".").to_string(),
-            ));
-        }
-
-        // Claiming the destination name is the collision check, and it covers a
-        // view of that name as well as a table — which is what the spec's
-        // "already exists as a table or view" asks for.
-        if !Self::claim_name(&mut tx, dest.namespace(), &dest_namespace, dest.name()).await? {
-            return Err(Error::new(ErrorKind::TableAlreadyExists, format!("{dest}")));
-        }
-
-        let renamed = sqlx::query(
-            "UPDATE rustberg_tables SET namespace = $3, name = $4
-             WHERE namespace = $1 AND name = $2",
-        )
-        .bind(Self::namespace_key(src.namespace()))
-        .bind(src.name())
-        .bind(&dest_namespace)
-        .bind(dest.name())
-        .execute(&mut *tx)
-        .await
-        .map_err(sql_err)?;
-
-        if renamed.rows_affected() == 0 {
-            // The destination claim succeeded, so the only way to be here is a
-            // source that is not a table — absent, or a view of that name. The
-            // rollback below gives the claim back.
-            return Err(Error::new(ErrorKind::TableNotFound, format!("{src}")));
-        }
-
-        // The row moved, so the old name holds nothing. Released last, because
-        // the cascade would take the row with it were it released first.
-        Self::release_name(&mut tx, &Self::namespace_key(src.namespace()), src.name()).await?;
-
-        tx.commit().await.map_err(sql_err)?;
-        Ok(())
-    }
-
-    async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table> {
-        // Answered early so the caller is not charged for reading and confining
-        // a metadata document that was never going to be adopted. It is not the
-        // enforcement — the foreign key on the insert is, and it is what closes
-        // the window this check leaves open.
-        if !self.namespace_exists(table.namespace()).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                table.namespace().join(".").to_string(),
-            ));
-        }
-
-        // Read and confine before the insert, never after it. The location the
-        // metadata *declares* is what a vended credential is scoped to, and this
-        // is the one read that is safe to check: the one being adopted.
-        let metadata = self.read_metadata(&metadata_location).await?;
-        self.declared_bound(table.namespace().as_ref(), table.name())
-            .ensure_iceberg(metadata.location())?;
-
-        let namespace_key = Self::namespace_key(table.namespace());
-        let mut tx = self.pool.begin().await.map_err(sql_err)?;
-
-        let claimed =
-            Self::claim_name(&mut tx, table.namespace(), &namespace_key, table.name()).await?;
-        if claimed {
-            sqlx::query(
-                "INSERT INTO rustberg_tables (namespace, name, metadata_location)
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(&namespace_key)
-            .bind(table.name())
-            .bind(&metadata_location)
-            .execute(&mut *tx)
+    async fn probe(&self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
             .await
             .map_err(sql_err)?;
-            tx.commit().await.map_err(sql_err)?;
-        }
-
-        if !claimed {
-            return Err(Error::new(
-                ErrorKind::TableAlreadyExists,
-                format!("{table}"),
-            ));
-        }
-
-        self.build_table(table, &metadata_location).await
-    }
-
-    async fn purge_table(&self, table: &TableIdent) -> Result<()> {
-        let loaded = self.load_table(table).await?;
-        self.drop_table(table).await?;
-
-        // Data deletion after the registry entry is gone: if this fails the
-        // table is still dropped, and what remains is unreferenced files rather
-        // than a live table missing its data.
-        //
-        // Confined to the storage the table owns. See `catalog::purge` for why a
-        // catalog cannot use `iceberg::drop_table_data`: it deletes with the
-        // *server's* role, from paths a caller wrote.
-        crate::catalog::purge::purge_table_data(&loaded).await
-    }
-
-    async fn commit_table(
-        &self,
-        table_ident: &TableIdent,
-        requirements: Vec<TableRequirement>,
-        updates: Vec<TableUpdate>,
-    ) -> Result<Table> {
-        self.commit_tables_atomic(vec![(table_ident.clone(), requirements, updates)])
-            .await?
-            .pop()
-            .ok_or_else(|| Error::new(ErrorKind::Unexpected, "Commit produced no table"))
-    }
-
-    /// Commits several tables so that either all advance or none do.
-    ///
-    /// Three phases, matching the redb backend: validate requirements and write
-    /// the new metadata files outside any transaction, then swap every pointer
-    /// inside one SQL transaction, each swap conditional on the location it read.
-    /// A swap that matches nothing means another writer moved that pointer
-    /// first — the transaction rolls back and the whole commit retries, so no
-    /// caller ever observes a half-applied transaction.
-    async fn commit_tables_atomic(
-        &self,
-        table_changes: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-    ) -> Result<Vec<Table>> {
-        if table_changes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        for attempt in 0..COMMIT_MAX_RETRIES {
-            // Phase 1 & 2 — validate and write metadata, outside the transaction.
-            let mut staged = Vec::with_capacity(table_changes.len());
-            for (ident, requirements, updates) in &table_changes {
-                staged.push(self.stage_commit(ident, requirements, updates).await?);
-            }
-
-            // Row locks are taken in a globally consistent order, not the order
-            // the client happened to list the tables in. Two transactions that
-            // touch {A, B} and {B, A} would otherwise each hold one row and wait
-            // for the other, and Postgres would break the tie by aborting one
-            // with a deadlock error — a failure caused purely by argument order.
-            //
-            // Sorting only the *locking* order keeps results in request order,
-            // which is what the trait promises.
-            let mut lock_order: Vec<usize> = (0..staged.len()).collect();
-            lock_order.sort_by_key(|&i| {
-                (
-                    Self::namespace_key(staged[i].ident.namespace()),
-                    staged[i].ident.name().to_string(),
-                )
-            });
-
-            // Phase 3 — swap every pointer in one transaction.
-            let mut tx = self.pool.begin().await.map_err(sql_err)?;
-            let mut conflict = false;
-            // A name another table or a view holds is not a race to retry:
-            // re-reading cannot free it.
-            let mut taken: Option<TableIdent> = None;
-
-            for entry in lock_order.iter().map(|&i| &staged[i]) {
-                // A namespace dropped between staging and commit is caught by
-                // the foreign key on the insert below, not by a check here: a
-                // `SELECT` proving it still exists is stale the moment it
-                // returns, and what falls through that window is a table inside
-                // a namespace that is gone.
-                let swapped = if entry.creating {
-                    // Promoting a staged table. Staging claims no name — a
-                    // client that never committed has no hold on one — so the
-                    // claim happens here, and it is the assertion that the name
-                    // is free: two clients may stage the same name concurrently,
-                    // and a view may have taken it in between. The loser must be
-                    // told rather than silently overwrite the winner.
-                    let namespace_key = Self::namespace_key(entry.ident.namespace());
-                    if !Self::claim_name(
-                        &mut tx,
-                        entry.ident.namespace(),
-                        &namespace_key,
-                        entry.ident.name(),
-                    )
-                    .await?
-                    {
-                        taken = Some(entry.ident.clone());
-                        break;
-                    }
-
-                    sqlx::query(
-                        "INSERT INTO rustberg_tables (namespace, name, metadata_location)
-                         VALUES ($1, $2, $3)",
-                    )
-                    .bind(&namespace_key)
-                    .bind(entry.ident.name())
-                    .bind(&entry.new_location)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        if is_foreign_key_violation(&e) {
-                            Error::new(
-                                ErrorKind::NamespaceNotFound,
-                                format!(
-                                    "Namespace {} was dropped while {} was staged",
-                                    entry.ident.namespace().join("."),
-                                    entry.ident
-                                ),
-                            )
-                        } else {
-                            sql_err(e)
-                        }
-                    })?
-                } else {
-                    sqlx::query(
-                        "UPDATE rustberg_tables
-                         SET previous_metadata_location = metadata_location,
-                             metadata_location = $4
-                         WHERE namespace = $1 AND name = $2 AND metadata_location = $3",
-                    )
-                    .bind(Self::namespace_key(entry.ident.namespace()))
-                    .bind(entry.ident.name())
-                    .bind(&entry.current_location)
-                    .bind(&entry.new_location)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(sql_err)?
-                };
-
-                if swapped.rows_affected() == 0 {
-                    conflict = true;
-                    break;
-                }
-
-                // The staging note has served its purpose. Removed inside the
-                // same transaction, so a table is never both staged and real.
-                if entry.creating {
-                    sqlx::query(
-                        "DELETE FROM rustberg_staged_tables WHERE namespace = $1 AND name = $2",
-                    )
-                    .bind(Self::namespace_key(entry.ident.namespace()))
-                    .bind(entry.ident.name())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(sql_err)?;
-                }
-            }
-
-            if let Some(ident) = taken {
-                tx.rollback().await.map_err(sql_err)?;
-                self.discard_written_metadata(&staged).await;
-                return Err(Error::new(
-                    ErrorKind::TableAlreadyExists,
-                    format!("{ident} was created while this staged commit was in flight"),
-                ));
-            }
-
-            if conflict {
-                tx.rollback().await.map_err(sql_err)?;
-
-                // This attempt wrote a metadata file per table and then lost its
-                // swap, so nothing points at any of them. Deleting them here is
-                // what keeps a contended table from accumulating one abandoned
-                // file per lost race — `FileIO` cannot enumerate a directory, so
-                // this is the only moment their paths are known.
-                self.discard_written_metadata(&staged).await;
-
-                tokio::time::sleep(Self::commit_backoff(attempt)).await;
-                continue;
-            }
-
-            tx.commit().await.map_err(sql_err)?;
-
-            let mut committed = Vec::with_capacity(staged.len());
-            for entry in &staged {
-                committed.push(self.build_table(&entry.ident, &entry.new_location).await?);
-            }
-            return Ok(committed);
-        }
-
-        Err(Error::new(
-            ErrorKind::CatalogCommitConflicts,
-            format!("Commit failed after {COMMIT_MAX_RETRIES} attempts due to concurrent updates"),
-        ))
-    }
-
-    async fn warehouse_for(&self, _namespace: &NamespaceIdent) -> Option<String> {
-        Some(self.warehouse_location.clone())
-    }
-
-    /// `<warehouse>/<levels…>`, the same formula this backend uses to *assign* a
-    /// location — read from `crate::location` so the side that checks one and
-    /// the side that assigns one cannot drift apart.
-    fn namespace_prefix_for(&self, namespace: &NamespaceIdent) -> Option<String> {
-        Some(crate::location::namespace_prefix(
-            &self.warehouse_location,
-            namespace.as_ref(),
-        ))
-    }
-
-    /// A native registry does everything the protocol defines. A deployment
-    /// that wants one of these subtracted says so on the *mount*, which is
-    /// where `read_only` lives — the store itself has no opinion.
-    fn capabilities_for(
-        &self,
-        _namespace: Option<&NamespaceIdent>,
-    ) -> crate::catalog::Capabilities {
-        crate::catalog::Capabilities::full()
-    }
-
-    async fn storage_health_check(&self) -> Result<StorageHealthStatus> {
-        let started = Instant::now();
-
-        match sqlx::query("SELECT 1 AS ok").fetch_one(&self.pool).await {
-            Ok(_) => Ok(StorageHealthStatus::healthy(
-                "postgres",
-                started.elapsed().as_millis() as u64,
-            )),
-            Err(e) => Ok(StorageHealthStatus::unhealthy(
-                "postgres",
-                format!("Catalog query failed: {e}"),
-            )),
-        }
-    }
-
-    // ── Views ───────────────────────────────────────────────────────────
-
-    async fn list_views(
-        &self,
-        namespace: &NamespaceIdent,
-        page: &PageRequest,
-    ) -> Result<Page<TableIdent>> {
-        if !self.namespace_exists(namespace).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                namespace.join(".").to_string(),
-            ));
-        }
-
-        // Keyset pagination: resume from the last name rather than OFFSET, so
-        // page N costs the same as page 1 and a concurrent insert cannot shift
-        // rows across a page boundary.
-        let rows = sqlx::query(
-            "SELECT name FROM rustberg_views \
-             WHERE namespace = $1 AND ($2::text IS NULL OR name > $2) \
-             ORDER BY name LIMIT $3",
-        )
-        .bind(Self::namespace_key(namespace))
-        .bind(page.after.as_deref())
-        .bind(page.probe_limit() as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(sql_err)?;
-
-        let entries = rows
-            .into_iter()
-            .map(|r| {
-                let name: String = r.get("name");
-                Entry {
-                    item: TableIdent::new(namespace.clone(), name.clone()),
-                    cursor: name,
-                }
-            })
-            .collect();
-
-        Ok(Page::from_probe(entries, page))
-    }
-
-    async fn view_exists(&self, view: &TableIdent) -> Result<bool> {
-        Ok(self.view_pointer(view).await?.is_some())
-    }
-
-    async fn load_view(&self, view: &TableIdent) -> Result<(String, ViewMetadata)> {
-        let location = self
-            .view_pointer(view)
-            .await?
-            .ok_or_else(|| Error::new(ErrorKind::TableNotFound, format!("{view}")))?;
-
-        let metadata = self.read_view_metadata(&location).await?;
-        Ok((location, metadata))
-    }
-
-    async fn register_view(
-        &self,
-        view: &TableIdent,
-        metadata_location: String,
-    ) -> Result<(String, ViewMetadata)> {
-        if !self.namespace_exists(view.namespace()).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                view.namespace().join(".").to_string(),
-            ));
-        }
-
-        // Read, never rewrite: registration adopts the caller's metadata, and
-        // writing a fresh file would discard the version history being adopted.
-        let metadata = self.read_view_metadata(&metadata_location).await?;
-        self.declared_bound(view.namespace().as_ref(), view.name())
-            .ensure_iceberg(metadata.location())?;
-
-        let namespace_key = Self::namespace_key(view.namespace());
-        let mut tx = self.pool.begin().await.map_err(sql_err)?;
-
-        if !Self::claim_name(&mut tx, view.namespace(), &namespace_key, view.name()).await? {
-            return Err(Error::new(ErrorKind::TableAlreadyExists, format!("{view}")));
-        }
-
-        sqlx::query(
-            "INSERT INTO rustberg_views (namespace, name, metadata_location)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(&namespace_key)
-        .bind(view.name())
-        .bind(&metadata_location)
-        .execute(&mut *tx)
-        .await
-        .map_err(sql_err)?;
-
-        tx.commit().await.map_err(sql_err)?;
-
-        Ok((metadata_location, metadata))
-    }
-
-    async fn create_view(
-        &self,
-        view: &TableIdent,
-        metadata: ViewMetadata,
-    ) -> Result<(String, ViewMetadata)> {
-        if !self.namespace_exists(view.namespace()).await? {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                view.namespace().join(".").to_string(),
-            ));
-        }
-
-        let location = self.view_metadata_location(view);
-        self.write_view_metadata(&location, &metadata).await?;
-
-        let namespace_key = Self::namespace_key(view.namespace());
-        let mut tx = self.pool.begin().await.map_err(sql_err)?;
-
-        if !Self::claim_name(&mut tx, view.namespace(), &namespace_key, view.name()).await? {
-            return Err(Error::new(ErrorKind::TableAlreadyExists, format!("{view}")));
-        }
-
-        sqlx::query(
-            "INSERT INTO rustberg_views (namespace, name, metadata_location)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(&namespace_key)
-        .bind(view.name())
-        .bind(&location)
-        .execute(&mut *tx)
-        .await
-        .map_err(sql_err)?;
-
-        tx.commit().await.map_err(sql_err)?;
-
-        Ok((location, metadata))
-    }
-
-    async fn update_view(
-        &self,
-        view: &TableIdent,
-        expected_metadata_location: &str,
-        metadata: ViewMetadata,
-    ) -> Result<(String, ViewMetadata)> {
-        let location = self.view_metadata_location(view);
-        self.write_view_metadata(&location, &metadata).await?;
-
-        // Conditional on the pointer the caller read. An unconditional `UPDATE`
-        // here is a lost update, not a swap: two commits both write their own
-        // metadata file — the names carry UUIDs, so neither corrupts the other —
-        // and then the second `UPDATE` silently replaces the first's pointer.
-        // Both callers are told they succeeded and one of them did not. See
-        // `CatalogStore::update_view`.
-        //
-        // One statement, so there is no window: Postgres takes a row lock for
-        // the `UPDATE` and re-evaluates the predicate against the committed row.
-        let updated = sqlx::query(
-            "UPDATE rustberg_views SET metadata_location = $3 \
-             WHERE namespace = $1 AND name = $2 AND metadata_location = $4",
-        )
-        .bind(Self::namespace_key(view.namespace()))
-        .bind(view.name())
-        .bind(&location)
-        .bind(expected_metadata_location)
-        .execute(&self.pool)
-        .await
-        .map_err(sql_err)?;
-
-        if updated.rows_affected() == 0 {
-            // Nothing matched, and the two reasons need different answers: the
-            // view is gone (`404`) or somebody else committed first (`409`, and
-            // the client refreshes and retries). Asked afterwards rather than
-            // before, so the ordinary path is one statement.
-            let exists: Option<String> = sqlx::query_scalar(
-                "SELECT metadata_location FROM rustberg_views WHERE namespace = $1 AND name = $2",
-            )
-            .bind(Self::namespace_key(view.namespace()))
-            .bind(view.name())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(sql_err)?;
-
-            return Err(match exists {
-                Some(_) => Error::new(
-                    ErrorKind::CatalogCommitConflicts,
-                    "View was modified concurrently",
-                ),
-                None => Error::new(ErrorKind::TableNotFound, format!("{view}")),
-            });
-        }
-
-        Ok((location, metadata))
-    }
-
-    async fn drop_view(&self, view: &TableIdent) -> Result<()> {
-        if !self.release_if_held_by(view, "rustberg_views").await? {
-            return Err(Error::new(ErrorKind::TableNotFound, format!("{view}")));
-        }
-
         Ok(())
     }
 
-    async fn rename_view(&self, src: &TableIdent, dest: &TableIdent) -> Result<()> {
-        if src == dest {
-            return Ok(());
-        }
-
-        let mut tx = self.pool.begin().await.map_err(sql_err)?;
-
-        let dest_namespace = Self::namespace_key(dest.namespace());
-        let target_namespace_exists =
-            sqlx::query("SELECT 1 AS present FROM rustberg_namespaces WHERE name = $1")
-                .bind(&dest_namespace)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(sql_err)?;
-
-        if target_namespace_exists.is_none() {
-            return Err(Error::new(
-                ErrorKind::NamespaceNotFound,
-                format!(
-                    "Destination namespace not found: {}",
-                    dest.namespace().join(".")
-                ),
-            ));
-        }
-
-        // Claiming the destination name is the collision check, and it covers a
-        // *table* of that name as well as a view — the spec's "already exists as
-        // a table or view", from the other side.
-        if !Self::claim_name(&mut tx, dest.namespace(), &dest_namespace, dest.name()).await? {
-            return Err(Error::new(
-                ErrorKind::TableAlreadyExists,
-                format!("Destination view already exists: {dest}"),
-            ));
-        }
-
-        let renamed = sqlx::query(
-            "UPDATE rustberg_views SET namespace = $3, name = $4
-             WHERE namespace = $1 AND name = $2",
-        )
-        .bind(Self::namespace_key(src.namespace()))
-        .bind(src.name())
-        .bind(&dest_namespace)
-        .bind(dest.name())
-        .execute(&mut *tx)
-        .await
-        .map_err(sql_err)?;
-
-        if renamed.rows_affected() == 0 {
-            // The destination claim succeeded, so the only way to be here is a
-            // source that is not a view — absent, or a table of that name. The
-            // rollback below gives the claim back.
-            return Err(Error::new(
-                ErrorKind::TableNotFound,
-                format!("Source view not found: {src}"),
-            ));
-        }
-
-        // The row moved, so the old name holds nothing. Released last, because
-        // the cascade would take the row with it were it released first.
-        Self::release_name(&mut tx, &Self::namespace_key(src.namespace()), src.name()).await?;
-
-        tx.commit().await.map_err(sql_err)?;
-        Ok(())
-    }
-}
-
-impl PostgresCatalog {
-    /// Deletes metadata files written by a commit attempt that did not land.
-    ///
-    /// Best-effort: the commit has already failed and the caller's error should
-    /// be the commit's, not a cleanup failure. A file that cannot be deleted
-    /// becomes a genuine orphan and is logged as one.
-    async fn discard_written_metadata(&self, attempted: &[StagedCommit]) {
-        for entry in attempted {
-            if let Err(e) = self.file_io.delete(&entry.new_location).await {
-                tracing::warn!(
-                    location = %entry.new_location,
-                    error = %e,
-                    "Could not delete the metadata file of a commit that did not land"
-                );
-            }
-        }
-    }
-
-    async fn staged_pointer(&self, table: &TableIdent) -> Result<Option<String>> {
-        let row = sqlx::query(
-            "SELECT metadata_location FROM rustberg_staged_tables
-             WHERE namespace = $1 AND name = $2",
-        )
-        .bind(Self::namespace_key(table.namespace()))
-        .bind(table.name())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(sql_err)?;
-
-        Ok(row.map(|r| r.get::<String, _>("metadata_location")))
-    }
-
-    async fn view_pointer(&self, view: &TableIdent) -> Result<Option<String>> {
-        let row = sqlx::query(
-            "SELECT metadata_location FROM rustberg_views WHERE namespace = $1 AND name = $2",
-        )
-        .bind(Self::namespace_key(view.namespace()))
-        .bind(view.name())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(sql_err)?;
-
-        Ok(row.map(|r| r.get::<String, _>("metadata_location")))
-    }
-
-    /// A fresh, uniquely named metadata file for every view write.
-    ///
-    /// Never overwritten, so a write that is later abandoned leaves an
-    /// unreferenced file rather than corrupting a live one.
-    fn view_metadata_location(&self, view: &TableIdent) -> String {
-        format!(
-            "{}/{}/{}/metadata/{}.metadata.json",
-            self.warehouse_location,
-            view.namespace().as_ref().join("/"),
-            view.name(),
-            uuid::Uuid::new_v4()
-        )
-    }
-
-    async fn write_view_metadata(&self, location: &str, metadata: &ViewMetadata) -> Result<()> {
-        let json = serde_json::to_vec(metadata).map_err(json_err)?;
-        self.file_io.new_output(location)?.write(json.into()).await
-    }
-
-    async fn read_view_metadata(&self, location: &str) -> Result<ViewMetadata> {
-        let bytes = self.file_io.new_input(location)?.read().await?;
-        serde_json::from_slice(&bytes).map_err(json_err)
+    async fn release(&self) {
+        self.pool.close().await;
     }
 }
 
@@ -1877,13 +1098,37 @@ fn is_foreign_key_violation(e: &sqlx::Error) -> bool {
 }
 
 fn sql_err(e: sqlx::Error) -> Error {
-    let kind = match e.as_database_error().and_then(|db| db.code()) {
-        Some(code) if RETRYABLE_SQLSTATES.contains(&code.as_ref()) => {
-            ErrorKind::CatalogCommitConflicts
-        }
-        _ => ErrorKind::Unexpected,
+    if matches!(e, sqlx::Error::PoolClosed) {
+        return super::CatalogClosed::error();
+    }
+    let lost_a_race = e
+        .as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| RETRYABLE_SQLSTATES.contains(&code.as_ref()));
+    let kind = if lost_a_race {
+        ErrorKind::CatalogCommitConflicts
+    } else {
+        ErrorKind::Unexpected
     };
-    Error::new(kind, format!("Postgres catalog error: {e}"))
+    Error::new(kind, format!("Postgres catalog error: {e}")).with_retryable(lost_a_race)
+}
+
+/// Holds `key` until the transaction ends.
+async fn lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, key: i64) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut **tx)
+        .await
+        .map_err(sql_err)?;
+    Ok(())
+}
+
+/// The relation that holds one kind of entry.
+fn relation(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Table => "rustberg_tables",
+        Kind::View => "rustberg_views",
+    }
 }
 
 fn json_err(e: serde_json::Error) -> Error {
@@ -2012,67 +1257,89 @@ fn policy_revision_from_row(row: &PgRow) -> crate::auth::policy_store::PolicyRev
 /// sweeper would be one more moving part for a few hundred rows.
 #[async_trait]
 impl crate::catalog::v1::idempotency::SharedIdempotencyStore for PostgresCatalog {
-    async fn get(
+    async fn claim(
         &self,
         key: &str,
-    ) -> std::result::Result<Option<crate::catalog::v1::idempotency::CachedResponse>, String> {
+        fingerprint: &[u8; 32],
+        lease: std::time::Duration,
+    ) -> std::result::Result<Claim, String> {
         let now = crate::auth::policy_store::now_ms() as i64;
+        let until = now.saturating_add(lease.as_millis() as i64);
 
-        let row = sqlx::query(
-            "SELECT status, content_type, body FROM rustberg_idempotency
-             WHERE key = $1 AND expires_at_ms > $2",
+        // One statement decides it: the key is free, or was left to expire.
+        let held = sqlx::query(
+            "INSERT INTO rustberg_idempotency AS held (key, fingerprint, expires_at_ms)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO UPDATE
+                 SET fingerprint = EXCLUDED.fingerprint, status = NULL, body = NULL,
+                     expires_at_ms = EXCLUDED.expires_at_ms
+                 WHERE held.expires_at_ms <= $4",
         )
         .bind(key)
+        .bind(fingerprint.as_slice())
+        .bind(until)
         .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if held.rows_affected() == 1 {
+            return Ok(Claim::Held(until));
+        }
+
+        let row: Option<(Vec<u8>, Option<i32>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT fingerprint, status, body FROM rustberg_idempotency WHERE key = $1",
+        )
+        .bind(key)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
 
-        let Some(row) = row else { return Ok(None) };
-
-        let status: i32 = row.try_get("status").map_err(|e| e.to_string())?;
-        let content_type: Option<String> =
-            row.try_get("content_type").map_err(|e| e.to_string())?;
-        let body: Vec<u8> = row.try_get("body").map_err(|e| e.to_string())?;
-
-        let status = axum::http::StatusCode::from_u16(status as u16)
-            .map_err(|_| format!("recorded status {status} is not a status code"))?;
-
-        Ok(Some(crate::catalog::v1::idempotency::CachedResponse::new(
-            status,
-            axum::body::Bytes::from(body),
-            content_type,
-        )))
+        Ok(match row {
+            Some((found, _, _)) if found != fingerprint => Claim::Mismatch,
+            Some((_, Some(status), Some(body))) => Claim::Settled(Receipt {
+                status: axum::http::StatusCode::from_u16(status as u16)
+                    .map_err(|_| format!("recorded status {status} is not a status code"))?,
+                body: body.into(),
+            }),
+            // Running, or freed since the first statement: ask again.
+            _ => Claim::Running,
+        })
     }
 
-    async fn put(
+    async fn finish(
         &self,
         key: &str,
-        response: &crate::catalog::v1::idempotency::CachedResponse,
+        lease: i64,
+        receipt: Option<&Receipt>,
         ttl: std::time::Duration,
     ) -> std::result::Result<(), String> {
         let now = crate::auth::policy_store::now_ms() as i64;
-        let expires_at = now.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
 
-        sqlx::query(
-            "INSERT INTO rustberg_idempotency (key, status, content_type, body, expires_at_ms)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (key) DO NOTHING",
-        )
-        .bind(key)
-        .bind(i32::from(response.status.as_u16()))
-        .bind(response.content_type.as_deref())
-        .bind(response.body.as_ref())
-        .bind(expires_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        // `expires_at_ms = lease` holds only while the claim is this attempt's.
+        let query = match receipt {
+            Some(receipt) => sqlx::query(
+                "UPDATE rustberg_idempotency SET status = $3, body = $4, expires_at_ms = $5
+                 WHERE key = $1 AND expires_at_ms = $2 AND status IS NULL",
+            )
+            .bind(key)
+            .bind(lease)
+            .bind(i32::from(receipt.status.as_u16()))
+            .bind(receipt.body.as_ref())
+            .bind(now.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64)),
+            None => sqlx::query(
+                "DELETE FROM rustberg_idempotency
+                 WHERE key = $1 AND expires_at_ms = $2 AND status IS NULL",
+            )
+            .bind(key)
+            .bind(lease),
+        };
+        query.execute(&self.pool).await.map_err(|e| e.to_string())?;
 
         let _ = sqlx::query(
             "DELETE FROM rustberg_idempotency
              WHERE key IN (
                  SELECT key FROM rustberg_idempotency WHERE expires_at_ms <= $1 LIMIT 100
-             )",
+             ) AND expires_at_ms <= $1",
         )
         .bind(now)
         .execute(&self.pool)

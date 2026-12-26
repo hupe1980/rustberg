@@ -48,8 +48,8 @@ pub use jwt_authn::{JwtAuthenticator, JwtConfig};
 
 // Re-export authorization
 pub use authz::{
-    Action, AllowAllAuthorizer, Authorizer, AuthzContext, AuthzDecision, AuthzOutcome,
-    DenyAllAuthorizer, Mask, Obligations, RequestContext, Resource, ResourceType,
+    Action, AllowAllAuthorizer, Authorizer, AuthzContext, AuthzDecision, AuthzOutcome, Mask,
+    Obligations, RequestContext, Resource, ResourceType,
 };
 
 // Re-export audit logging
@@ -71,7 +71,7 @@ pub use principal::{AuthMethod, Principal, PrincipalBuilder, PrincipalType};
 
 // Re-export rate limiting
 pub use rate_limit::{
-    LimitType, RateLimitConfig, RateLimitConfigBuilder, RateLimitErrorBody, RateLimitErrorResponse,
+    LimitType, Lockout, Quota, RateLimitConfig, RateLimitErrorBody, RateLimitErrorResponse,
     RateLimitExceeded, RateLimitInfo, RateLimiter,
 };
 

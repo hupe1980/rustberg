@@ -1,21 +1,21 @@
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
-    response::Json as AxumJson,
+    http::StatusCode,
+    response::{Json as AxumJson, Response},
 };
-use iceberg::NamespaceIdent;
+use iceberg::{Namespace, NamespaceIdent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use super::extract::{Json, NamespacePath};
+use super::extract::NamespacePath;
 use super::guard::{self, Target};
-use super::idempotency::{CachedResponse, IdempotencyKey};
-use super::ownership::{
-    owner_of, preserve_reserved, reject_if_protected, reject_reserved, set_owner, strip_reserved,
-};
-use super::pagination::{PaginationQuery, collect_page};
+use super::idempotency::{Idempotency, Keyed};
+use super::ownership::{owner_of, reject_if_protected, reject_reserved, set_owner, strip_reserved};
+use super::pagination::{PaginationQuery, collect_listing};
 use crate::app::AppState;
-use crate::auth::{Action, AuthenticatedPrincipal, RequestFacts, Resource};
+use crate::auth::{
+    Action, AuthenticatedPrincipal, Principal, RequestContext, RequestFacts, Resource,
+};
 use crate::error::{AppError, Result};
 use crate::names::{validate_namespace, validate_properties};
 
@@ -45,7 +45,7 @@ pub struct CreateNamespacePayload {
     properties: Option<HashMap<String, String>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct CreateNamespaceResponse {
     namespace: Vec<String>,
     properties: HashMap<String, String>,
@@ -59,11 +59,13 @@ pub struct GetNamespaceResponse {
 
 #[derive(Deserialize)]
 pub struct UpdateNamespacePropertiesPayload {
-    removals: Vec<String>,            // List of properties to remove
+    #[serde(default)]
+    removals: Vec<String>, // List of properties to remove
+    #[serde(default)]
     updates: HashMap<String, String>, // Properties to update
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct UpdateNamespacePropertiesResponse {
     updated: Vec<String>, // List of property keys that were added or updated
     removed: Vec<String>, // List of properties that were removed
@@ -93,9 +95,11 @@ pub async fn list_namespaces(
     // `parent` is a multi-level namespace encoded with the unit separator, the
     // same as in a path segment. Treating the whole value as one level made
     // `?parent=a\u{1F}b` search for a namespace literally named "a\u{1F}b".
+    // The spec has an empty one mean none.
     let maybe_parent = query
         .parent
         .as_deref()
+        .filter(|parent| !parent.is_empty())
         .map(|parent| {
             let parts: Vec<String> = parent
                 .split(crate::names::PART_SEPARATOR)
@@ -140,38 +144,26 @@ pub async fn list_namespaces(
     // Record metric
     state.metrics.catalog_list_namespaces.inc();
 
-    let page = collect_page(
-        PaginationQuery::new(query.page_token, query.page_size).to_request()?,
-        |request| {
-            let state = state.clone();
-            let parent = maybe_parent.clone();
-            async move {
-                state
-                    .catalog
-                    .list_namespaces(parent.as_ref(), &request)
-                    .await
-                    .map_err(AppError::from)
-            }
+    let page = collect_listing(
+        &PaginationQuery::new(query.page_token, query.page_size),
+        |page| {
+            let (state, parent) = (&state, maybe_parent.as_ref());
+            async move { Ok(state.catalog.list_namespaces(parent, &page).await?) }
         },
-        |namespace| {
-            let state = state.clone();
-            let principal = principal.clone();
-            let facts = request.clone();
+        |namespace: Namespace| {
+            let (state, principal, facts) = (&state, &principal, &request);
             async move {
                 // A namespace with no recorded owner is shown to nobody: it
                 // cannot be attributed to a tenant, so no policy can decide it.
-                let Ok(ns) = state.catalog.get_namespace(&namespace).await else {
-                    return (false, namespace);
-                };
-                let Some(owner) = owner_of(ns.properties()).map(str::to_string) else {
+                let Some(owner) = owner_of(namespace.properties()) else {
                     return (false, namespace);
                 };
                 let visible = guard::can_see(
-                    &state,
-                    &principal,
-                    &facts,
-                    &owner,
-                    &namespace,
+                    state,
+                    principal,
+                    facts,
+                    owner,
+                    namespace.name(),
                     Target::Namespace,
                 )
                 .await;
@@ -182,9 +174,49 @@ pub async fn list_namespaces(
     .await?;
 
     Ok(AxumJson(ListNamespaceResponse {
-        namespaces: page.items.iter().map(|ns| ns.as_ref().clone()).collect(),
+        namespaces: page.items.iter().map(|ns| ns.name().to_vec()).collect(),
         next_page_token: page.next_page_token,
     }))
+}
+
+/// Decides whether `namespace` may be created, and answers who will own it.
+///
+/// A top-level namespace starts a tree owned by the caller's tenant. A nested
+/// one joins the tree its parent belongs to, so it is authorized there and
+/// inherits that owner.
+pub(crate) async fn authorize_create(
+    state: &AppState,
+    principal: &Principal,
+    facts: &RequestContext,
+    namespace: &NamespaceIdent,
+) -> Result<String> {
+    match namespace.as_ref().split_last() {
+        Some((_, [])) | None => {
+            let tenant_id = principal.tenant_id().to_string();
+            guard::authorize_new(
+                state,
+                principal,
+                facts,
+                Resource::namespace(&tenant_id, namespace.as_ref().clone()),
+                Action::Create,
+            )
+            .await?;
+            Ok(tenant_id)
+        }
+        Some((_, parent)) => {
+            let parent = NamespaceIdent::from_vec(parent.to_vec())?;
+            Ok(guard::authorize(
+                state,
+                principal,
+                facts,
+                &parent,
+                Target::Namespace,
+                Action::Create,
+            )
+            .await?
+            .owner)
+        }
+    }
 }
 
 /// Creates a namespace, stamped with the tenant that owns the subtree it joins.
@@ -213,12 +245,8 @@ pub async fn create_namespace(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
-    headers: HeaderMap,
-    Json(payload): Json<CreateNamespacePayload>,
-) -> Result<axum::response::Response> {
-    use axum::http::header::CONTENT_TYPE;
-    use axum::response::IntoResponse;
-
+    Keyed(payload, idempotency): Keyed<CreateNamespacePayload>,
+) -> Result<Response> {
     // Validate input
     validate_namespace(&payload.namespace)?;
     if let Some(ref props) = payload.properties {
@@ -228,88 +256,35 @@ pub async fn create_namespace(
         reject_reserved(props.keys())?;
     }
 
-    // Check for idempotency key
-    let idempotency_key =
-        IdempotencyKey::from_headers(&headers, "POST", "/v1/namespaces", &principal);
-
-    // Whose tree is this? A root namespace starts one; a nested namespace joins
-    // the one its parent already belongs to. See the doc comment above for why
-    // the difference is a security boundary rather than a formality.
-    let tenant_id = match payload.namespace.split_last() {
-        Some((_, [])) | None => {
-            let tenant_id = principal.tenant_id().to_string();
-            guard::authorize_new(
-                &state,
-                &principal,
-                &request,
-                Resource::namespace(&tenant_id, payload.namespace.clone()),
-                Action::Create,
-            )
-            .await?;
-            tenant_id
-        }
-        Some((_, parent)) => {
-            let parent = NamespaceIdent::from_vec(parent.to_vec())?;
-            guard::authorize(
-                &state,
-                &principal,
-                &request,
-                &parent,
-                Target::Namespace,
-                Action::Create,
-            )
-            .await?
-            .owner
-        }
-    };
-    // Consulted only after authorization: a cache hit answers without touching
-    // the catalog, so checking it first would serve a request that was never
-    // authorized — and would keep serving it after the grant was revoked.
-    if let Some(ref key) = idempotency_key
-        && let Some(cached) = state.idempotency_cache.get(key).await
-    {
-        return Ok(cached.into_axum_response());
-    }
-
-    // Record metric
-    state.metrics.catalog_create_namespace.inc();
-
-    let namespace_ident = NamespaceIdent::from_vec(payload.namespace.clone())?;
+    let namespace_ident = NamespaceIdent::from_vec(payload.namespace)?;
+    let tenant_id = authorize_create(&state, &principal, &request, &namespace_ident).await?;
 
     // Record the owning tenant. Client-supplied reserved keys were rejected above,
     // so this cannot be overridden from the request.
     let mut properties: HashMap<String, String> = payload.properties.unwrap_or_default();
     set_owner(&mut properties, &tenant_id);
 
-    // Create the namespace
-    let namespace = state
-        .catalog
-        .create_namespace(&namespace_ident, properties.clone())
-        .await?;
+    let work = {
+        let state = state.clone();
+        async move {
+            state.metrics.catalog_create_namespace.inc();
+            let namespace = state
+                .catalog
+                .create_namespace(&namespace_ident, properties)
+                .await?;
 
-    let mut response_props = namespace.properties().clone();
-    strip_reserved(&mut response_props);
-
-    let response_body = CreateNamespaceResponse {
-        namespace: namespace.name().to_vec(),
-        properties: response_props,
+            let mut properties = namespace.properties().clone();
+            strip_reserved(&mut properties);
+            Ok(CreateNamespaceResponse {
+                namespace: namespace.name().to_vec(),
+                properties,
+            })
+        }
     };
-
-    // Build response
-    let mut response = (StatusCode::OK, AxumJson(&response_body)).into_response();
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-
-    // Cache if idempotency key was provided
-    if let Some(key) = idempotency_key
-        && let Some(cached) = CachedResponse::from_json(StatusCode::OK, &response_body)
-    {
-        state.idempotency_cache.set(key, cached).await;
-    }
-
-    Ok(response)
+    let outcome = idempotency
+        .run(&state, &principal, "createNamespace", &(), work)
+        .await?;
+    Ok(outcome.into_json())
 }
 
 pub async fn get_namespace(
@@ -364,8 +339,10 @@ pub async fn delete_namespace(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     namespace: NamespacePath,
-) -> Result<StatusCode> {
-    guard::authorize(
+    idempotency: Idempotency,
+) -> Result<Response> {
+    let namespace = namespace.0;
+    let authorized = guard::authorize(
         &state,
         &principal,
         &request,
@@ -373,20 +350,79 @@ pub async fn delete_namespace(
         Target::Namespace,
         Action::Delete,
     )
-    .await?;
+    .await;
+    let owner = match authorized {
+        Ok(authorized) => authorized.owner,
+        Err(missing @ AppError::NoSuchNamespace(_)) if idempotency.is_keyed() => {
+            return replay_delete(
+                &state,
+                &principal,
+                &request,
+                namespace,
+                idempotency,
+                missing,
+            )
+            .await;
+        }
+        Err(refused) => return Err(refused),
+    };
 
-    let existing = state.catalog.get_namespace(&namespace).await?;
-    reject_if_protected(
-        existing.properties(),
-        &format!("Namespace '{}'", namespace.join(".")),
-    )?;
+    let resource = (&owner, &namespace);
+    let work = {
+        let (state, namespace) = (state.clone(), namespace.clone());
+        async move {
+            let existing = state.catalog.get_namespace(&namespace).await?;
+            reject_if_protected(
+                existing.properties(),
+                &format!("Namespace '{}'", namespace.join(".")),
+            )?;
 
-    // Record metric
-    state.metrics.catalog_delete_namespace.inc();
+            state.metrics.catalog_delete_namespace.inc();
+            Ok(state.catalog.drop_namespace(&namespace).await?)
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "dropNamespace", &resource, work)
+        .await?;
+    Ok(outcome.into_no_content())
+}
 
-    state.catalog.drop_namespace(&namespace).await?;
+/// Answers a keyed delete of a namespace that is not there, which is what a
+/// retry of a successful one looks like.
+///
+/// The owner went with the namespace, so there is nothing recorded to authorize
+/// against. The caller's own tenant is asked instead, and the owner is part of
+/// what the receipt is matched on: a namespace that belonged to anyone else
+/// stays the `404` it would be without a key.
+async fn replay_delete(
+    state: &AppState,
+    principal: &Principal,
+    request: &RequestContext,
+    namespace: NamespaceIdent,
+    idempotency: Idempotency,
+    missing: AppError,
+) -> Result<Response> {
+    let own = principal.tenant_id();
+    let still_there = state.catalog.namespace_exists(&namespace).await?;
+    let resource = Resource::namespace(own, namespace.to_vec());
+    if still_there
+        || guard::authorize_new(state, principal, request, resource, Action::Delete)
+            .await
+            .is_err()
+    {
+        return Err(missing);
+    }
 
-    Ok(StatusCode::NO_CONTENT)
+    let not_found = AppError::NoSuchNamespace(namespace.join("."));
+    let work = async move { Err::<(), _>(not_found) };
+    match idempotency
+        .run(state, principal, "dropNamespace", &(own, &namespace), work)
+        .await
+    {
+        Ok(outcome) => Ok(outcome.into_no_content()),
+        Err(AppError::UnprocessableEntity(_)) => Err(missing),
+        Err(other) => Err(other),
+    }
 }
 
 pub async fn update_namespace_properties(
@@ -394,14 +430,23 @@ pub async fn update_namespace_properties(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     namespace: NamespacePath,
-    Json(payload): Json<UpdateNamespacePropertiesPayload>,
-) -> Result<AxumJson<UpdateNamespacePropertiesResponse>> {
+    Keyed(payload, idempotency): Keyed<UpdateNamespacePropertiesPayload>,
+) -> Result<Response> {
     // Validate input
     validate_properties(&payload.updates)?;
     // Without these two checks, `updates` could set the ownership key to another
     // tenant and `removals` could erase it — either one is a tenant takeover.
     reject_reserved(payload.updates.keys())?;
     reject_reserved(payload.removals.iter())?;
+    if let Some(key) = payload
+        .removals
+        .iter()
+        .find(|key| payload.updates.contains_key(*key))
+    {
+        return Err(AppError::UnprocessableEntity(format!(
+            "Property '{key}' is in both `removals` and `updates`. Name it in one of them."
+        )));
+    }
 
     guard::authorize(
         &state,
@@ -413,43 +458,32 @@ pub async fn update_namespace_properties(
     )
     .await?;
 
-    let ns = state.catalog.get_namespace(&namespace).await?;
-    let mut properties = ns.properties().clone();
-
-    let mut removed = Vec::new();
-    let mut missing = Vec::new();
-
-    // Remove specified properties
-    for removal in payload.removals {
-        if properties.remove(&removal).is_some() {
-            removed.push(removal);
-        } else {
-            missing.push(removal);
+    let namespace = namespace.0;
+    let resource = namespace.clone();
+    let work = {
+        let state = state.clone();
+        async move {
+            let UpdateNamespacePropertiesPayload { removals, updates } = payload;
+            let updated = updates.keys().cloned().collect();
+            let mut missing = removals.clone();
+            let removed = state
+                .catalog
+                .update_namespace(&namespace, removals, updates)
+                .await?;
+            missing.retain(|key| !removed.contains(key));
+            Ok(UpdateNamespacePropertiesResponse {
+                updated,
+                removed,
+                missing,
+            })
         }
-    }
-
-    // Apply updates
-    let mut updated = Vec::new();
-    for (key, value) in payload.updates {
-        properties.insert(key.clone(), value); // Insert or update the property
-        updated.push(key);
-    }
-
-    // Defence in depth: even if a reserved key slipped through validation, the
-    // server-managed values are restored before the write.
-    preserve_reserved(ns.properties(), &mut properties);
-
-    state
-        .catalog
-        .update_namespace(&namespace, properties)
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "updateProperties", &resource, work)
         .await?;
-
-    Ok(AxumJson(UpdateNamespacePropertiesResponse {
-        updated,
-        removed,
-        missing,
-    }))
+    Ok(outcome.into_json())
 }
+
 // ============================================================================
 // Unit Tests
 // ============================================================================

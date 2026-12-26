@@ -96,11 +96,9 @@ Generate storage environment variables
   value: {{ .Values.rustberg.storage.s3.secretAccessKey | quote }}
 {{- end }}
 {{- end }}
-{{- if eq .Values.rustberg.storage.type "gcs" }}
-{{- if .Values.rustberg.storage.gcs.existingSecret }}
+{{- if and (eq .Values.rustberg.storage.type "gcs") .Values.rustberg.storage.gcs.existingSecret }}
 - name: GOOGLE_APPLICATION_CREDENTIALS
-  value: /gcp/credentials.json
-{{- end }}
+  value: /gcp/{{ .Values.rustberg.storage.gcs.existingSecretKey }}
 {{- end }}
 {{- if eq .Values.rustberg.storage.type "azure" }}
 {{- if .Values.rustberg.storage.azure.existingSecret }}
@@ -121,28 +119,9 @@ Generate storage environment variables
 {{- end }}
 
 {{/*
-Generate warehouse location based on storage type
-*/}}
-{{- define "rustberg.warehouseLocation" -}}
-{{- if .Values.rustberg.warehouse.location }}
-{{- .Values.rustberg.warehouse.location }}
-{{- else if eq .Values.rustberg.storage.type "s3" }}
-s3://{{ .Values.rustberg.storage.s3.bucket }}/warehouse
-{{- else if eq .Values.rustberg.storage.type "gcs" }}
-gs://{{ .Values.rustberg.storage.gcs.bucket }}/warehouse
-{{- else if eq .Values.rustberg.storage.type "azure" }}
-az://{{ .Values.rustberg.storage.azure.container }}/warehouse
-{{- else }}
-file:///data/warehouse
-{{- end }}
-{{- end }}
-
-{{/*
 The DSN Secret the pod reads the catalog URL from.
 
-Precedence: an operator-supplied Secret, then the bundled subchart's Secret,
-then a Secret this chart renders from an inline DSN. A plaintext DSN in values
-is fine for evaluation and wrong for production, which is why it is last.
+An operator-supplied Secret, or the one this chart renders from an inline DSN.
 */}}
 {{- define "rustberg.postgresSecretName" -}}
 {{- if .Values.rustberg.catalog.postgres.existingSecret -}}
@@ -164,7 +143,7 @@ dsn
 Fail early on configurations that cannot work, rather than letting the pod
 crash-loop with an error only visible in its logs.
 */}}
-{{- define "rustberg.validateCatalog" -}}
+{{- define "rustberg.validate" -}}
 {{- $backend := .Values.rustberg.catalog.backend -}}
 {{- if not (has $backend (list "postgres" "redb")) -}}
 {{- fail (printf "rustberg.catalog.backend must be \"postgres\" or \"redb\", got %q" $backend) -}}
@@ -185,4 +164,50 @@ crash-loop with an error only visible in its logs.
 {{- fail "catalog.backend=postgres needs a database. Set rustberg.catalog.postgres.existingSecret to a Secret holding the DSN (recommended), or .dsn for evaluation. Use a managed Postgres or an operator such as CloudNativePG." -}}
 {{- end -}}
 {{- end -}}
+{{- $config := .Values.rustberg.config -}}
+{{- if not (or .Values.rustberg.warehouse.location (regexMatch `(?m)^\s*warehouse_location\s*=` $config)) -}}
+{{- fail "No warehouse. Set rustberg.warehouse.location (s3://bucket/path, gs://bucket/path or abfss://fs@account.dfs.core.windows.net/path), or [storage] warehouse_location in rustberg.config." -}}
+{{- end -}}
+{{- $replicas := int .Values.replicaCount -}}
+{{- if .Values.autoscaling.enabled -}}
+{{- $replicas = int .Values.autoscaling.maxReplicas -}}
+{{- end -}}
+{{- if and (gt $replicas 1) (not (include "rustberg.hasCredentials" .)) -}}
+{{- fail "More than one replica needs configured credentials: without them each pod mints its own admin key, and a key from one is refused by the others. Configure [[server.auth.api_keys]] or [server.auth.jwt] in rustberg.config, or run one replica." -}}
+{{- end -}}
+{{- if and .Values.rustberg.server.tls.enabled (not .Values.rustberg.server.tls.certSecretName) -}}
+{{- fail "rustberg.server.tls.enabled needs rustberg.server.tls.certSecretName, a kubernetes.io/tls Secret." -}}
+{{- end -}}
+{{- $namesPolicy := regexMatch `(?m)^\s*policy_file\s*=\s*["']/config/catalog\.cedar["']` $config -}}
+{{- if and .Values.rustberg.policy (not $namesPolicy) -}}
+{{- fail "rustberg.policy is mounted at /config/catalog.cedar, and rustberg.config does not name it, so the built-in policies would apply instead. Add policy_file = \"/config/catalog.cedar\" under [server.auth]." -}}
+{{- end -}}
+{{- if and $namesPolicy (not .Values.rustberg.policy) -}}
+{{- fail "rustberg.config names /config/catalog.cedar, which this chart writes from rustberg.policy, and that is empty." -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Non-empty when rustberg.config says how a caller authenticates.
+*/}}
+{{- define "rustberg.hasCredentials" -}}
+{{- if regexMatch `(?m)^\s*(\[\[?\s*server\.auth\.(api_keys|jwt)\s*\]|(api_keys|jwt)\s*=)` .Values.rustberg.config -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "rustberg.scheme" -}}
+{{- ternary "https" "http" .Values.rustberg.server.tls.enabled -}}
+{{- end -}}
+
+{{/*
+A probe over the scheme the server speaks. The kubelet does not verify the certificate.
+Call with (dict "probe" .Values.livenessProbe "root" .).
+*/}}
+{{- define "rustberg.probe" -}}
+{{- $probe := deepCopy .probe -}}
+{{- if and $probe.httpGet .root.Values.rustberg.server.tls.enabled -}}
+{{- $_ := set $probe.httpGet "scheme" "HTTPS" -}}
+{{- end -}}
+{{- toYaml $probe -}}
 {{- end -}}

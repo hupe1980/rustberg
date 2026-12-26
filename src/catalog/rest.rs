@@ -34,6 +34,10 @@
 //! [`RestCatalog::connect`] derives this mount's capabilities from it. A remote
 //! that does not serve views produces a mount that reports no views, rather than
 //! one that offers them and fails on use.
+//!
+//! The same response says where the catalog is: a server holding several
+//! warehouses is asked for one with `?warehouse=` and answers with a `prefix`,
+//! which then sits in the path of every request.
 
 use std::collections::HashMap;
 
@@ -47,7 +51,7 @@ use iceberg::{
 use serde::Deserialize;
 
 use super::capabilities::Capabilities;
-use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus};
+use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus, TableCommit};
 
 /// Separator the Iceberg REST spec uses between namespace levels in a path.
 ///
@@ -154,8 +158,11 @@ impl RemoteCursor {
 /// A mounted remote Iceberg REST catalog.
 pub struct RestCatalog {
     client: reqwest::Client,
-    /// Base URI, without a trailing slash.
-    uri: String,
+    /// `GET /v1/config`, with the warehouse this mount selected.
+    config_url: String,
+    /// What every other path is appended to: `{uri}/v1`, then the prefix the
+    /// remote assigned, if it assigned one.
+    base: String,
     /// Bearer token presented to the remote, if it requires one.
     token: Option<String>,
     capabilities: Capabilities,
@@ -166,7 +173,7 @@ pub struct RestCatalog {
 impl std::fmt::Debug for RestCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RestCatalog")
-            .field("uri", &self.uri)
+            .field("base", &self.base)
             .field("capabilities", &self.capabilities)
             // Never the token.
             .finish_non_exhaustive()
@@ -177,7 +184,22 @@ impl std::fmt::Debug for RestCatalog {
 #[derive(Debug, Deserialize)]
 struct RemoteConfig {
     #[serde(default)]
-    endpoints: Vec<String>,
+    defaults: HashMap<String, String>,
+    #[serde(default)]
+    overrides: HashMap<String, String>,
+    #[serde(default)]
+    endpoints: Option<Vec<String>>,
+}
+
+impl RemoteConfig {
+    /// A setting, overrides first: this client configures none of its own, so
+    /// nothing sits between the two.
+    fn setting(&self, key: &str) -> Option<&str> {
+        self.overrides
+            .get(key)
+            .or_else(|| self.defaults.get(key))
+            .map(String::as_str)
+    }
 }
 
 /// A paged listing of namespaces.
@@ -208,8 +230,9 @@ struct RemoteIdentifier {
 #[derive(Debug, Deserialize)]
 struct GetNamespaceResponse {
     namespace: Vec<String>,
+    /// `null` from a remote that supports no namespace properties.
     #[serde(default)]
-    properties: HashMap<String, String>,
+    properties: Option<HashMap<String, String>>,
 }
 
 /// A loaded table.
@@ -231,14 +254,25 @@ struct LoadViewResponse {
 impl RestCatalog {
     /// Connects to `uri` and negotiates capabilities from its config response.
     ///
+    /// `warehouse` selects one where the remote serves several.
+    ///
     /// # Errors
     ///
     /// Returns an error when the remote cannot be reached or does not answer
     /// `GET /v1/config`. Both are startup failures: a mount that silently did
     /// not connect would make its namespace subtree look empty rather than
     /// unavailable, and empty is indistinguishable from "you may not see this".
-    pub async fn connect(uri: &str, token: Option<String>) -> Result<Self> {
+    pub async fn connect(
+        uri: &str,
+        warehouse: Option<&str>,
+        token: Option<String>,
+    ) -> Result<Self> {
         let uri = uri.trim_end_matches('/').to_string();
+        let selector: Vec<_> = warehouse
+            .map(|warehouse| ("warehouse", warehouse.to_string()))
+            .into_iter()
+            .collect();
+        let config_url = format!("{uri}/v1/config{}", encode_query(&selector));
         // Bounded, because a mount is on the request path of every call into
         // its subtree. Without these a remote that accepts a connection and
         // then stops answering holds a Rustberg worker until the server's own
@@ -256,7 +290,7 @@ impl RestCatalog {
             .build()
             .map_err(|e| Error::new(ErrorKind::Unexpected, format!("HTTP client: {e}")))?;
 
-        let mut request = client.get(format!("{uri}/v1/config"));
+        let mut request = client.get(&config_url);
         if let Some(token) = &token {
             request = request.bearer_auth(token);
         }
@@ -280,17 +314,24 @@ impl RestCatalog {
 
         let config: RemoteConfig = read_json(response, "GET /v1/config").await?;
 
-        let capabilities = Self::negotiate(&config.endpoints);
+        let capabilities = Self::negotiate(config.endpoints.as_deref().unwrap_or_default());
+
+        // Inserted as sent, not encoded: a prefix may span path segments.
+        let base = match config.setting("prefix").map(|p| p.trim_matches('/')) {
+            Some(prefix) if !prefix.is_empty() => format!("{uri}/v1/{prefix}"),
+            _ => format!("{uri}/v1"),
+        };
 
         tracing::info!(
-            uri = %uri,
+            base = %base,
             views = capabilities.views,
             "Connected to a remote Iceberg REST catalog"
         );
 
         Ok(Self {
             client,
-            uri,
+            config_url,
+            base,
             token,
             capabilities,
             // The mount reads metadata files itself, so it needs a `FileIO` that
@@ -303,14 +344,10 @@ impl RestCatalog {
     /// What this mount can do, given what the remote says it serves.
     ///
     /// Always read-only, then narrowed further: a remote that advertises no view
-    /// endpoints produces a mount reporting no views. An empty `endpoints` list
-    /// means the remote predates the field, and the spec's baseline includes
-    /// views — assuming otherwise would hide views that are there.
+    /// endpoints produces a mount reporting no views. That includes one that
+    /// sends no `endpoints` at all: the set the spec then assumes has no view
+    /// endpoints in it.
     fn negotiate(endpoints: &[String]) -> Capabilities {
-        if endpoints.is_empty() {
-            return Capabilities::read_only();
-        }
-
         let serves_views = endpoints
             .iter()
             .any(|endpoint| endpoint.starts_with("GET ") && endpoint.contains("/views/"));
@@ -348,14 +385,18 @@ impl RestCatalog {
         self.decode(response, path).await
     }
 
+    /// Issues a GET for a path under [`Self::base`].
     async fn send(&self, path: &str, query: &[(&str, String)]) -> Result<reqwest::Response> {
         // Built here rather than through `RequestBuilder::query`, which is
         // feature-gated in `reqwest` and therefore absent from some of this
         // crate's feature combinations. Encoding it directly also means the
         // escaping is the same one used for path segments, rather than two
         // implementations that could disagree about a namespace separator.
-        let url = format!("{}{path}{}", self.uri, encode_query(query));
+        self.fetch(&format!("{}{path}{}", self.base, encode_query(query)))
+            .await
+    }
 
+    async fn fetch(&self, url: &str) -> Result<reqwest::Response> {
         let mut request = self.client.get(url);
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
@@ -364,7 +405,7 @@ impl RestCatalog {
         request.send().await.map_err(|e| {
             Error::new(
                 ErrorKind::Unexpected,
-                format!("Request to the mounted catalog failed ({path}): {e}"),
+                format!("Request to the mounted catalog failed ({url}): {e}"),
             )
         })
     }
@@ -415,6 +456,9 @@ impl RestCatalog {
     /// says to drop, so that a resumed page still yields a full one after the
     /// skip. See [`RemoteCursor`] for why a skip exists at all.
     ///
+    /// The first page sends an *empty* `pageToken`: that is how a client asks
+    /// for pages, and without it a conforming remote answers with everything.
+    ///
     /// Capped at [`MAX_PAGE_SIZE`](crate::catalog::MAX_PAGE_SIZE), which is the
     /// most this crate asks any source for. When the cap bites, the resumed page
     /// is *short* rather than wrong — [`collect_page`] loops until it is full —
@@ -427,11 +471,10 @@ impl RestCatalog {
             .effective_limit()
             .saturating_add(resume.skip)
             .min(crate::catalog::MAX_PAGE_SIZE);
-        let mut query = vec![("pageSize", size.to_string())];
-        if let Some(token) = &resume.token {
-            query.push(("pageToken", token.clone()));
-        }
-        query
+        vec![
+            ("pageSize", size.to_string()),
+            ("pageToken", resume.token.clone().unwrap_or_default()),
+        ]
     }
 
     /// Turns one remote page into a [`Page`] whose cursors mean what this
@@ -485,9 +528,16 @@ impl RestCatalog {
             entries.push(Entry { cursor, item });
         }
 
+        // A remote that does not page sends more than was asked for, and no
+        // token. What did not fit is still here on the next fetch of this page.
+        let served = skip.saturating_add(limit);
         Page {
             entries,
-            next: next_token.as_deref().map(RemoteCursor::start_of),
+            next: if served < total {
+                Some(resume.at(served))
+            } else {
+                next_token.as_deref().map(RemoteCursor::start_of)
+            },
         }
     }
 
@@ -495,7 +545,7 @@ impl RestCatalog {
     /// is not there.
     async fn load_table_response(&self, table: &TableIdent) -> Result<Option<LoadTableResponse>> {
         let path = format!(
-            "/v1/namespaces/{}/tables/{}",
+            "/namespaces/{}/tables/{}",
             Self::encode_namespace(table.namespace()),
             encode_segment(table.name())
         );
@@ -623,7 +673,7 @@ impl CatalogStore for RestCatalog {
         &self,
         parent: Option<&NamespaceIdent>,
         page: &PageRequest,
-    ) -> Result<Page<NamespaceIdent>> {
+    ) -> Result<Page<Namespace>> {
         let resume = RemoteCursor::parse(page.after.as_deref());
         let mut query = Self::page_query(page, &resume);
         if let Some(parent) = parent {
@@ -634,15 +684,29 @@ impl CatalogStore for RestCatalog {
         }
 
         let Some(response) = self
-            .get_with::<ListNamespacesResponse>("/v1/namespaces", &query)
+            .get_with::<ListNamespacesResponse>("/namespaces", &query)
             .await?
         else {
-            return Ok(Page::empty());
+            // Every catalog has a root, so this one was not asked: the URI, the
+            // warehouse or the prefix is wrong.
+            return Err(match parent {
+                Some(parent) => Error::new(ErrorKind::NamespaceNotFound, parent.join(".")),
+                None => Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "The mounted catalog has no namespace listing at {}. Check the \
+                         mount's `catalog_url` and `warehouse`.",
+                        self.base
+                    ),
+                ),
+            });
         };
 
+        // The listing carries names only. The mount supplies the owner, which
+        // is the one property a listing needs.
         let mut namespaces = Vec::with_capacity(response.namespaces.len());
         for parts in response.namespaces {
-            namespaces.push(NamespaceIdent::from_vec(parts)?);
+            namespaces.push(Namespace::new(NamespaceIdent::from_vec(parts)?));
         }
 
         Ok(Self::repage(
@@ -662,7 +726,7 @@ impl CatalogStore for RestCatalog {
     }
 
     async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
-        let path = format!("/v1/namespaces/{}", Self::encode_namespace(namespace));
+        let path = format!("/namespaces/{}", Self::encode_namespace(namespace));
 
         let Some(response) = self.get::<GetNamespaceResponse>(&path).await? else {
             return Err(Error::new(
@@ -673,20 +737,21 @@ impl CatalogStore for RestCatalog {
 
         Ok(Namespace::with_properties(
             NamespaceIdent::from_vec(response.namespace)?,
-            response.properties,
+            response.properties.unwrap_or_default(),
         ))
     }
 
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
-        let path = format!("/v1/namespaces/{}", Self::encode_namespace(namespace));
+        let path = format!("/namespaces/{}", Self::encode_namespace(namespace));
         Ok(self.get::<GetNamespaceResponse>(&path).await?.is_some())
     }
 
     async fn update_namespace(
         &self,
         _namespace: &NamespaceIdent,
-        _properties: HashMap<String, String>,
-    ) -> Result<()> {
+        _removals: Vec<String>,
+        _updates: HashMap<String, String>,
+    ) -> Result<Vec<String>> {
         Err(Self::read_only("Updating namespace properties"))
     }
 
@@ -701,10 +766,7 @@ impl CatalogStore for RestCatalog {
         namespace: &NamespaceIdent,
         page: &PageRequest,
     ) -> Result<Page<TableIdent>> {
-        let path = format!(
-            "/v1/namespaces/{}/tables",
-            Self::encode_namespace(namespace)
-        );
+        let path = format!("/namespaces/{}/tables", Self::encode_namespace(namespace));
 
         let resume = RemoteCursor::parse(page.after.as_deref());
         let Some(response) = self
@@ -784,10 +846,7 @@ impl CatalogStore for RestCatalog {
         Err(Self::read_only("Committing to a table"))
     }
 
-    async fn commit_tables_atomic(
-        &self,
-        _: Vec<(TableIdent, Vec<TableRequirement>, Vec<TableUpdate>)>,
-    ) -> Result<Vec<Table>> {
+    async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
         Err(Self::read_only("A multi-table transaction"))
     }
 
@@ -814,14 +873,17 @@ impl CatalogStore for RestCatalog {
             return Ok(Page::empty());
         }
 
-        let path = format!("/v1/namespaces/{}/views", Self::encode_namespace(namespace));
+        let path = format!("/namespaces/{}/views", Self::encode_namespace(namespace));
 
         let resume = RemoteCursor::parse(page.after.as_deref());
         let Some(response) = self
             .get_with::<ListTabularsResponse>(&path, &Self::page_query(page, &resume))
             .await?
         else {
-            return Ok(Page::empty());
+            return Err(Error::new(
+                ErrorKind::NamespaceNotFound,
+                namespace.join("."),
+            ));
         };
 
         Ok(Self::repage(
@@ -837,7 +899,7 @@ impl CatalogStore for RestCatalog {
             return Ok(false);
         }
         let path = format!(
-            "/v1/namespaces/{}/views/{}",
+            "/namespaces/{}/views/{}",
             Self::encode_namespace(view.namespace()),
             encode_segment(view.name())
         );
@@ -853,7 +915,7 @@ impl CatalogStore for RestCatalog {
         }
 
         let path = format!(
-            "/v1/namespaces/{}/views/{}",
+            "/namespaces/{}/views/{}",
             Self::encode_namespace(view.namespace()),
             encode_segment(view.name())
         );
@@ -913,7 +975,7 @@ impl CatalogStore for RestCatalog {
     async fn storage_health_check(&self) -> Result<StorageHealthStatus> {
         let started = std::time::Instant::now();
 
-        match self.send("/v1/config", &[]).await {
+        match self.fetch(&self.config_url).await {
             Ok(response) if response.status().is_success() => Ok(StorageHealthStatus::healthy(
                 "rest",
                 started.elapsed().as_millis() as u64,
@@ -986,10 +1048,28 @@ mod tests {
         assert!(query.contains(&("pageToken", "cursor-1".to_string())));
     }
 
+    /// An absent `pageToken` tells a conforming remote to send everything at
+    /// once; the empty one asks for pages.
     #[test]
-    fn a_first_page_sends_no_token() {
+    fn a_first_page_asks_to_be_paged() {
         let query = RestCatalog::page_query(&PageRequest::first(10), &RemoteCursor::default());
-        assert!(query.iter().all(|(k, _)| *k != "pageToken"));
+        assert!(query.contains(&("pageToken", String::new())));
+    }
+
+    /// Rows past the limit are named by the next cursor, whether or not the
+    /// remote has a page after this one.
+    #[test]
+    fn rows_that_did_not_fit_are_resumed() {
+        for token in [None, Some("next-tok".to_string())] {
+            let page = RestCatalog::repage(
+                vec![ident("a"), ident("b"), ident("c")],
+                token,
+                &RemoteCursor::default(),
+                2,
+            );
+            assert_eq!(page.entries.len(), 2);
+            assert_eq!(page.next, Some(RemoteCursor::default().at(2)));
+        }
     }
 
     /// A resumed position asks the remote for the skipped rows *as well*, or the
@@ -1199,11 +1279,11 @@ mod tests {
         assert!(!RestCatalog::negotiate(&without).views);
     }
 
-    /// A remote predating the `endpoints` field says nothing, and the spec
-    /// baseline includes views — assuming otherwise would hide views that exist.
+    /// A remote that sends no `endpoints` serves the spec's default set, which
+    /// has no view endpoints.
     #[test]
-    fn an_empty_endpoint_list_assumes_the_baseline() {
-        assert!(RestCatalog::negotiate(&[]).views);
+    fn no_endpoint_list_means_no_views() {
+        assert!(!RestCatalog::negotiate(&[]).views);
     }
 
     /// Whatever the remote advertises, a mount never writes.

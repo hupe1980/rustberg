@@ -5,12 +5,12 @@
 //! - Authorization (RBAC, tenant isolation)
 //! - Persistent storage (redb API key storage, crash recovery)
 //! - HTTP API endpoints (namespace and table CRUD)
-//! - Security controls (SEC-008: horizontal privilege escalation prevention)
+//! - Security controls (no horizontal privilege escalation)
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http::Method;
-use rustberg::auth::{ApiKeyBuilder, ApiKeyStore, InMemoryApiKeyStore};
+use rustberg::auth::{ApiKeyAuthenticator, ApiKeyBuilder, InMemoryApiKeyStore};
 use rustberg::{App, AppState};
 use serde_json::json;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ async fn create_test_app_no_auth() -> (App, AppState) {
     let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("test-tenant")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -35,10 +36,12 @@ async fn create_test_app_no_auth() -> (App, AppState) {
 
 /// Creates a test app with API key authentication enabled.
 async fn create_test_app_with_auth() -> (App, AppState, Arc<InMemoryApiKeyStore>) {
-    let (app, store) = App::builder()
+    let store = Arc::new(InMemoryApiKeyStore::new());
+    let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("test-tenant")
-        .build_with_api_keys()
+        .with_authenticator(Arc::new(ApiKeyAuthenticator::new(store.clone())))
+        .build()
         .await
         .expect("build app");
 
@@ -182,7 +185,7 @@ async fn test_rbac_admin_can_create_namespace() {
         .with_role("admin")
         .build();
 
-    store.store(api_key).await.expect("Failed to store key");
+    store.insert(api_key);
 
     // Create a single-level namespace (no parent required)
     let create_ns_body = json!({
@@ -210,7 +213,7 @@ async fn test_rbac_reader_cannot_create_namespace() {
         .with_role("reader")
         .build();
 
-    store.store(api_key).await.expect("Failed to store key");
+    store.insert(api_key);
 
     // Create a single-level namespace
     let create_ns_body = json!({
@@ -243,7 +246,7 @@ async fn test_auth_context_returns_principal_info() {
         .with_role("reader")
         .build();
 
-    store.store(api_key).await.expect("Failed to store key");
+    store.insert(api_key);
 
     let (status, body) = make_request(
         &app,
@@ -309,7 +312,7 @@ async fn test_auth_context_reports_roles_verbatim() {
         .with_role("reader")
         .build();
 
-    store.store(api_key).await.expect("Failed to store key");
+    store.insert(api_key);
 
     let (status, body) = make_request(
         &app,
@@ -368,6 +371,7 @@ async fn test_config_endpoint_with_warehouse_location() {
     let app = App::builder()
         .with_warehouse_location(warehouse)
         .with_default_tenant_id("test-tenant")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -765,8 +769,6 @@ async fn test_drop_table() {
 }
 
 /// Test that snapshot commits are properly persisted.
-/// This test catches the bug where commit_table returned 200 OK but
-/// didn't actually write the metadata to storage, causing snapshot loss.
 #[tokio::test]
 async fn test_commit_table_snapshot_persisted() {
     let (app, _state) = create_test_app_no_auth().await;
@@ -950,6 +952,7 @@ async fn an_unreachable_catalog_is_not_reported_as_a_missing_namespace() {
         .with_catalog(std::sync::Arc::new(rustberg::catalog::UnreachableStore))
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("test-tenant")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1429,8 +1432,14 @@ async fn test_namespace_pagination() {
     }
 
     // List with small page size
-    let (status, body) =
-        make_request(&app, Method::GET, "/v1/namespaces?pageSize=2", None, None).await;
+    let (status, body) = make_request(
+        &app,
+        Method::GET,
+        "/v1/namespaces?pageSize=2&pageToken=",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
 
     let response: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1500,7 +1509,7 @@ async fn test_table_pagination() {
     let (status, body) = make_request(
         &app,
         Method::GET,
-        "/v1/namespaces/pagination-test/tables?pageSize=2",
+        "/v1/namespaces/pagination-test/tables?pageSize=2&pageToken=",
         None,
         None,
     )
@@ -1801,7 +1810,7 @@ async fn an_unauthorized_response_carries_a_challenge() {
     let (api_key, secret) = ApiKeyBuilder::new("challenge-key", "tenant-challenge")
         .with_role("admin")
         .build();
-    store.store(api_key).await.expect("store key");
+    store.insert(api_key);
     let router = app.into_router();
 
     for credential in [None, Some("rb_definitelynotarealkey0000000000000000000")] {
@@ -1968,33 +1977,40 @@ async fn test_accept_encoding_compression() {
 }
 
 // ============================================================================
-// Rate Limiting Tests (SEC-002)
+// Rate Limiting Tests
 // ============================================================================
 
+/// With nothing configured, guessing credentials gets one address shut out, and
+/// nobody behind another address notices.
 #[tokio::test]
-async fn test_rate_limiter_is_enabled() {
-    let (app, state, _store) = create_test_app_with_auth().await;
+async fn failed_logins_lock_out_their_own_address_by_default() {
+    let (app, _state, store) = create_test_app_with_auth().await;
+    let (key, secret) = ApiKeyBuilder::new("reader", "test-tenant")
+        .with_role("reader")
+        .build();
+    store.insert(key);
 
-    // Verify rate limiter is enabled by default for API key auth
-    // Note: In tests without actual network connections, client_ip is None
-    // so rate limit headers won't be added. This test verifies the rate limiter
-    // is configured and enabled.
-
-    // Check rate limiter configuration - verify it exists
-    let _rate_limiter = &state.rate_limiter;
-
-    // The rate limiter should be enabled by default for API key auth apps
-    // We can't directly test headers in unit tests without mocking the connection
-    // but we verify the limiter exists and the app builds correctly
-    assert!(!state.default_warehouse.advertised().is_empty());
-
-    // Also verify the router builds without error
-    let _router = app.into_router();
+    let router = app.into_router();
+    let ask = async |address: [u8; 4], key: &str| {
+        let request = Request::builder()
+            .uri("/v1/namespaces")
+            .header("X-API-Key", key)
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                address, 4711,
+            ))))
+            .body(Body::empty())
+            .unwrap();
+        router.clone().oneshot(request).await.unwrap().status()
+    };
+    let (guesser, neighbour) = ([203, 0, 113, 9], [203, 0, 113, 10]);
+    let mut answers = Vec::new();
+    for _ in 0..20 {
+        answers.push(ask(guesser, "rb_not-a-key").await);
+    }
+    assert_eq!(answers[0], StatusCode::UNAUTHORIZED);
+    assert_eq!(answers[19], StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(ask(neighbour, &secret).await, StatusCode::OK);
 }
-
-// ============================================================================
-// Search Endpoint Tests
-// ============================================================================
 
 // ============================================================================
 // Table Credentials Tests
@@ -2025,7 +2041,7 @@ async fn test_credentials_returns_404_for_nonexistent_table() {
     let (api_key, plaintext_key) = ApiKeyBuilder::new("cred-test-key", "cred-tenant")
         .with_role("admin")
         .build();
-    store.store(api_key).await.unwrap();
+    store.insert(api_key);
 
     // Create a namespace first
     make_request(
@@ -2059,7 +2075,7 @@ async fn test_credentials_returns_501_when_no_provider() {
     let (api_key, plaintext_key) = ApiKeyBuilder::new("cred-test-key-2", "cred-tenant-2")
         .with_role("admin")
         .build();
-    store.store(api_key).await.unwrap();
+    store.insert(api_key);
 
     // Create a namespace
     let (status, _) = make_request(
@@ -2119,12 +2135,12 @@ async fn test_credentials_tenant_isolation() {
     let (tenant1_key, key1) = ApiKeyBuilder::new("tenant1-cred-key", "cred-tenant-1")
         .with_role("admin")
         .build();
-    store.store(tenant1_key).await.unwrap();
+    store.insert(tenant1_key);
 
     let (tenant2_key, key2) = ApiKeyBuilder::new("tenant2-cred-key", "cred-tenant-2")
         .with_role("admin")
         .build();
-    store.store(tenant2_key).await.unwrap();
+    store.insert(tenant2_key);
 
     // Tenant 1 creates namespace and table
     make_request(
@@ -2276,7 +2292,7 @@ async fn test_namespace_exists_returns_204() {
 }
 
 // ============================================================================
-// Spec conformance regressions
+// Spec conformance
 // ============================================================================
 
 /// The spec defines every HEAD response as 204 No Content.
@@ -2447,6 +2463,7 @@ async fn a_bare_path_warehouse_is_its_file_url() {
         ))
         .with_warehouse_location(bare.clone())
         .with_default_tenant_id("test-tenant")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -2486,7 +2503,7 @@ fn urlencoding_component(s: &str) -> String {
 }
 
 // ============================================================================
-// Prefix routing, delegation, and error-status regressions
+// Prefix routing, delegation, and error status
 // ============================================================================
 
 /// The spec writes every path as `/v1/{prefix}/...`. Both shapes must work:
@@ -2699,6 +2716,7 @@ async fn a_view_whose_metadata_is_gone_can_be_dropped() {
         ))
         .with_warehouse_location(rustberg::location::url_from_path(dir.path().join("wh")))
         .with_default_tenant_id("test-tenant")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -2757,6 +2775,7 @@ async fn a_table_whose_metadata_is_gone_can_be_dropped() {
         ))
         .with_warehouse_location(rustberg::location::url_from_path(dir.path().join("wh")))
         .with_default_tenant_id("test-tenant")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -3519,7 +3538,7 @@ async fn a_table_can_be_unregistered_and_registered_again() {
             .expect("a created table names its metadata location")
             .to_string();
 
-    let (status, _) = make_request(
+    let (status, body) = make_request(
         &app,
         Method::POST,
         "/v1/namespaces/unreg_ns/tables/events/unregister",
@@ -3527,7 +3546,10 @@ async fn a_table_can_be_unregistered_and_registered_again() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
+    let released: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(released["metadata-location"], metadata_location.as_str());
+    assert!(released["metadata"]["table-uuid"].is_string());
 
     let (status, _) = make_request(
         &app,
@@ -3912,6 +3934,7 @@ async fn a_conditional_load_never_reads_the_metadata_document() {
     let app = App::builder()
         .with_warehouse_location(rustberg::location::url_from_path(warehouse.path()))
         .with_default_tenant_id("default")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -4350,6 +4373,7 @@ async fn a_commit_may_name_its_files_in_the_authority_less_spelling() {
     let app = App::builder()
         .with_warehouse_location(rustberg::location::url_from_path(warehouse.path()))
         .with_default_tenant_id("default")
+        .with_open_access()
         .build()
         .await
         .expect("build app");

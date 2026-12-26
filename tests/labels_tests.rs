@@ -68,12 +68,12 @@ async fn fixture() -> Fixture {
     let (k5, multi) = build("multi", "trainer", &["analytics", "model-training"]);
     let (k6, writer) = build("writer", "writer", &[]);
     let (k7, stranger) = build("stranger", "nobody", &[]);
-    let (app, _) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://labels")
         .with_default_tenant_id("acme")
         .with_policies(POLICIES)
         .with_api_keys(vec![k1, k2, k3, k4, k5, k6, k7])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
     let f = Fixture {

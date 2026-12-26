@@ -35,7 +35,7 @@ pub struct PrincipalInfo {
     pub id: String,
     /// Human-readable display name.
     pub name: String,
-    /// Kind of principal: `user`, `service`, `api_key`, `system`, `anonymous`.
+    /// Kind of principal: `user`, `api_key`, `anonymous`.
     pub principal_type: String,
     /// Tenant this principal belongs to.
     pub tenant_id: String,
@@ -43,8 +43,7 @@ pub struct PrincipalInfo {
     pub roles: Vec<String>,
     /// Purposes the credential attests; a request acts for one of them.
     pub purposes: Vec<String>,
-    /// How the principal authenticated: `api_key`, `jwt`, `host`, `internal`
-    /// or `none`.
+    /// How the principal authenticated: `api_key`, `jwt`, `host` or `none`.
     pub auth_method: String,
     /// When the credential expires, RFC 3339, if it expires at all.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,7 +68,6 @@ pub async fn get_auth_context(
     let auth_method = match principal.auth_method() {
         AuthMethod::ApiKey => "api_key",
         AuthMethod::Bearer => "jwt",
-        AuthMethod::Internal => "internal",
         AuthMethod::External => "host",
         AuthMethod::None => "none",
     };
@@ -155,7 +153,7 @@ mod tests {
         PrincipalBuilder::new(
             "svc-etl",
             "ETL service",
-            PrincipalType::Service,
+            PrincipalType::ApiKey,
             "acme",
             AuthMethod::ApiKey,
         )
@@ -178,7 +176,7 @@ mod tests {
             principal: PrincipalInfo {
                 id: "svc-etl".into(),
                 name: "ETL service".into(),
-                principal_type: "service".into(),
+                principal_type: "api_key".into(),
                 tenant_id: "acme".into(),
                 roles: vec!["writer".into()],
                 purposes: vec![],

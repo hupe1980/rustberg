@@ -27,13 +27,17 @@
   let copiedReference = $state(false);
   // Who may read this table, and in what form — shown only to someone who may read the policy set.
   let access = $state<AccessRow[] | null>(null);
+  // Every load below drops an answer that arrives after the selection moved on: one table's metadata,
+  // access or preview must never show — or be edited — under another's name.
   $effect(() => {
     const s = selection;
+    let stale = false;
     access = null;
-    if (s.kind !== "table") return;
-    tableAccess(s.namespace, s.name)
-      .then((a) => (access = a.rows))
-      .catch(() => (access = null));
+    if (s.kind === "table")
+      tableAccess(s.namespace, s.name)
+        .then((a) => stale || (access = a.rows))
+        .catch(() => {}); // Not allowed to ask: the list stays hidden.
+    return () => (stale = true);
   });
   const accessWords: Record<AccessRow["access"], string> = {
     everything: "everything",
@@ -54,6 +58,7 @@
 
   $effect(() => {
     const s = selection;
+    let stale = false;
     table = null;
     view = null;
     error = null;
@@ -61,14 +66,17 @@
     allSnapshots = false;
     ownGrade = undefined;
     editingLabels = false;
+    savingLabels = false;
     const load =
       s.kind === "table"
         ? loadTableGraded(s.namespace, s.name).then((r) => {
+            if (stale) return;
             table = r.table;
             ownGrade = r.grade;
           })
-        : loadView(s.namespace, s.name).then((v) => (view = v));
-    load.catch((e) => (error = e)).finally(() => (loading = false));
+        : loadView(s.namespace, s.name).then((v) => stale || (view = v));
+    load.catch((e) => stale || (error = e)).finally(() => stale || (loading = false));
+    return () => (stale = true);
   });
 
   const schema = $derived.by((): Schema | undefined => {
@@ -85,12 +93,14 @@
   $effect(() => {
     const s = selection;
     const who = viewAs;
+    let stale = false;
     preview = null;
     previewError = null;
-    if (!who || s.kind !== "table") return;
-    explain(s.namespace, s.name, who)
-      .then((p) => (preview = p))
-      .catch((e) => (previewError = e));
+    if (who && s.kind === "table")
+      explain(s.namespace, s.name, who)
+        .then((p) => stale || (preview = p))
+        .catch((e) => stale || (previewError = e));
+    return () => (stale = true);
   });
 
   const previewing = $derived(Boolean(viewAs) && selection.kind === "table");
@@ -124,15 +134,18 @@
 
   async function saveLabels() {
     if (selection.kind !== "table" || !table) return;
+    const s = selection;
     savingLabels = true;
     labelError = null;
     try {
-      table = { ...table, labels: await putLabels(selection.namespace, selection.name, toLabels(objectDraft, fieldDrafts)) };
+      const labels = await putLabels(s.namespace, s.name, toLabels(objectDraft, fieldDrafts));
+      if (s !== selection) return; // Saved, but another object is on screen now.
+      table = { ...table, labels };
       editingLabels = false;
     } catch (e) {
-      labelError = e as ApiError;
+      if (s === selection) labelError = e as ApiError;
     } finally {
-      savingLabels = false;
+      if (s === selection) savingLabels = false;
     }
   }
 

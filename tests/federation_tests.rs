@@ -76,6 +76,7 @@ async fn federation() -> Federation {
                 warehouse: Some(legacy_warehouse),
             },
         ])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -428,6 +429,7 @@ async fn a_fully_capable_federation_advertises_everything() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -672,6 +674,7 @@ async fn duplicate_mount_names_fail_to_build() {
                 warehouse: None,
             },
         ])
+        .with_open_access()
         .build()
         .await;
 
@@ -700,13 +703,17 @@ impl Drop for Upstream {
 }
 
 async fn serve(app: App) -> Upstream {
+    serve_router(app.into_router()).await
+}
+
+async fn serve_router(router: axum::Router) -> Upstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind an ephemeral port");
     let port = listener.local_addr().expect("local addr").port();
 
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_router().into_make_service()).await;
+        let _ = axum::serve(listener, router.into_make_service()).await;
     });
 
     // The listener is already bound, so the server accepts as soon as the task
@@ -726,6 +733,7 @@ async fn upstream_with_a_table() -> (Upstream, TempDir) {
         .with_catalog(store)
         .with_warehouse_location("memory://upstream")
         .with_default_tenant_id(TENANT)
+        .with_open_access()
         .build()
         .await
         .expect("build upstream");
@@ -759,6 +767,7 @@ async fn upstream_with_tables(count: usize) -> (Upstream, TempDir) {
         .with_catalog(store)
         .with_warehouse_location("memory://upstream")
         .with_default_tenant_id(TENANT)
+        .with_open_access()
         .build()
         .await
         .expect("build upstream");
@@ -814,7 +823,9 @@ async fn paging_through_a_mounted_catalog_returns_every_table_once() {
                 Some(t) => format!(
                     "/v1/namespaces/partner%1Fsales/tables?pageSize={page_size}&pageToken={t}"
                 ),
-                None => format!("/v1/namespaces/partner%1Fsales/tables?pageSize={page_size}"),
+                None => {
+                    format!("/v1/namespaces/partner%1Fsales/tables?pageSize={page_size}&pageToken=")
+                }
             };
 
             let (status, body) = send(&app, Method::GET, &uri, None).await;
@@ -843,7 +854,7 @@ async fn paging_through_a_mounted_catalog_returns_every_table_once() {
 async fn downstream_mounting(upstream: &Upstream) -> (App, TempDir) {
     let (native, dir) = catalog("downstream").await;
 
-    let remote = rustberg::catalog::RestCatalog::connect(&upstream.base, None)
+    let remote = rustberg::catalog::RestCatalog::connect(&upstream.base, None, None)
         .await
         .expect("connect to the upstream catalog");
     let capabilities = remote.capabilities();
@@ -859,6 +870,7 @@ async fn downstream_mounting(upstream: &Upstream) -> (App, TempDir) {
             owner: TENANT.to_string(),
             warehouse: None,
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build downstream");
@@ -1025,7 +1037,7 @@ async fn a_remote_mount_narrows_the_advertised_endpoints() {
 #[tokio::test]
 async fn connecting_to_an_unreachable_catalog_fails() {
     // Port 1 is reserved and nothing listens there.
-    let result = rustberg::catalog::RestCatalog::connect("http://127.0.0.1:1", None).await;
+    let result = rustberg::catalog::RestCatalog::connect("http://127.0.0.1:1", None, None).await;
     assert!(result.is_err(), "an unreachable mount must not connect");
 }
 
@@ -1045,6 +1057,7 @@ fn mount_config(backend: &str, catalog_url: &str) -> MountConfig {
         warehouse_location: String::new(),
         owner: TENANT.to_string(),
         read_only: false,
+        warehouse: None,
         token_env: None,
     }
 }
@@ -1115,6 +1128,231 @@ async fn a_read_only_native_backend_keeps_its_views_readable() {
         mount.capabilities.views,
         "read-only means 'will not change your views', not 'has no views'"
     );
+}
+
+// ── Other people's catalogs ─────────────────────────────────────────────────
+
+/// A mount config with `warehouse`, read the way the config file is.
+fn warehouse_config(catalog_url: &str, warehouse: &str) -> MountConfig {
+    serde_json::from_value(json!({
+        "backend": "rest",
+        "catalog_url": catalog_url,
+        "warehouse": warehouse,
+        "owner": TENANT,
+    }))
+    .expect("`warehouse` is a mount setting")
+}
+
+/// A server with one mount, `partner`, built from configuration.
+async fn mounting(config: &MountConfig) -> (App, TempDir) {
+    let (native, dir) = catalog("downstream").await;
+    let mount = rustberg::AppBuilder::build_mount(
+        "partner",
+        config,
+        rustberg::location::LocationScope::default(),
+    )
+    .await
+    .expect("the mount connects");
+    let app = App::builder()
+        .with_catalog(native)
+        .with_warehouse_location("memory://downstream")
+        .with_default_tenant_id(TENANT)
+        .with_mounts(vec![mount])
+        .with_open_access()
+        .build()
+        .await
+        .expect("build downstream");
+    (app, dir)
+}
+
+/// Puts `inner` behind what a multi-warehouse catalog asks of its clients: name
+/// a warehouse to `/v1/config`, then send every request under the prefix it
+/// answers with. Anything else is a `404`.
+fn behind_a_prefix(inner: axum::Router, section: &'static str) -> axum::Router {
+    use axum::response::IntoResponse;
+
+    axum::Router::new().fallback(move |mut request: Request<Body>| {
+        let inner = inner.clone();
+        async move {
+            let uri = request.uri().to_string();
+            if uri.starts_with("/v1/config") {
+                if uri != "/v1/config?warehouse=sales%20lake" {
+                    return (StatusCode::BAD_REQUEST, "name a warehouse").into_response();
+                }
+                let mut config = json!({ "defaults": {}, "overrides": {} });
+                config["defaults"]["prefix"] = json!("not-this-one");
+                config[section]["prefix"] = json!("catalogs/lake");
+                config["endpoints"] = json!([
+                    "GET /v1/{prefix}/namespaces",
+                    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                    "GET /v1/{prefix}/namespaces/{namespace}/views/{view}",
+                ]);
+                return axum::Json(config).into_response();
+            }
+            let Some(rest) = uri.strip_prefix("/v1/catalogs/lake/") else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            *request.uri_mut() = format!("/v1/{rest}").parse().unwrap();
+            inner.oneshot(request).await.unwrap().into_response()
+        }
+    })
+}
+
+/// A catalog that serves several warehouses is mountable: the mount names one,
+/// and sends every request under the prefix the remote assigns — from
+/// `overrides`, or from `defaults` when nothing overrides it.
+#[tokio::test]
+async fn a_catalog_behind_a_warehouse_and_a_prefix_is_mountable() {
+    for section in ["overrides", "defaults"] {
+        let (store, _up_dir) = catalog("upstream").await;
+        let app = App::builder()
+            .with_catalog(store)
+            .with_warehouse_location("memory://upstream")
+            .with_default_tenant_id(TENANT)
+            .with_open_access()
+            .build()
+            .await
+            .expect("build upstream");
+        for (uri, body) in [
+            ("/v1/namespaces", json!({ "namespace": ["sales"] })),
+            (
+                "/v1/namespaces/sales/tables",
+                json!({ "name": "orders", "schema": schema() }),
+            ),
+        ] {
+            let (status, body) = send(&app, Method::POST, uri, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let upstream = serve_router(behind_a_prefix(app.into_router(), section)).await;
+
+        let (app, _dir) = mounting(&warehouse_config(&upstream.base, "sales lake")).await;
+
+        let get = |uri: &'static str| send(&app, Method::GET, uri, None);
+        let (status, body) = get("/v1/namespaces?parent=partner").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(parse(&body)["namespaces"], json!([["partner", "sales"]]));
+
+        let (status, body) = get("/v1/namespaces/partner%1Fsales").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (_, body) = get("/v1/namespaces/partner%1Fsales/tables").await;
+        assert_eq!(parse(&body)["identifiers"][0]["name"], "orders", "{body}");
+
+        let (status, body) = get("/v1/namespaces/partner%1Fsales/tables/orders").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = get("/v1/namespaces/partner%1Fsales/views").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Health asks the same config question, so it needs the warehouse too.
+        let (status, body) = get("/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("degraded"), "{body}");
+    }
+}
+
+/// A remote answering each path from a fixed table, `404` otherwise.
+async fn canned(answers: Vec<(&'static str, serde_json::Value)>) -> Upstream {
+    use axum::response::IntoResponse;
+
+    serve_router(axum::Router::new().fallback(move |request: Request<Body>| {
+        let found = answers
+            .iter()
+            .find(|(path, _)| *path == request.uri().path())
+            .map(|(_, body)| body.clone());
+        async move {
+            match found {
+                Some(body) => axum::Json(body).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    }))
+    .await
+}
+
+/// Every catalog has a root, so a `404` for it means the mount is asking in the
+/// wrong place. An empty listing would hide that.
+#[tokio::test]
+async fn a_missing_remote_root_is_an_error_not_an_empty_catalog() {
+    let upstream = canned(vec![("/v1/config", json!({}))]).await;
+    let (app, _dir) = downstream_mounting(&upstream).await;
+
+    let (status, body) = send(&app, Method::GET, "/v1/namespaces?parent=partner", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
+/// A remote without namespace properties sends `null` for them.
+#[tokio::test]
+async fn a_remote_namespace_without_properties_loads() {
+    let upstream = canned(vec![
+        ("/v1/config", json!({})),
+        (
+            "/v1/namespaces/sales",
+            json!({ "namespace": ["sales"], "properties": null }),
+        ),
+    ])
+    .await;
+    let (app, _dir) = downstream_mounting(&upstream).await;
+
+    let (status, body) = send(&app, Method::GET, "/v1/namespaces/partner%1Fsales", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A listed namespace is not looked up again: one that lists but does not load
+/// is still there, and hiding it would report an outage as an absence.
+#[tokio::test]
+async fn a_remote_namespace_that_does_not_load_is_still_listed() {
+    let upstream = canned(vec![
+        ("/v1/config", json!({})),
+        ("/v1/namespaces", json!({ "namespaces": [["sales"]] })),
+    ])
+    .await;
+    let (app, _dir) = downstream_mounting(&upstream).await;
+
+    let (status, body) = send(&app, Method::GET, "/v1/namespaces?parent=partner", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(parse(&body)["namespaces"], json!([["partner", "sales"]]));
+}
+
+/// A remote that does not page returns everything at once, whatever `pageSize`
+/// asked for. Every row must still be reachable.
+#[tokio::test]
+async fn a_remote_that_ignores_paging_loses_no_rows() {
+    let rows: Vec<_> = (0..7)
+        .map(|i| json!({ "namespace": ["sales"], "name": format!("t{i}") }))
+        .collect();
+    let upstream = canned(vec![
+        ("/v1/config", json!({})),
+        ("/v1/namespaces/sales", json!({ "namespace": ["sales"] })),
+        (
+            "/v1/namespaces/sales/tables",
+            json!({ "identifiers": rows }),
+        ),
+    ])
+    .await;
+    let (app, _dir) = downstream_mounting(&upstream).await;
+
+    for page_size in 1..=8 {
+        let mut seen = Vec::new();
+        let mut token = String::new();
+        for _ in 0..16 {
+            let uri = format!(
+                "/v1/namespaces/partner%1Fsales/tables?pageSize={page_size}&pageToken={token}"
+            );
+            let (status, body) = send(&app, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body = parse(&body);
+            for row in body["identifiers"].as_array().unwrap() {
+                seen.push(row["name"].as_str().unwrap().to_string());
+            }
+            match body["next-page-token"].as_str() {
+                Some(next) => token = next.to_string(),
+                None => break,
+            }
+        }
+        let expected: Vec<String> = (0..7).map(|i| format!("t{i}")).collect();
+        assert_eq!(seen, expected, "pageSize={page_size}");
+    }
 }
 
 /// An unknown backend is a startup failure naming what is available.
@@ -1218,7 +1456,7 @@ async fn an_unconditional_federated_load_makes_one_remote_call() {
             &self,
             parent: Option<&iceberg::NamespaceIdent>,
             page: &rustberg::catalog::PageRequest,
-        ) -> iceberg::Result<rustberg::catalog::Page<iceberg::NamespaceIdent>> {
+        ) -> iceberg::Result<rustberg::catalog::Page<iceberg::Namespace>> {
             self.inner.list_namespaces(parent, page).await
         }
         async fn create_namespace(
@@ -1240,9 +1478,10 @@ async fn an_unconditional_federated_load_makes_one_remote_call() {
         async fn update_namespace(
             &self,
             n: &iceberg::NamespaceIdent,
-            p: std::collections::HashMap<String, String>,
-        ) -> iceberg::Result<()> {
-            self.inner.update_namespace(n, p).await
+            removals: Vec<String>,
+            updates: std::collections::HashMap<String, String>,
+        ) -> iceberg::Result<Vec<String>> {
+            self.inner.update_namespace(n, removals, updates).await
         }
         async fn drop_namespace(&self, n: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
             self.inner.drop_namespace(n).await
@@ -1288,11 +1527,7 @@ async fn an_unconditional_federated_load_makes_one_remote_call() {
         }
         async fn commit_tables_atomic(
             &self,
-            c: Vec<(
-                iceberg::TableIdent,
-                Vec<iceberg::TableRequirement>,
-                Vec<iceberg::TableUpdate>,
-            )>,
+            c: Vec<rustberg::catalog::TableCommit>,
         ) -> iceberg::Result<Vec<iceberg::table::Table>> {
             self.inner.commit_tables_atomic(c).await
         }
@@ -1370,7 +1605,7 @@ async fn an_unconditional_federated_load_makes_one_remote_call() {
     let (upstream, _up_dir) = upstream_with_a_table().await;
     let (native, _native_dir) = catalog("downstream").await;
 
-    let remote = rustberg::catalog::RestCatalog::connect(&upstream.base, None)
+    let remote = rustberg::catalog::RestCatalog::connect(&upstream.base, None, None)
         .await
         .expect("connect");
     let capabilities = remote.capabilities();
@@ -1392,6 +1627,7 @@ async fn an_unconditional_federated_load_makes_one_remote_call() {
             owner: TENANT.to_string(),
             warehouse: None,
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1448,6 +1684,7 @@ async fn a_table_may_be_created_in_its_own_mounts_warehouse() {
             owner: TENANT.to_string(),
             warehouse: Some(rustberg::location::url_from_path(mount_warehouse)),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1510,6 +1747,7 @@ async fn a_mount_still_confines_locations_to_its_own_warehouse() {
             owner: TENANT.to_string(),
             warehouse: Some(rustberg::location::url_from_path(mount_warehouse)),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1605,6 +1843,7 @@ async fn root_listing_pages_over_mounts_and_native_without_loss() {
                 warehouse: Some(legacy_warehouse),
             },
         ])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1639,7 +1878,7 @@ async fn root_listing_pages_over_mounts_and_native_without_loss() {
                     "/v1/namespaces?pageSize={page_size}&pageToken={}",
                     urlencode(t)
                 ),
-                None => format!("/v1/namespaces?pageSize={page_size}"),
+                None => format!("/v1/namespaces?pageSize={page_size}&pageToken="),
             };
             let (status, body) = send(&app, Method::GET, &uri, None).await;
             assert_eq!(status, StatusCode::OK, "page size {page_size}: {body}");
@@ -1704,6 +1943,7 @@ async fn a_mount_shadowing_a_native_namespace_refuses_to_start() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse),
         }])
+        .with_open_access()
         .build()
         .await;
 

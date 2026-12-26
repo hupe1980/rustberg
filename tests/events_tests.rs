@@ -31,12 +31,12 @@ async fn every_table_change_is_one_event_and_a_staged_create_is_none() {
         .with_role("admin")
         .build();
     let (events, mut rx) = Events::channel("rustberg-test");
-    let (app, _) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://events")
         .with_default_tenant_id("acme")
         .with_api_keys(vec![key])
         .with_events(events)
-        .build_with_api_keys()
+        .build()
         .await
         .unwrap();
     let schema = json!({ "type": "struct", "fields": [

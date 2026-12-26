@@ -67,7 +67,8 @@ async fn test_namespace_create_and_list() {
         .expect("Failed to list namespaces")
         .into_items();
     assert_eq!(namespaces.len(), 1);
-    assert_eq!(namespaces[0], ns);
+    assert_eq!(namespaces[0].name(), &ns);
+    assert_eq!(namespaces[0].properties()["owner"], "admin");
 
     // Get namespace properties
     let namespace = catalog
@@ -126,7 +127,7 @@ async fn test_namespace_update_properties() {
     new_props.insert("description".to_string(), "Updated namespace".to_string());
 
     catalog
-        .update_namespace(&ns, new_props)
+        .update_namespace(&ns, vec!["absent".to_string()], new_props)
         .await
         .expect("Failed to update namespace");
 
@@ -220,7 +221,7 @@ async fn test_nested_namespace() {
         .await
         .expect("Failed to list namespaces")
         .into_items();
-    assert!(top_level.contains(&parent_ns));
+    assert!(top_level.iter().any(|ns| ns.name() == &parent_ns));
 
     // List with parent should return child
     let children = catalog
@@ -228,7 +229,7 @@ async fn test_nested_namespace() {
         .await
         .expect("Failed to list child namespaces")
         .into_items();
-    assert!(children.contains(&child_ns));
+    assert!(children.iter().any(|ns| ns.name() == &child_ns));
 }
 
 // ============================================================================
@@ -1075,8 +1076,8 @@ async fn test_atomic_multi_table_commit() {
 
     // Commit both tables atomically
     let table_changes = vec![
-        (table_a.clone(), vec![], vec![update_a]),
-        (table_b.clone(), vec![], vec![update_b]),
+        rustberg::catalog::TableCommit::new(table_a.clone(), vec![], vec![update_a]),
+        rustberg::catalog::TableCommit::new(table_b.clone(), vec![], vec![update_b]),
     ];
 
     let results = catalog
@@ -1163,8 +1164,8 @@ async fn test_atomic_commit_validates_all_requirements_first() {
 
     // Try to commit - should FAIL because table_d's requirement is invalid
     let table_changes = vec![
-        (table_c.clone(), vec![], vec![update_c]),
-        (table_d.clone(), vec![invalid_req], vec![update_d]),
+        rustberg::catalog::TableCommit::new(table_c.clone(), vec![], vec![update_c]),
+        rustberg::catalog::TableCommit::new(table_d.clone(), vec![invalid_req], vec![update_d]),
     ];
 
     let result = catalog.commit_tables_atomic(table_changes).await;
@@ -1235,7 +1236,11 @@ async fn test_atomic_commit_single_table_fast_path() {
     };
 
     let results = catalog
-        .commit_tables_atomic(vec![(table_ident.clone(), vec![], vec![update])])
+        .commit_tables_atomic(vec![rustberg::catalog::TableCommit::new(
+            table_ident.clone(),
+            vec![],
+            vec![update],
+        )])
         .await
         .expect("Single-table atomic commit should succeed");
 
@@ -1303,8 +1308,8 @@ async fn test_concurrent_atomic_multi_table_commits() {
 
             catalog
                 .commit_tables_atomic(vec![
-                    (table_0, vec![], vec![update_0]),
-                    (table_1, vec![], vec![update_1]),
+                    rustberg::catalog::TableCommit::new(table_0, vec![], vec![update_0]),
+                    rustberg::catalog::TableCommit::new(table_1, vec![], vec![update_1]),
                 ])
                 .await
         }));
@@ -1330,8 +1335,8 @@ async fn test_concurrent_atomic_multi_table_commits() {
 
             catalog
                 .commit_tables_atomic(vec![
-                    (table_1, vec![], vec![update_1]),
-                    (table_2, vec![], vec![update_2]),
+                    rustberg::catalog::TableCommit::new(table_1, vec![], vec![update_1]),
+                    rustberg::catalog::TableCommit::new(table_2, vec![], vec![update_2]),
                 ])
                 .await
         }));
@@ -1357,8 +1362,8 @@ async fn test_concurrent_atomic_multi_table_commits() {
 
             catalog
                 .commit_tables_atomic(vec![
-                    (table_2, vec![], vec![update_2]),
-                    (table_3, vec![], vec![update_3]),
+                    rustberg::catalog::TableCommit::new(table_2, vec![], vec![update_2]),
+                    rustberg::catalog::TableCommit::new(table_3, vec![], vec![update_3]),
                 ])
                 .await
         }));
@@ -1437,7 +1442,11 @@ async fn test_atomic_commit_with_new_table_during_transaction() {
 
     // Commit should succeed
     let result = catalog
-        .commit_tables_atomic(vec![(table_ident.clone(), vec![], vec![update])])
+        .commit_tables_atomic(vec![rustberg::catalog::TableCommit::new(
+            table_ident.clone(),
+            vec![],
+            vec![update],
+        )])
         .await;
 
     assert!(result.is_ok(), "Commit should succeed: {:?}", result.err());
@@ -1513,7 +1522,7 @@ async fn listings_come_back_in_byte_order() {
         .expect("list")
         .into_items()
         .into_iter()
-        .map(|ns| ns.join("."))
+        .map(|ns| ns.name().join("."))
         .collect();
 
     let mut expected: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
@@ -1555,7 +1564,7 @@ async fn a_dotted_name_and_a_nested_namespace_are_distinct() {
         .expect("list roots")
         .into_items()
         .into_iter()
-        .map(|ns| ns.join("\u{1F}"))
+        .map(|ns| ns.name().join("\u{1F}"))
         .collect();
     assert_eq!(roots, vec!["a".to_string(), "a.b".to_string()]);
 
@@ -1808,6 +1817,30 @@ async fn a_catalog_file_from_another_schema_version_is_refused() {
     );
 }
 
+/// A file whose relations hold other types is refused at open, whatever version
+/// it is stamped with, rather than served without the locations it never recorded.
+#[tokio::test]
+async fn a_catalog_file_with_another_layout_is_refused() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let path = temp_dir.path().join("catalog.redb");
+    {
+        let db = redb::Database::create(&path).expect("create");
+        let txn = db.begin_write().expect("write txn");
+        let staged: redb::TableDefinition<&str, &[u8]> =
+            redb::TableDefinition::new("staged_tables");
+        txn.open_table(staged).expect("staged");
+        let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+        txn.open_table(meta)
+            .expect("meta")
+            .insert("schema_version", b"1".as_slice())
+            .expect("stamp");
+        txn.commit().expect("commit");
+    }
+    let warehouse = rustberg::location::url_from_path(temp_dir.path().join("warehouse"));
+    let refused = RedbCatalog::open(&path, warehouse).await.unwrap_err();
+    assert!(refused.to_string().contains("catalog_url"), "{refused}");
+}
+
 /// `write.data.path` is not a second root, even inside the warehouse.
 ///
 /// It looks like the considerate thing to honour — a table that separates data
@@ -1900,4 +1933,44 @@ async fn a_trailing_slash_on_the_warehouse_leaves_no_empty_segment() {
         .unwrap_or(location);
     assert!(!path.contains("//"), "an empty segment in {location}");
     assert!(location.ends_with("/warehouse/db/t"), "{location}");
+}
+
+// ============================================================================
+// Closing
+// ============================================================================
+
+/// The file is free as soon as `close` returns, even while a clone of the
+/// handle is alive and its last operation has only just finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_catalog_can_be_reopened_at_once() {
+    let dir = TempDir::new().unwrap();
+    let warehouse = rustberg::location::url_from_path(dir.path().join("warehouse"));
+    let path = dir.path().join("catalog.redb");
+    let ns = NamespaceIdent::new("kept".to_string());
+
+    for round in 0..15 {
+        let catalog: Arc<dyn CatalogStore> =
+            Arc::new(RedbCatalog::open(&path, &warehouse).await.expect("opens"));
+        if round == 0 {
+            catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        }
+        let clone = catalog.clone();
+        let busy = tokio::spawn(async move {
+            while clone
+                .namespace_exists(&NamespaceIdent::new("kept".into()))
+                .await
+                .is_ok()
+            {}
+        });
+
+        catalog.close().await;
+        catalog.close().await; // twice is not an error
+
+        let again = RedbCatalog::open(&path, &warehouse)
+            .await
+            .expect("reopens at once");
+        assert!(again.namespace_exists(&ns).await.unwrap());
+        again.close().await;
+        busy.await.unwrap();
+    }
 }

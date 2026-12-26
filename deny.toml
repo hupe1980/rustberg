@@ -29,12 +29,6 @@ ignore = [
     # paste, a proc-macro crate, via `parquet` inside `iceberg`. Unmaintained
     # rather than vulnerable, and it runs at compile time only.
     "RUSTSEC-2024-0436",
-    # thrift 0.17, via `parquet` inside `iceberg`, which pins it. Unbounded
-    # allocation in the binary protocol, which is what a Parquet footer is
-    # encoded in. Rustberg never opens a Parquet file: it reads table metadata
-    # (JSON) and manifests (Avro), and data files are only ever named, signed or
-    # deleted.
-    "RUSTSEC-2026-0435",
     # chrono, via `arrow` and `parquet` inside `iceberg`, which this crate cannot
     # drop on its own. Unmaintained (2026-11) rather than vulnerable. Rustberg's
     # own uses are clocks and formatting, plus parsing a partition value's

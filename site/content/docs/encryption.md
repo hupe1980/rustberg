@@ -1,7 +1,10 @@
 +++
 title = "Encryption"
-description = "What Rustberg encrypts, what it deliberately does not, and where table encryption actually belongs."
+description = "What Rustberg encrypts (traffic, with rustls), what it does not, and where encryption of Iceberg tables and columns belongs."
 weight = 6
+
+[extra]
+seo_title = "Encryption: TLS, object storage and Parquet encryption"
 +++
 ## Scope
 
@@ -46,16 +49,15 @@ feature combination, so the binary cross-compiles statically. `openssl`,
 
 ```toml
 [tls]
-enabled = true
 cert_path = "/etc/rustberg/tls/cert.pem"
 key_path = "/etc/rustberg/tls/key.pem"
 ```
 
-- Omit both paths for a generated self-signed certificate — for development
-  only.
+- With neither a certificate nor `insecure_http` the server does not start.
+  `--dev` generates a self-signed certificate instead.
 - Supplying one path without the other is a startup error.
-- `insecure_http = true` disables TLS entirely; use it only behind a proxy that
-  terminates TLS.
+- `insecure_http = true` serves plain HTTP; use it only behind a proxy that
+  terminates TLS. Setting it beside a certificate is a startup error.
 
 ---
 

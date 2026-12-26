@@ -20,6 +20,7 @@ async fn app(console: bool) -> App {
     App::builder()
         .with_catalog_url("memory://")
         .with_console(console)
+        .with_open_access()
         .build()
         .await
         .expect("build app")

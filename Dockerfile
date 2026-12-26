@@ -40,15 +40,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Zig (architecture-aware) and cargo-zigbuild for reliable cross-compilation
+# Zig for the build platform, by checksum (https://ziglang.org/download/index.json),
+# and cargo-zigbuild with its own lockfile.
 RUN case "$BUILDPLATFORM" in \
-        linux/amd64) ZIG_ARCH="x86_64" ;; \
-        linux/arm64) ZIG_ARCH="aarch64" ;; \
+        linux/amd64) ZIG_ARCH=x86_64 ZIG_SHA256=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;; \
+        linux/arm64) ZIG_ARCH=aarch64 ZIG_SHA256=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;; \
         *) echo "Unsupported build platform: $BUILDPLATFORM" && exit 1 ;; \
     esac && \
-    curl -L "https://ziglang.org/download/0.13.0/zig-linux-${ZIG_ARCH}-0.13.0.tar.xz" | tar -xJ -C /opt && \
-    ln -s /opt/zig-linux-${ZIG_ARCH}-0.13.0/zig /usr/local/bin/zig && \
-    cargo install cargo-zigbuild
+    curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/0.13.0/zig-linux-${ZIG_ARCH}-0.13.0.tar.xz" && \
+    echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - && \
+    tar -xJf /tmp/zig.tar.xz -C /opt && \
+    rm /tmp/zig.tar.xz && \
+    ln -s "/opt/zig-linux-${ZIG_ARCH}-0.13.0/zig" /usr/local/bin/zig && \
+    cargo install cargo-zigbuild --version 0.25.1 --locked
 
 # Set up Rust target based on architecture
 RUN case "$TARGETARCH" in \
@@ -87,9 +91,8 @@ RUN touch src/main.rs src/lib.rs
 
 # Build the actual binary
 RUN RUST_TARGET=$(cat /tmp/rust-target) && \
-    RUSTBERG_REQUIRE_CONSOLE=1 cargo zigbuild --release --target $RUST_TARGET --all-features && \
-    cp /build/target/$RUST_TARGET/release/rustberg /build/rustberg && \
-    strip /build/rustberg 2>/dev/null || true
+    RUSTBERG_REQUIRE_CONSOLE=1 cargo zigbuild --locked --release --target $RUST_TARGET --all-features && \
+    cp /build/target/$RUST_TARGET/release/rustberg /build/rustberg
 
 # The state directory, created here because the runtime image is distroless and
 # has no shell to create one in. Owned by UID 65532, which is `nonroot`.
@@ -116,17 +119,11 @@ LABEL org.opencontainers.image.documentation="https://hupe1980.github.io/rustber
 # Copy binary from builder
 COPY --from=builder /build/rustberg /usr/local/bin/rustberg
 
-# Environment defaults.
-#
-# Production mode needs an explicit catalog, so `RUSTBERG_CATALOG_URL` points
-# at a declared volume: mount over it to keep the catalog, or point it at
-# `postgres://…` for a replicated deployment.
-ENV RUSTBERG_HOST=0.0.0.0
-ENV RUSTBERG_PORT=8000
-ENV RUSTBERG_INSECURE_HTTP=false
-ENV RUSTBERG_CATALOG_URL=file:///var/lib/rustberg/data
-ENV RUSTBERG_WAREHOUSE=/var/lib/rustberg/warehouse
-ENV RUST_LOG=info
+# The defaults are a file, not environment variables: a variable outranks a
+# mounted configuration file, so an `ENV RUSTBERG_PORT` here would silently win
+# over the port an operator wrote down. Mount over this path to replace them.
+COPY packaging/docker/config.toml /etc/rustberg/config.toml
+ENV RUSTBERG_CONFIG=/etc/rustberg/config.toml
 
 # Writable by UID 65532, the `nonroot` user the image runs as.
 COPY --from=builder --chown=65532:65532 /build/rustberg-data /var/lib/rustberg
@@ -140,7 +137,8 @@ USER nonroot:nonroot
 
 # The image is distroless, so the only thing that can probe it is the binary
 # itself. `healthcheck` reads /ready, which reports whether the catalog store
-# and the policy set are usable — not merely that the process is alive.
+# and the policy set are usable — not merely that the process is alive — and
+# finds port and scheme where the server does: in the same file and variables.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/rustberg", "healthcheck"]
 
@@ -158,12 +156,8 @@ LABEL org.opencontainers.image.description="Debug variant with busybox shell for
 
 COPY --from=builder /build/rustberg /usr/local/bin/rustberg
 
-ENV RUSTBERG_HOST=0.0.0.0
-ENV RUSTBERG_PORT=8000
-ENV RUSTBERG_INSECURE_HTTP=false
-ENV RUSTBERG_CATALOG_URL=file:///var/lib/rustberg/data
-ENV RUSTBERG_WAREHOUSE=/var/lib/rustberg/warehouse
-ENV RUST_LOG=debug
+COPY packaging/docker/config.toml /etc/rustberg/config.toml
+ENV RUSTBERG_CONFIG=/etc/rustberg/config.toml
 
 COPY --from=builder --chown=65532:65532 /build/rustberg-data /var/lib/rustberg
 VOLUME ["/var/lib/rustberg"]
@@ -172,9 +166,6 @@ EXPOSE 8000
 
 USER nonroot:nonroot
 
-# The image is distroless, so the only thing that can probe it is the binary
-# itself. `healthcheck` reads /ready, which reports whether the catalog store
-# and the policy set are usable — not merely that the process is alive.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/rustberg", "healthcheck"]
 

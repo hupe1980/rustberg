@@ -17,10 +17,10 @@ fullnameOverride: ""
 # =============================================================================
 # Replica Configuration
 # =============================================================================
-# With the postgres catalog backend, replicas share one registry and this can be
-# raised freely. With redb it must stay at 1: redb holds an exclusive lock on the
-# catalog file, so a second pod fails to start with "Database already open".
-replicaCount: 2
+# Raise it once `rustberg.config` configures credentials: with none, each pod
+# mints its own admin key, so the chart refuses to render more than one. With the
+# redb backend it stays at 1, because redb locks the catalog file.
+replicaCount: 1
 
 # RollingUpdate is safe on postgres. The template switches this to Recreate
 # automatically when the redb backend is selected, because a rolling update
@@ -28,7 +28,7 @@ replicaCount: 2
 updateStrategy:
   type: RollingUpdate
 
-# Autoscaling. Safe with the postgres backend; ignored with redb.
+# Autoscaling. Needs the postgres backend and configured credentials.
 autoscaling:
   enabled: false
   minReplicas: 1
@@ -44,12 +44,11 @@ rustberg:
   server:
     host: "0.0.0.0"
     port: 8000
-    # TLS configuration (optional)
+    # TLS in the pod itself, from a kubernetes.io/tls Secret (tls.crt, tls.key).
+    # Off, the pod serves plain HTTP and something in front must terminate TLS.
     tls:
       enabled: false
       certSecretName: ""
-      # certFile: /certs/tls.crt
-      # keyFile: /certs/tls.key
 
   # Storage.
   #
@@ -93,7 +92,6 @@ rustberg:
     
     # S3 configuration
     s3:
-      bucket: ""
       region: "us-east-1"
       endpoint: ""  # For MinIO or LocalStack
       accessKeyId: ""
@@ -103,30 +101,36 @@ rustberg:
       existingSecretAccessKeyIdKey: "access-key-id"
       existingSecretSecretAccessKeyKey: "secret-access-key"
     
-    # GCS configuration
+    # GCS configuration. Leave the Secret empty to use Workload Identity.
     gcs:
-      bucket: ""
-      projectId: ""
-      # Service account key JSON (use existingSecret for production)
-      serviceAccountKey: ""
+      # A Secret holding a service account key file
       existingSecret: ""
       existingSecretKey: "credentials.json"
-    
+
     # Azure configuration
     azure:
-      container: ""
       accountName: ""
       accountKey: ""
       existingSecret: ""
       existingSecretKey: "account-key"
 
-  # Warehouse location
+  # Where tables live: s3://bucket/path, gs://bucket/path or
+  # abfss://filesystem@account.dfs.core.windows.net/path. Required, here or as
+  # `[storage] warehouse_location` in `config`; set here, it wins.
   warehouse:
-    location: "file:///data/warehouse"
+    location: ""
 
   # Full Rustberg TOML config, mounted at /config/rustberg.toml and passed with
-  # --config. Leave empty to configure entirely through the values above.
+  # --config. Listen address, TLS, catalog and drain delay come from the values
+  # in this file and win over it.
   config: ""
+
+  # Cedar policy set to start from, instead of the built-in one. Mounted at
+  # /config/catalog.cedar; `config` must name it under [server.auth]:
+  #   policy_file = "/config/catalog.cedar"
+  # It seeds an empty catalog only. Afterwards policy lives in the catalog and
+  # changes through the API or the console, not by editing this value.
+  policy: ""
 
   # Extra environment variables for the container. This is where API key
   # secrets go: the config file names an environment variable, and the value
@@ -140,21 +144,21 @@ rustberg:
   #         key: spark
   extraEnv: []
 
-  # Authentication and authorization are configured through `config` above,
-  # not through separate chart values. An earlier
-  # version of this chart exposed `rustberg.auth.*` and
-  # `rustberg.authorization.*` keys that no template ever read, so setting them
-  # silently did nothing.
+  # Authentication is configured in `config`; either section switches it on:
   #
   # config: |
   #   [server.auth]
-  #   jwt_enabled = true
   #   policy_file = "/config/catalog.cedar"
   #
   #   [server.auth.jwt]
   #   issuer    = "https://auth.example.com"
   #   audiences = ["rustberg"]
-  #   # jwks_url is discovered from the issuer; set it only to skip discovery.
+  #
+  #   [[server.auth.api_keys]]
+  #   name    = "spark"
+  #   tenant  = "acme"
+  #   roles   = ["writer"]
+  #   key_env = "RUSTBERG_KEY_SPARK"
   #
   # Credential vending is configured the same way. `storage.*` above gives the
   # SERVER its warehouse access; `[credentials]` is what lets it mint scoped,
@@ -283,10 +287,6 @@ shutdown:
 # =============================================================================
 # Persistence
 # =============================================================================
-# The catalog is a file on this volume. Disabling persistence means the catalog
-# lives in the pod's writable layer and every table is lost when the pod
-# restarts, so it is enabled by default and you should have a specific reason to
-# turn it off.
 # Only needed for the redb backend, which keeps the catalog on disk. With
 # postgres the pods are stateless and this should stay disabled.
 persistence:
@@ -341,10 +341,9 @@ networkPolicy:
     #     matchLabels:
     #       name: data-platform
   egress:
-    # Allow traffic to these destinations
+    # Allow traffic to these peers, on any port
     to: []
     # - namespaceSelector: {}
     #   podSelector:
     #     matchLabels:
     #       app: minio
-

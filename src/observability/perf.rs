@@ -2,11 +2,11 @@
 //!
 //! # Why this exists in the library rather than in a test
 //!
-//! `rustberg bench` and the CI gate must measure the *same* thing. Two
-//! implementations of "authorization overhead" would drift, and the one an
-//! operator runs would stop corresponding to the one that fails the build —
-//! which is how a performance claim quietly becomes untrue while everything
-//! still passes.
+//! `rustberg bench` and the CI gate must measure the *same* thing, so the
+//! scenarios are here and both call them. Written twice, they drift, and the one
+//! an operator runs stops corresponding to the one that fails the build.
+//!
+//! Every scenario checks the answer it times: a refusal is fast.
 //!
 //! # What is measured, and what is not
 //!
@@ -25,7 +25,18 @@
 //! lock held across an await — while the reported measurement tells the truth
 //! about where the number actually sits.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use tower::ServiceExt;
+
+use crate::App;
+use crate::auth::{
+    Action, ApiKey, ApiKeyBuilder, AuthMethod, Authorizer, AuthzContext, CedarAuthorizer,
+    PrincipalBuilder, PrincipalType, Resource,
+};
 
 /// One measured latency distribution.
 #[derive(Debug, Clone)]
@@ -163,6 +174,142 @@ where
     }
 
     Measurement::from_samples(name, samples)
+}
+
+/// One Cedar decision over the shipped policies, on a table two namespaces deep.
+///
+/// # Panics
+///
+/// Panics when the shipped policies stop permitting it.
+pub async fn authorization(iterations: usize) -> Measurement {
+    let authorizer = Arc::new(shipped_policies());
+    let principal = PrincipalBuilder::new(
+        "bench",
+        "Bench",
+        PrincipalType::User,
+        "acme",
+        AuthMethod::ApiKey,
+    )
+    .with_role("reader")
+    .build();
+    let table = Resource::table("acme", ["analytics", "web"], "events");
+    let context = AuthzContext::new(principal, table, Action::Read);
+
+    measure_async("authorization (point op)", iterations, || {
+        let (authorizer, context) = (authorizer.clone(), context.clone());
+        async move {
+            assert!(authorizer.decide(&context).await.is_allowed());
+        }
+    })
+    .await
+}
+
+/// Compiling and validating the shipped policies: part of every start, and the
+/// part that grows with a deployment's policy set.
+pub fn policy_compilation(iterations: usize) -> Measurement {
+    measure("policy compile + validate", iterations, || {
+        shipped_policies();
+    })
+}
+
+fn shipped_policies() -> CedarAuthorizer {
+    CedarAuthorizer::with_default_policies().expect("the shipped policies compile")
+}
+
+/// `loadTable` through the whole HTTP stack: routing, API key, policy, catalog
+/// read, metadata, serialisation. First in full, then answered `304`.
+///
+/// # Panics
+///
+/// Panics when a request is not answered as expected.
+pub async fn load_table(iterations: usize) -> [Measurement; 2] {
+    const TABLE: &str = "/v1/namespaces/bench/tables/events";
+
+    let (key, secret) = credential();
+    // One router for all requests, as a server has.
+    let router = application(key).await.into_router();
+    let send = |request: axum::http::request::Builder, body: &'static str| {
+        let request = request
+            .header("X-API-Key", &secret)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("a valid request");
+        let router = router.clone();
+        async move { router.oneshot(request).await.expect("infallible") }
+    };
+
+    for (uri, body) in [
+        ("/v1/namespaces", r#"{"namespace":["bench"]}"#),
+        (
+            "/v1/namespaces/bench/tables",
+            r#"{"name":"events","schema":{"type":"struct","fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"ts","required":false,"type":"timestamp"},
+                {"id":3,"name":"payload","required":false,"type":"string"}]}}"#,
+        ),
+    ] {
+        let answer = send(Request::post(uri), body).await;
+        assert_eq!(answer.status(), StatusCode::OK, "{uri}");
+    }
+    let first = send(Request::get(TABLE), "").await;
+    let etag = first.headers()[header::ETAG].clone();
+
+    let full = measure_async("loadTable (full stack)", iterations, || {
+        let answer = send(Request::get(TABLE), "");
+        async move { assert_eq!(answer.await.status(), StatusCode::OK) }
+    })
+    .await;
+    let conditional = measure_async("loadTable (304)", iterations, || {
+        let answer = send(
+            Request::get(TABLE).header(header::IF_NONE_MATCH, etag.clone()),
+            "",
+        );
+        async move { assert_eq!(answer.await.status(), StatusCode::NOT_MODIFIED) }
+    })
+    .await;
+    [full, conditional]
+}
+
+/// From nothing to the first answered request, a fresh catalog included. A
+/// process that cannot answer yet is not serving.
+///
+/// # Panics
+///
+/// Panics when the application does not build or refuses the request.
+pub async fn cold_start(iterations: usize) -> Measurement {
+    let (key, secret) = credential();
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let started = Instant::now();
+        let router = application(key.clone()).await.into_router();
+        let request = Request::get("/v1/namespaces")
+            .header("X-API-Key", &secret)
+            .body(Body::empty())
+            .expect("a valid request");
+        let answer = router.oneshot(request).await.expect("infallible");
+        assert_eq!(answer.status(), StatusCode::OK);
+        samples.push(started.elapsed());
+    }
+    Measurement::from_samples("cold start (to first answer)", samples)
+}
+
+fn credential() -> (ApiKey, String) {
+    let (key, secret) = ApiKeyBuilder::new("bench", "default")
+        .with_role("admin")
+        .build();
+    (key, secret.to_string())
+}
+
+/// The shipped policies, one API key, and a warehouse in memory: what is timed is
+/// this crate's work and not a disk's.
+async fn application(key: ApiKey) -> App {
+    App::builder()
+        .with_warehouse_location("memory://bench")
+        .with_default_tenant_id("default")
+        .with_api_keys([key])
+        .build()
+        .await
+        .expect("the benchmark application builds")
 }
 
 /// Resident set size of this process, in bytes.

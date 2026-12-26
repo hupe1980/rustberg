@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse, Json as AxumJson},
+    http::StatusCode,
+    response::{Json as AxumJson, Response},
 };
 use iceberg::spec::{
     NestedFieldRef, Schema as IcebergSchema, ViewMetadata, ViewMetadataBuilder, ViewRepresentations,
@@ -17,10 +17,10 @@ use iceberg::{NamespaceIdent, TableIdent, ViewCreation, ViewUpdate};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::extract::{Json, NamespacePath, ViewPath};
+use super::extract::{NamespacePath, ViewPath};
 use super::guard::{self, Target};
-use super::idempotency::{CachedResponse, IdempotencyKey};
-use super::pagination::{PaginationQuery, collect_page};
+use super::idempotency::{Idempotency, Keyed};
+use super::pagination::{PaginationQuery, collect_listing};
 use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, RequestFacts};
 use crate::error::{AppError, Result};
@@ -109,7 +109,7 @@ pub struct CreateViewVersion {
 }
 
 /// Response for view load/create operations.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct LoadViewResponse {
     /// Metadata file location.
@@ -139,8 +139,8 @@ pub async fn register_view(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     namespace: NamespacePath,
-    Json(payload): Json<RegisterViewPayload>,
-) -> Result<AxumJson<LoadViewResponse>> {
+    Keyed(payload, idempotency): Keyed<RegisterViewPayload>,
+) -> Result<Response> {
     validate_table_name(&payload.name)?;
 
     let namespace_parts = namespace.clone().inner();
@@ -166,46 +166,31 @@ pub async fn register_view(
     )
     .await?;
 
-    let view_ident = TableIdent::new(namespace_ident, payload.name.clone());
-    let (metadata_location, metadata) = state
-        .catalog
-        .register_view(&view_ident, payload.metadata_location.clone())
-        .await
-        .map_err(|e| e.into())
-        .or_else_view(&state, &view_ident)
-        .await?;
-
-    // As with a registered table, the metadata file being inside the warehouse
-    // does not mean the view it describes is: the file can declare any
-    // `location` it likes. A rejection has to undo the pointer, which is all
-    // registration wrote.
-    if let Err(rejected) = state
-        .location_bound(view_ident.namespace(), view_ident.name())
-        .await
-        .ensure(metadata.location())
-    {
-        if let Err(cleanup) = state.catalog.drop_view(&view_ident).await {
-            tracing::error!(
-                view = %view_ident,
-                error = %cleanup,
-                "Failed to unregister a view whose metadata pointed outside the warehouse"
-            );
+    // The catalog confines the location that metadata *declares* before it
+    // records anything. See [`crate::location::confine_declared_location`].
+    let view_ident = TableIdent::new(namespace_ident, payload.name);
+    let resource = view_ident.clone();
+    let work = {
+        let state = state.clone();
+        async move {
+            let (metadata_location, metadata) = state
+                .catalog
+                .register_view(&view_ident, payload.metadata_location)
+                .await
+                .map_err(|e| e.into())
+                .or_else_view(&state, &view_ident)
+                .await?;
+            tracing::info!(view = %view_ident, "Registered existing view");
+            Ok(LoadViewResponse {
+                metadata_location,
+                metadata,
+            })
         }
-        tracing::warn!(
-            tenant_id = principal.tenant_id(),
-            view = %view_ident,
-            declared_location = %metadata.location(),
-            "Refused to register a view whose metadata declares a location outside the warehouse"
-        );
-        return Err(rejected);
-    }
-
-    tracing::info!(view = %view_ident, "Registered existing view");
-
-    Ok(AxumJson(LoadViewResponse {
-        metadata_location,
-        metadata,
-    }))
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "registerView", &resource, work)
+        .await?;
+    Ok(outcome.into_json())
 }
 
 /// Request for renaming a view.
@@ -249,7 +234,7 @@ pub enum ViewRequirement {
 }
 
 /// Response for view commit operations.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct CommitViewResponse {
     /// Metadata file location after the commit.
@@ -297,30 +282,21 @@ pub async fn list_views(
     )
     .await?;
 
-    let page = collect_page(
-        PaginationQuery::new(query.page_token, query.page_size).to_request()?,
-        |page_request| {
-            let state = state.clone();
-            let namespace = namespace.0.clone();
-            async move {
-                state
-                    .catalog
-                    .list_views(&namespace, &page_request)
-                    .await
-                    .map_err(AppError::from)
-            }
+    let page = collect_listing(
+        &PaginationQuery::new(query.page_token, query.page_size),
+        |page| {
+            let (state, namespace) = (&state, &namespace);
+            async move { Ok(state.catalog.list_views(namespace, &page).await?) }
         },
-        |ident: iceberg::TableIdent| {
-            let state = state.clone();
-            let principal = principal.clone();
-            let facts = request.clone();
-            let owner = authorized.owner.clone();
+        |ident: TableIdent| {
+            let (state, principal, facts) = (&state, &principal, &request);
+            let owner = &authorized.owner;
             async move {
                 let visible = guard::can_see(
-                    &state,
-                    &principal,
-                    &facts,
-                    &owner,
+                    state,
+                    principal,
+                    facts,
+                    owner,
                     ident.namespace(),
                     Target::View(ident.name()),
                 )
@@ -352,9 +328,8 @@ pub async fn create_view(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     namespace: NamespacePath,
-    headers: HeaderMap,
-    Json(payload): Json<CreateViewPayload>,
-) -> Result<axum::response::Response> {
+    Keyed(payload, idempotency): Keyed<CreateViewPayload>,
+) -> Result<Response> {
     // Validate input
     validate_table_name(&payload.name)?; // Same validation rules apply
     if let Some(ref props) = payload.properties {
@@ -363,13 +338,6 @@ pub async fn create_view(
 
     // Get namespace parts
     let namespace_parts = namespace.clone().inner();
-
-    // Build the endpoint path for idempotency scoping
-    let endpoint_path = format!("/v1/namespaces/{}/views", namespace_parts.join("/"));
-
-    // Check for idempotency key
-    let idempotency_key =
-        IdempotencyKey::from_headers(&headers, "POST", &endpoint_path, &principal);
 
     // Authorized against the *view* being created, not its namespace, so a
     // view-scoped policy governs it exactly as a table-scoped policy governs
@@ -386,14 +354,6 @@ pub async fn create_view(
         Action::Create,
     )
     .await?;
-    // Consulted only after authorization: a cache hit answers without touching
-    // the catalog, so checking it first would serve a request that was never
-    // authorized — and would keep serving it after the grant was revoked.
-    if let Some(ref key) = idempotency_key
-        && let Some(cached) = state.idempotency_cache.get(key).await
-    {
-        return Ok(cached.into_axum_response());
-    }
 
     // Validate schema type
     if payload.schema.schema_type != "struct" {
@@ -478,46 +438,31 @@ pub async fn create_view(
     let build_result = ViewMetadataBuilder::from_view_creation(view_creation)?.build()?;
     let view_metadata = build_result.metadata;
 
-    // Store the view
-    let view_ident = TableIdent::new(namespace_ident.clone(), payload.name.clone());
-
-    // The catalog writes the metadata file and returns where it put it, so the
-    // location handed back always names a file that exists.
-    let (metadata_location, view_metadata) = state
-        .catalog
-        .create_view(&view_ident, view_metadata)
-        .await
-        .map_err(|e| e.into())
-        .or_else_view(&state, &view_ident)
-        .await?;
-
-    tracing::info!(
-        namespace = %namespace_ident,
-        view = %payload.name,
-        location = %view_location,
-        "Created view"
-    );
-
-    let response_body = LoadViewResponse {
-        metadata_location,
-        metadata: view_metadata,
+    let view_ident = TableIdent::new(namespace_ident, payload.name);
+    let resource = view_ident.clone();
+    let work = {
+        let state = state.clone();
+        async move {
+            // The catalog writes the metadata file and returns where it put it,
+            // so the location handed back always names a file that exists.
+            let (metadata_location, metadata) = state
+                .catalog
+                .create_view(&view_ident, view_metadata)
+                .await
+                .map_err(|e| e.into())
+                .or_else_view(&state, &view_ident)
+                .await?;
+            tracing::info!(view = %view_ident, location = %view_location, "Created view");
+            Ok(LoadViewResponse {
+                metadata_location,
+                metadata,
+            })
+        }
     };
-
-    // Build response
-    let mut response = (StatusCode::OK, AxumJson(&response_body)).into_response();
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-
-    // Cache if idempotency key was provided
-    if let Some(key) = idempotency_key
-        && let Some(cached) = CachedResponse::from_json(StatusCode::OK, &response_body)
-    {
-        state.idempotency_cache.set(key, cached).await;
-    }
-
-    Ok(response)
+    let outcome = idempotency
+        .run(&state, &principal, "createView", &resource, work)
+        .await?;
+    Ok(outcome.into_json())
 }
 
 /// Loads metadata for an existing view.
@@ -600,56 +545,57 @@ pub async fn drop_view(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     ViewPath(view_ident): ViewPath,
-) -> Result<StatusCode> {
-    // The extractor already decoded and validated both segments.
-    let namespace_parts = view_ident.namespace().to_vec();
-    let view_name = view_ident.name().to_string();
-
+    idempotency: Idempotency,
+) -> Result<Response> {
     guard::authorize(
         &state,
         &principal,
         &request,
         view_ident.namespace(),
-        Target::View(&view_name),
+        Target::View(view_ident.name()),
         Action::Delete,
     )
     .await?;
 
-    // Read after authorizing, so an unauthorized caller learns nothing about
-    // whether the view exists or how it is configured.
-    //
-    // The protection flag lives in the view's metadata. A view whose metadata
-    // cannot be read has nothing left to protect, and refusing would leave a
-    // pointer nobody can remove — so only a missing view stops the drop.
-    match state.catalog.load_view(&view_ident).await {
-        Ok((_, metadata)) => super::ownership::reject_if_protected(
-            metadata.properties(),
-            &format!("View '{view_ident}'"),
-        )?,
-        Err(e) => match in_view_terms(e.into(), &view_ident) {
-            missing @ AppError::NoSuchView(_) => return Err(missing),
-            unreadable => tracing::warn!(
-                view = %view_ident,
-                error = %unreadable,
-                "View metadata is unreadable; dropping the pointer without a protection check"
-            ),
-        },
-    }
+    let resource = view_ident.clone();
+    let work = {
+        let state = state.clone();
+        async move {
+            // Read after authorizing, so an unauthorized caller learns nothing
+            // about whether the view exists or how it is configured.
+            //
+            // The protection flag lives in the view's metadata. A view whose
+            // metadata cannot be read has nothing left to protect, and refusing
+            // would leave a pointer nobody can remove — so only a missing view
+            // stops the drop.
+            match state.catalog.load_view(&view_ident).await {
+                Ok((_, metadata)) => super::ownership::reject_if_protected(
+                    metadata.properties(),
+                    &format!("View '{view_ident}'"),
+                )?,
+                Err(e) => match in_view_terms(e.into(), &view_ident) {
+                    missing @ AppError::NoSuchView(_) => return Err(missing),
+                    unreadable => tracing::warn!(
+                        view = %view_ident,
+                        error = %unreadable,
+                        "View metadata is unreadable; dropping the pointer without a protection check"
+                    ),
+                },
+            }
 
-    // Drop the view
-    state
-        .catalog
-        .drop_view(&view_ident)
-        .await
-        .map_err(|e| in_view_terms(e.into(), &view_ident))?;
-
-    tracing::info!(
-        namespace = namespace_parts.join("."),
-        view = %view_name,
-        "Dropped view"
-    );
-
-    Ok(StatusCode::NO_CONTENT)
+            state
+                .catalog
+                .drop_view(&view_ident)
+                .await
+                .map_err(|e| in_view_terms(e.into(), &view_ident))?;
+            tracing::info!(view = %view_ident, "Dropped view");
+            Ok(())
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "dropView", &resource, work)
+        .await?;
+    Ok(outcome.into_no_content())
 }
 
 /// Commits updates to a view.
@@ -660,23 +606,11 @@ pub async fn commit_view(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     ViewPath(view_ident): ViewPath,
-    headers: HeaderMap,
-    Json(payload): Json<CommitViewRequest>,
-) -> Result<axum::response::Response> {
+    Keyed(payload, idempotency): Keyed<CommitViewRequest>,
+) -> Result<Response> {
     // The extractor already decoded and validated both segments.
     let namespace_parts = view_ident.namespace().to_vec();
     let view_name = view_ident.name().to_string();
-
-    // Build the endpoint path for idempotency scoping
-    let endpoint_path = format!(
-        "/v1/namespaces/{}/views/{}",
-        namespace_parts.join("/"),
-        view_name
-    );
-
-    // Check for idempotency key
-    let idempotency_key =
-        IdempotencyKey::from_headers(&headers, "POST", &endpoint_path, &principal);
 
     // One fact, one source. See `CommitViewRequest::identifier`.
     if let Some(ref ident) = payload.identifier
@@ -701,102 +635,85 @@ pub async fn commit_view(
         Action::Update,
     )
     .await?;
-    // Consulted only after authorization: a cache hit answers without touching
-    // the catalog, so checking it first would serve a request that was never
-    // authorized — and would keep serving it after the grant was revoked.
-    if let Some(ref key) = idempotency_key
-        && let Some(cached) = state.idempotency_cache.get(key).await
-    {
-        return Ok(cached.into_axum_response());
-    }
 
-    // Loaded with the error kept. Collapsing every failure into "no such view"
-    // reports a backend outage as a missing view, which sends an operator after
-    // the wrong thing and can make a client recreate what is still there.
-    // `From<iceberg::Error>` already maps a genuine miss to `404`.
-    // The location is the compare-and-swap witness, not a spare value: the
-    // updates below are applied to the document it names, so the pointer must
-    // still be it when the swap happens or this commit silently overwrites one
-    // that landed in between. See `CatalogStore::update_view`.
-    let (current_metadata_location, current_metadata) = state
-        .catalog
-        .load_view(&view_ident)
-        .await
-        .map_err(|e| in_view_terms(e.into(), &view_ident))?;
+    let resource = view_ident.clone();
+    let work = {
+        let state = state.clone();
+        async move {
+            // Loaded with the error kept. Collapsing every failure into "no such view"
+            // reports a backend outage as a missing view, which sends an operator after
+            // the wrong thing and can make a client recreate what is still there.
+            // `From<iceberg::Error>` already maps a genuine miss to `404`.
+            // The location is the compare-and-swap witness, not a spare value: the
+            // updates below are applied to the document it names, so the pointer must
+            // still be it when the swap happens or this commit silently overwrites one
+            // that landed in between. See `CatalogStore::update_view`.
+            let (current_metadata_location, current_metadata) = state
+                .catalog
+                .load_view(&view_ident)
+                .await
+                .map_err(|e| in_view_terms(e.into(), &view_ident))?;
 
-    // A view commit can move the view, the same way a table commit can move a
-    // table, and it gets the same answer. Checked here rather than in the
-    // backend because this is where the *current* location is in hand — a view
-    // commit applies its updates in the handler and hands the store finished
-    // metadata, which is the mirror image of a table commit. Same rule, same
-    // place: wherever the current metadata already is. See
-    // `crate::location::LocationBound::ensure_view_commit`.
-    state
-        .location_bound(view_ident.namespace(), view_ident.name())
-        .await
-        .ensure_view_commit(current_metadata.location(), &payload.updates)?;
+            // A view commit can move the view, the same way a table commit can move a
+            // table, and it gets the same answer. Checked here rather than in the
+            // backend because this is where the *current* location is in hand — a view
+            // commit applies its updates in the handler and hands the store finished
+            // metadata, which is the mirror image of a table commit. Same rule, same
+            // place: wherever the current metadata already is. See
+            // `crate::location::LocationBound::ensure_view_commit`.
+            state
+                .location_bound(view_ident.namespace(), view_ident.name())
+                .await
+                .ensure_view_commit(current_metadata.location(), &payload.updates)?;
 
-    // Validate requirements
-    for requirement in &payload.requirements {
-        match requirement {
-            ViewRequirement::AssertViewUuid { uuid } => {
-                let expected_uuid = Uuid::parse_str(uuid)
-                    .map_err(|_| AppError::BadRequest(format!("'{uuid}' is not a UUID.")))?;
-                if current_metadata.uuid() != expected_uuid {
-                    return Err(AppError::CommitConflict(format!(
-                        "View UUID mismatch: expected {}, found {}",
-                        expected_uuid,
-                        current_metadata.uuid()
-                    )));
+            // Validate requirements
+            for requirement in &payload.requirements {
+                match requirement {
+                    ViewRequirement::AssertViewUuid { uuid } => {
+                        let expected_uuid = Uuid::parse_str(uuid).map_err(|_| {
+                            AppError::BadRequest(format!("'{uuid}' is not a UUID."))
+                        })?;
+                        if current_metadata.uuid() != expected_uuid {
+                            return Err(AppError::CommitConflict(format!(
+                                "View UUID mismatch: expected {}, found {}",
+                                expected_uuid,
+                                current_metadata.uuid()
+                            )));
+                        }
+                    }
                 }
             }
+
+            // Apply updates using ViewMetadataBuilder
+            let mut metadata_builder = current_metadata.into_builder();
+
+            for update in payload.updates {
+                metadata_builder = apply_view_update(metadata_builder, update)?;
+            }
+
+            let build_result = metadata_builder.build()?;
+            let new_metadata = build_result.metadata;
+
+            let (new_metadata_location, new_metadata) = state
+                .catalog
+                .update_view(&view_ident, &current_metadata_location, new_metadata)
+                .await?;
+
+            tracing::info!(
+                view = %view_ident,
+                "Committed view updates"
+            );
+
+            Ok(CommitViewResponse {
+                metadata_location: new_metadata_location,
+                metadata: new_metadata,
+            })
         }
-    }
-
-    // Apply updates using ViewMetadataBuilder
-    let mut metadata_builder = current_metadata.into_builder();
-
-    for update in payload.updates {
-        metadata_builder = apply_view_update(metadata_builder, update)?;
-    }
-
-    let build_result = metadata_builder.build()?;
-    let new_metadata = build_result.metadata;
-
-    // Generate new metadata location
-
-    // Update storage
-    let (new_metadata_location, new_metadata) = state
-        .catalog
-        .update_view(&view_ident, &current_metadata_location, new_metadata)
-        .await?;
-
-    tracing::info!(
-        namespace = namespace_parts.join("."),
-        view = %view_name,
-        "Committed view updates"
-    );
-
-    let response_body = CommitViewResponse {
-        metadata_location: new_metadata_location,
-        metadata: new_metadata,
     };
-
-    // Build response
-    let mut response = (StatusCode::OK, AxumJson(&response_body)).into_response();
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-
-    // Cache if idempotency key was provided
-    if let Some(key) = idempotency_key
-        && let Some(cached) = CachedResponse::from_json(StatusCode::OK, &response_body)
-    {
-        state.idempotency_cache.set(key, cached).await;
-    }
-
-    Ok(response)
+    let outcome = idempotency
+        .run(&state, &principal, "replaceView", &resource, work)
+        .await?;
+    Ok(outcome.into_json())
 }
 
 /// Applies a single ViewUpdate to the metadata builder.
@@ -834,8 +751,8 @@ pub async fn rename_view(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
-    Json(payload): Json<RenameViewPayload>,
-) -> Result<StatusCode> {
+    Keyed(payload, idempotency): Keyed<RenameViewPayload>,
+) -> Result<Response> {
     // Validate source
     validate_namespace(&payload.source.namespace)?;
     validate_table_name(&payload.source.name)?;
@@ -878,49 +795,42 @@ pub async fn rename_view(
         ));
     }
 
-    // Perform the rename
-    let src_ident = TableIdent::new(src_namespace_ident, payload.source.name.clone());
-    let dest_ident = TableIdent::new(dest_namespace_ident, payload.destination.name.clone());
-
-    if let Err(e) = state.catalog.rename_view(&src_ident, &dest_ident).await {
-        return Err(match AppError::from(e) {
-            AppError::NoSuchTable(_) | AppError::NoSuchView(_) => {
-                AppError::NoSuchView(src_ident.to_string())
+    let src_ident = TableIdent::new(src_namespace_ident, payload.source.name);
+    let dest_ident = TableIdent::new(dest_namespace_ident, payload.destination.name);
+    let work = {
+        let state = state.clone();
+        async move {
+            if let Err(e) = state.catalog.rename_view(&src_ident, &dest_ident).await {
+                return Err(match AppError::from(e) {
+                    AppError::NoSuchTable(_) | AppError::NoSuchView(_) => {
+                        AppError::NoSuchView(src_ident.to_string())
+                    }
+                    AppError::TableAlreadyExists(_) | AppError::ViewAlreadyExists(_) => {
+                        let taken = if state
+                            .catalog
+                            .view_exists(&dest_ident)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            "View"
+                        } else {
+                            "Table"
+                        };
+                        AppError::AlreadyExists(format!(
+                            "Cannot rename {src_ident} to {dest_ident}. {taken} already exists"
+                        ))
+                    }
+                    other => other,
+                });
             }
-            AppError::TableAlreadyExists(_) | AppError::ViewAlreadyExists(_) => {
-                let taken = if state
-                    .catalog
-                    .view_exists(&dest_ident)
-                    .await
-                    .unwrap_or(false)
-                {
-                    "View"
-                } else {
-                    "Table"
-                };
-                AppError::AlreadyExists(format!(
-                    "Cannot rename {src_ident} to {dest_ident}. {taken} already exists"
-                ))
-            }
-            other => other,
-        });
-    }
-
-    tracing::info!(
-        source = format!(
-            "{}.{}",
-            payload.source.namespace.join("."),
-            payload.source.name
-        ),
-        destination = format!(
-            "{}.{}",
-            payload.destination.namespace.join("."),
-            payload.destination.name
-        ),
-        "Renamed view"
-    );
-
-    Ok(StatusCode::NO_CONTENT)
+            tracing::info!(source = %src_ident, destination = %dest_ident, "Renamed view");
+            Ok(())
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "renameView", &(), work)
+        .await?;
+    Ok(outcome.into_no_content())
 }
 
 // ============================================================================

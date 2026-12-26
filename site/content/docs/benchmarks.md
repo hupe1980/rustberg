@@ -1,14 +1,12 @@
 +++
 title = "Performance"
-description = "What Rustberg's performance actually is, how it is measured, and which claims are gated in CI."
+description = "Measured latency of authorization, loadTable and cold start, idle memory, how to reproduce each figure, and which are gated in CI."
 weight = 15
+
+[extra]
+seo_title = "Performance: latency and memory of the Iceberg REST catalog"
 +++
-## What this page is
-
-Every number is either reproducible with the shipped binary or labelled as an
-unmeasured target. Nothing is extrapolated from an instance type.
-
----
+Every number here is reproducible with the shipped binary.
 
 ## Measured
 
@@ -29,19 +27,19 @@ compare.
 ### Request latency
 
 `rustberg bench --iterations 200`, release build with `--all-features`, redb
-catalog on local disk: **Rustberg 0.4.0, Apple M4 Pro (14 core), macOS 26.6.2,
-rustc 1.99.1, 2026-11-05**. One machine, one day: read as an order of magnitude.
-Targets are design goals; measurements are asserted on every pull request
-against looser ceilings ([Gated in CI](#gated-in-ci)).
+catalog on local disk: **Rustberg 0.8.0, Apple M4 Pro (14 core), macOS 27.2.1,
+rustc 1.101.0, 2026-12-26**. Each figure is the median of eight runs, on a
+machine that was compiling other projects at the time, which shows in the p99:
+read them as an order of magnitude. Targets are design goals; every pull request
+is held to looser ceilings ([Gated in CI](#gated-in-ci)).
 
 | | p50 | p99 | Target |
 |---|---|---|---|
-| **Authorization** (one Cedar decision) | 23.5 µs | **32.9 µs** | < 1 ms |
-| **`loadTable`** (full HTTP stack) | 315 µs | **420 µs** | < 5 ms |
-| Policy compile + validate (startup) | 694 µs | 875 µs | — |
-| Cold start (build → first answer) | 31.0 ms | **37.1 ms** | < 100 ms |
-
-Authorization runs on every request, so a regression there costs everything.
+| **Authorization** (one Cedar decision) | 27 µs | **55 µs** | < 1 ms |
+| **`loadTable`** (full HTTP stack) | 93 µs | **195 µs** | < 5 ms |
+| `loadTable` answered `304` | 74 µs | 131 µs | — |
+| Policy compile + validate (startup) | 567 µs | 799 µs | — |
+| Cold start (build → first answer) | 39 ms | **89 ms** | < 100 ms |
 
 A `304` is answered from the metadata *pointer* without fetching the metadata
 document. On a warm local disk the saving is small; against object storage it
@@ -52,14 +50,13 @@ skips a network round trip
 
 | | Value |
 |---|---|
-| Cold start (exec → accepting connections) | ~30 ms |
-| Idle RSS | **15.7 MB** idle on macOS (`ps` against a `--dev` server); gated at < 50 MB on Linux in CI |
-| Binary (`--all-features`, stripped) | ~24 MB |
+| Idle RSS | **14–17 MB** on macOS (`ps` against a `--dev` server); gated at < 50 MB on Linux in CI |
+| Binary (`--all-features`, stripped) | ~25 MB |
 
 Reproduce with:
 
 ```bash
-time rustberg --dev --no-auth --insecure-http --catalog-url file:///tmp/rb --port 8000
+rustberg --dev --no-auth --insecure-http --catalog-url file:///tmp/rb --port 8000 &
 ps -o rss= -p "$(pgrep -n rustberg)"
 ```
 

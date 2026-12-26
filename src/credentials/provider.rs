@@ -260,6 +260,29 @@ pub fn exchange_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
+/// Refuses a credential lifetime its storage service would reject.
+///
+/// Checked when a provider is built: found out later, it fails every vend with
+/// an error only the server's log explains.
+///
+/// # Errors
+///
+/// [`StorageCredentialVendingError::ConfigurationError`] naming the bounds.
+#[cfg(any(feature = "aws-credentials", feature = "azure-credentials"))]
+pub(super) fn require_lifetime(
+    seconds: i64,
+    allowed: &std::ops::RangeInclusive<i64>,
+) -> Result<(), StorageCredentialVendingError> {
+    if allowed.contains(&seconds) {
+        return Ok(());
+    }
+    Err(StorageCredentialVendingError::ConfigurationError(format!(
+        "duration_seconds is {seconds}, and must be between {} and {}",
+        allowed.start(),
+        allowed.end()
+    )))
+}
+
 /// Trait for storage credential providers.
 ///
 /// Implementations vend temporary credentials for accessing data in cloud storage.

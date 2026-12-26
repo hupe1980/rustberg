@@ -12,7 +12,7 @@
 
 use axum::{
     extract::{FromRequest, FromRequestParts, Path, Request},
-    http::request::Parts,
+    http::{StatusCode, request::Parts},
 };
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -34,7 +34,8 @@ use crate::names::{validate_name, validate_namespace};
 ///
 /// This maps the rejection onto [`AppError::BadRequest`], which is both the
 /// right envelope and the right status: a body the server cannot deserialise is
-/// a bad request, not an unprocessable entity.
+/// a bad request, not an unprocessable entity. A body that is too large stays
+/// the `413` it is.
 ///
 /// The rejection text is passed through. It names fields of Rustberg's own API —
 /// `missing field \`namespace\`` — which is exactly what the caller needs and
@@ -52,7 +53,10 @@ where
         axum::Json::<T>::from_request(req, state)
             .await
             .map(|axum::Json(value)| Json(value))
-            .map_err(|rejection| AppError::BadRequest(rejection.body_text()))
+            .map_err(|rejection| match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => AppError::PayloadTooLarge(rejection.body_text()),
+                _ => AppError::BadRequest(rejection.body_text()),
+            })
     }
 }
 
@@ -184,7 +188,6 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::Request;
-    use axum::http::StatusCode;
     use axum::routing::get;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -208,6 +211,28 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8_lossy(&body).to_string();
         (status, text)
+    }
+
+    /// "Too large" and "malformed" call for different fixes, so they are
+    /// different answers, each in the Iceberg error shape.
+    #[tokio::test]
+    async fn an_oversized_body_is_413_and_a_malformed_one_400() {
+        async fn handler(Json(_): Json<serde_json::Value>) {}
+        let router = Router::new()
+            .route("/", axum::routing::post(handler))
+            .layer(axum::extract::DefaultBodyLimit::max(16));
+
+        for (body, expected) in [("\"0123456789012345\"", 413), ("{", 400)] {
+            let request = Request::post("/")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], expected);
+        }
     }
 
     // ========================================================================
@@ -248,9 +273,7 @@ mod tests {
     ///
     /// Axum's own path rejection is plain text. A client parses `error.message`
     /// out of a JSON envelope and gets a parse failure instead — turning "your
-    /// namespace has a `..` in it" into an unhandled client-side error. The body
-    /// extractor was fixed for this and the path extractors were not, which is
-    /// the half a caller reaches by typo rather than by writing wrong code.
+    /// namespace has a `..` in it" into an unhandled client-side error.
     #[tokio::test]
     async fn a_rejected_path_answers_in_the_iceberg_error_shape() {
         let router = test_router();

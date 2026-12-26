@@ -15,15 +15,14 @@
 //! without — which is the first half of row-level security, and the half a
 //! catalog can actually perform.
 //!
-//! # What planning is, and is not
+//! # When a plan enforces
 //!
-//! Planning **selects**; on its own it does not enforce. A client that ignores
-//! the plan and fetches a file directly still succeeds, because it may still
-//! hold a credential. Planning becomes enforcement only when paired with
-//! something that makes an unplanned file unfetchable, and nothing here does
-//! that: a signature is confined to the whole table, not to the files one plan
-//! named. So a filtered table is still refused a credential and a signature —
-//! planning narrows a *cooperating* client, and says so.
+//! Planning only **selects**: a client holding a credential can fetch a file no
+//! plan named. A restricted table is refused a credential and a signature, so
+//! the pre-signed URLs its plan carries are the caller's only way in — and they
+//! name exactly the files policy permits. Rows inside a permitted file are still
+//! the reader's to filter, which is what the residual and the
+//! `rustberg-enforcement` grade say.
 //!
 //! # Answered synchronously
 //!
@@ -38,15 +37,17 @@
 //! is already finished. `GET`ting it reports that nothing is in progress, and
 //! cancelling it succeeds because there is nothing to cancel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt, TryStreamExt};
+use iceberg::expr::Predicate;
+use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
 use iceberg::spec::{
-    DataContentType, DataFile, Datum, ManifestStatus, PrimitiveLiteral, Schema, Struct, StructType,
-    TableMetadata, Type,
+    DataContentType, DataFile, DataFileBuilder, Datum, ManifestContentType, ManifestStatus,
+    PrimitiveLiteral, Schema, Struct, StructType, TableMetadata, Type,
 };
 use iceberg::table::Table;
 use serde::{Deserialize, Serialize};
@@ -54,10 +55,11 @@ use serde_json::{Map, Value, json};
 
 use super::extract::{Json, TablePath};
 use super::guard::{self, Target};
+use super::restrictions::RowFilter;
 use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, Obligations, RequestFacts};
 use crate::error::{AppError, Result};
-use crate::predicate::{CaseSensitivity, parse_policy_predicate, parse_predicate};
+use crate::predicate::{CaseSensitivity, ColumnHistory, Filter, single_value_json};
 
 /// Most files one plan may return.
 ///
@@ -196,7 +198,8 @@ pub async fn plan_table_scan(
     // names files the caller has no way to fetch. Pre-signing them here is what
     // closes that loop — and it is the only delegation whose scope is *exactly*
     // the set policy permits, because the set was computed one line above.
-    let presigned = presign_planned_files(&state, &authorized, &loaded, &mut tasks).await?;
+    let presigned =
+        presign_planned_files(&state, &authorized, table.namespace(), &loaded, &mut tasks).await?;
 
     // Graded against the snapshot this plan read, which is what the files it
     // names were written under.
@@ -243,19 +246,16 @@ pub async fn plan_table_scan(
 async fn presign_planned_files(
     state: &AppState,
     authorized: &guard::Authorized,
-    table: &iceberg::table::Table,
+    namespace: &iceberg::NamespaceIdent,
+    table: &Table,
     plan: &mut CompletedPlan,
 ) -> Result<usize> {
     if authorized.obligations.is_empty() || !state.signing.enabled {
         return Ok(0);
     }
 
-    // The same bound vending answers, asked the same way: this server pre-signs
-    // only for storage it manages. A mount's files belong to somebody else, and
-    // a remote reporting a location inside *this* warehouse must not earn a URL
-    // for it.
     let location = table.metadata().location().to_string();
-    if !crate::location::is_vendable(state.request_signer.allowed_prefixes(), &location) {
+    if !super::sign::signs_for(state, namespace, &location).await {
         return Ok(0);
     }
 
@@ -509,11 +509,13 @@ async fn build_plan(
         _ => metadata.current_schema().clone(),
     };
 
-    // The client's `case-sensitive` flag governs *binding*, so it reaches the
-    // predicate reader as well as the scan builder. The policy filter binds the
-    // same way: a caller scanning case-insensitively and a policy filter refused
-    // for a case mismatch would be a restriction that silently stops applying.
+    // Governs the names the *client* sent. What policy means by a name does not
+    // depend on how the client asks.
     let case = CaseSensitivity::from_flag(request.case_sensitive);
+
+    let columns = ColumnHistory::from(metadata);
+    let masked = masked_field_ids(&columns, obligations);
+    refuse_masked_partition_columns(metadata, &columns, &masked)?;
 
     // Validated before the empty-table shortcut below. A malformed filter must
     // be a `400` whether or not the table happens to hold data yet: accepting
@@ -522,32 +524,20 @@ async fn build_plan(
     let requested = request
         .filter
         .as_ref()
-        .map(|json| parse_predicate(json, &schema, case))
+        .map(|json| Filter::request(json, &schema, case))
         .transpose()
         .map_err(AppError::from)?;
-
-    // What policy permits this caller to see, as a predicate. Permits grant, so
-    // the matching filters are OR-ed; the scan is the conjunction of that and
-    // whatever the client asked for.
-    let filter = match (requested, policy_predicate(obligations, &schema, case)) {
-        (Some(requested), Some(policy)) => Some(requested.and(policy)),
-        (Some(only), None) | (None, Some(only)) => Some(only),
-        (None, None) => None,
-    };
-
-    // Resolved once per plan, and before anything is served: a mask that names no
-    // column in this schema refuses the request here rather than withholding
-    // nothing further down.
-    let masked = masked_field_ids(metadata, obligations)?;
-
-    refuse_masked_partition_columns(metadata, &masked)?;
-
+    if let Some(filter) = &requested {
+        refuse_masked_filter(filter, &columns, &masked)?;
+    }
+    validate_select(request.select.as_deref(), &schema, case)?;
     let stats_fields = stats_field_ids(request.stats_fields.as_deref(), &schema, case, &masked)?;
 
+    let policy = RowFilter::bind(&columns, obligations);
     // The residual carries the policy filter too, or a cooperating engine
     // applies only half of what the plan was built from — and the half it drops
     // is the one policy cares about.
-    let residual = residual_filter(request.filter.as_ref(), obligations, &schema);
+    let residual = residual_filter(request.filter.as_ref(), policy.as_ref());
 
     // A table with no snapshot has no files. That is a complete plan, not an
     // error: `CREATE TABLE` then `SELECT` is an ordinary sequence.
@@ -560,23 +550,32 @@ async fn build_plan(
         });
     };
 
+    // `iceberg` binds a filter to the snapshot's own schema, by name. Both halves
+    // are written for that schema, from field ids, so a column renamed since the
+    // snapshot still prunes by its own bounds and by no other's.
+    let written = snapshot.schema(metadata).map_err(AppError::from)?;
+    let predicates = [
+        requested.map(|filter| filter.widened_predicate(&written)),
+        policy.map(|filter| filter.predicate(&written)),
+    ];
+
+    // `select` is not passed on: a content file is described whole, so a
+    // projection could only make the scan refuse a column newer than the
+    // snapshot.
     let mut scan = table
         .scan()
         .snapshot_id(snapshot.snapshot_id())
-        .with_case_sensitive(request.case_sensitive);
-    if let Some(filter) = filter {
+        .with_case_sensitive(true)
+        .select_all();
+    if let Some(filter) = predicates.into_iter().flatten().reduce(Predicate::and) {
         scan = scan.with_filter(filter);
     }
-    scan = match request.select.as_ref() {
-        Some(columns) => scan.select(columns.clone()),
-        None => scan.select_all(),
-    };
 
     // One more than the limit, and no further. Collecting the whole stream and
     // then measuring it would make an unbounded scan an unbounded allocation —
     // the refusal would arrive only after the memory it exists to avoid had
     // already been taken.
-    let tasks: Vec<iceberg::scan::FileScanTask> = scan
+    let tasks: Vec<FileScanTask> = scan
         .build()
         .map_err(AppError::from)?
         .plan_files()
@@ -597,83 +596,65 @@ async fn build_plan(
     // Statistics are sent only for the fields the client named, and delete files
     // have to be described in full — both need the manifest entry rather than
     // the scan task, so the manifests are re-read only when one of them applies.
-    let delete_paths: HashSet<&str> = tasks
+    //
+    // Ordered, because two identical requests must produce identical responses,
+    // or a client that caches or diffs a plan sees churn that is not in the
+    // table.
+    let deletes: BTreeSet<ContentKey> = tasks
         .iter()
-        .flat_map(|task| task.deletes().iter().map(|d| d.file_path.as_str()))
+        .flat_map(|task| task.deletes().iter().map(ContentKey::of_delete))
         .collect();
+    let mut wanted: HashSet<ContentKey> = deletes.iter().cloned().collect();
+    if stats_fields.is_some() {
+        wanted.extend(
+            tasks
+                .iter()
+                .map(|task| ContentKey::of_path(task.data_file_path())),
+        );
+    }
+    let files = read_manifest_files(table, snapshot, &wanted, stats_fields.is_some()).await?;
 
-    let wanted: HashSet<&str> = if stats_fields.is_some() {
-        tasks
-            .iter()
-            .map(|task| task.data_file_path())
-            .chain(delete_paths.iter().copied())
-            .collect()
-    } else {
-        delete_paths.iter().copied().collect()
+    let encoder = Encoder {
+        schema: &schema,
+        partition_types: partition_types(metadata),
+        stats_fields,
     };
-
-    let files = if wanted.is_empty() {
-        HashMap::new()
-    } else {
-        read_manifest_files(table, snapshot, &wanted).await?
-    };
-
-    let partition_types = partition_types(metadata);
 
     // Delete files first: a task references them by index into this list.
-    //
-    // Ordered, because `delete_paths` is a set: two identical requests must
-    // produce identical responses, or a client that caches or diffs a plan sees
-    // churn that is not in the table.
-    let mut ordered_deletes: Vec<&str> = delete_paths.iter().copied().collect();
-    ordered_deletes.sort_unstable();
-
-    let mut delete_index: HashMap<String, usize> = HashMap::new();
-    let mut delete_files = Vec::new();
-    for path in &ordered_deletes {
-        let (file, spec_id) = files.get(*path).ok_or_else(|| {
+    let mut delete_index: HashMap<&ContentKey, usize> = HashMap::new();
+    let mut delete_files = Vec::with_capacity(deletes.len());
+    for key in &deletes {
+        let (file, spec_id) = files.get(key).ok_or_else(|| {
             AppError::Internal(format!(
-                "the scan referenced delete file '{path}', which is not in the snapshot's \
-                 manifests"
+                "the scan referenced delete file '{}', which is not in the snapshot's \
+                 manifests",
+                key.path
             ))
         })?;
-        delete_index.insert((*path).to_string(), delete_files.len());
-        delete_files.push(content_file_json(
-            file,
-            *spec_id,
-            &schema,
-            &partition_types,
-            stats_fields.as_ref(),
-        )?);
+        delete_index.insert(key, delete_files.len());
+        delete_files.push(encoder.content_file(file, *spec_id)?);
     }
 
     let mut file_scan_tasks = Vec::with_capacity(tasks.len());
     for task in &tasks {
-        let data_file = match files.get(task.data_file_path()) {
-            Some((file, spec_id)) => content_file_json(
-                file,
-                *spec_id,
-                &schema,
-                &partition_types,
-                stats_fields.as_ref(),
-            )?,
-            None => data_file_json_from_task(task, &partition_types)?,
+        let data_file = match files.get(&ContentKey::of_path(task.data_file_path())) {
+            Some((file, spec_id)) => encoder.content_file(file, *spec_id)?,
+            None => {
+                let (file, spec_id) = data_file_of(task)?;
+                encoder.content_file(&file, spec_id)?
+            }
         };
 
         let mut entry = Map::new();
         entry.insert("data-file".to_string(), data_file);
 
         if !task.deletes().is_empty() {
-            let references: Vec<Value> = task
+            let references: Vec<usize> = task
                 .deletes()
                 .iter()
-                .filter_map(|d| delete_index.get(&d.file_path))
-                .map(|index| json!(index))
+                .map(|delete| delete_index[&ContentKey::of_delete(delete)])
                 .collect();
-            entry.insert(
-                "delete-file-references".to_string(),
-                Value::Array(references),
-            );
+            entry.insert("delete-file-references".to_string(), json!(references));
         }
 
         // The same residual on every task, rather than one narrowed per file.
@@ -699,20 +680,67 @@ fn new_plan_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Reads the snapshot's manifests, keeping the entries `wanted` names.
+/// What identifies one content file.
+///
+/// Writers pack many deletion vectors into one Puffin file, so its path names
+/// several; the blob's offset and length tell them apart. Any other file is its
+/// path alone.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ContentKey {
+    path: String,
+    offset: Option<i64>,
+    size: Option<i64>,
+}
+
+impl ContentKey {
+    fn of_path(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            offset: None,
+            size: None,
+        }
+    }
+
+    fn of_file(file: &DataFile) -> Self {
+        Self {
+            path: file.file_path().to_string(),
+            offset: file.content_offset(),
+            size: file.content_size_in_bytes(),
+        }
+    }
+
+    fn of_delete(delete: &FileScanTaskDeleteFile) -> Self {
+        Self {
+            path: delete.file_path.clone(),
+            offset: delete.content_offset,
+            size: delete.content_size_in_bytes,
+        }
+    }
+}
+
+/// Reads the snapshot's manifests, keeping the entries `wanted` names. Data
+/// manifests are skipped unless `data` says some of those are data files.
 async fn read_manifest_files(
     table: &Table,
     snapshot: &iceberg::spec::SnapshotRef,
-    wanted: &HashSet<&str>,
-) -> Result<HashMap<String, (DataFile, i32)>> {
+    wanted: &HashSet<ContentKey>,
+    data: bool,
+) -> Result<HashMap<ContentKey, (DataFile, i32)>> {
+    let mut found = HashMap::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+
     let manifest_list = table
         .manifest_list_reader(snapshot)
         .load()
         .await
         .map_err(AppError::from)?;
 
-    let mut found = HashMap::new();
     for manifest_file in manifest_list.entries() {
+        if !data && manifest_file.content == ManifestContentType::Data {
+            continue;
+        }
         let manifest = table
             .manifest_reader()
             .read(manifest_file)
@@ -723,12 +751,12 @@ async fn read_manifest_files(
             if entry.status() == ManifestStatus::Deleted {
                 continue;
             }
-            let path = entry.data_file().file_path();
-            if wanted.contains(path) {
+            let key = ContentKey::of_file(entry.data_file());
+            if wanted.contains(&key) {
                 // The spec id belongs to the manifest, not to the entry: a
                 // `DataFile` does not carry it in public API.
                 found.insert(
-                    path.to_string(),
+                    key,
                     (entry.data_file().clone(), manifest_file.partition_spec_id),
                 );
             }
@@ -746,89 +774,46 @@ async fn read_manifest_files(
 /// included.
 ///
 /// A `@column_mask` names a column and a `commitTable` may rename one, so a name
-/// that does not resolve is **two different facts**, and the table's schema
-/// history is what separates them:
-///
-/// - resolves in an **older** schema — renamed or dropped out from under the
-///   policy, so the mask now withholds nothing: [`AppError::Forbidden`];
-/// - resolves in **no** schema this table ever had — a broad permit's mask that
-///   is about other tables, so there is nothing here to withhold: skipped.
-///
-/// Ids rather than names because an id survives a rename, which is why the spec
-/// addresses restrictions by field id too.
-///
-/// # Errors
-///
-/// [`AppError::Forbidden`] naming a mask whose column this table has dropped or
-/// renamed.
+/// covers **every field that carried it in any schema of the table**: after
+/// `ssn` is renamed and a new `ssn` added, both are withheld. A name no schema
+/// ever had is a broad permit's mask about other tables, and covers nothing.
 pub(crate) fn masked_field_ids(
-    metadata: &iceberg::spec::TableMetadata,
+    columns: &ColumnHistory<'_>,
     obligations: &Obligations,
-) -> Result<HashSet<i32>> {
-    let mut masked: Option<HashSet<i32>> = None;
-    for mask in &obligations.column_masks {
-        let ids = mask_field_ids(metadata, mask)?;
-        masked = Some(match masked {
-            None => ids,
-            Some(acc) => acc.intersection(&ids).copied().collect(),
-        });
-    }
-    Ok(masked.unwrap_or_default())
+) -> HashSet<i32> {
+    obligations
+        .column_masks
+        .iter()
+        .map(|mask| mask_field_ids(columns, mask))
+        .reduce(|all, ids| all.intersection(&ids).copied().collect())
+        .unwrap_or_default()
 }
 
 /// The field-ids one permit's mask withholds on this table, nested fields
 /// included. Intersected across permits only after this expansion, so a permit
 /// masking the struct `user` and another masking `user.ssn` both withhold
 /// `user.ssn`.
-fn mask_field_ids(
-    metadata: &iceberg::spec::TableMetadata,
-    mask: &crate::auth::Mask,
-) -> Result<HashSet<i32>> {
-    let schema = metadata.current_schema();
+fn mask_field_ids(columns: &ColumnHistory<'_>, mask: &crate::auth::Mask) -> HashSet<i32> {
+    let named = mask.columns.iter().flat_map(|name| columns.carriers(name));
     let mut ids: HashSet<i32> = mask
         .field_ids
         .iter()
         .copied()
-        .filter(|id| schema.field_by_id(*id).is_some())
+        .filter(|id| columns.field(*id).is_some())
+        .chain(named)
         .collect();
-
-    for column in &mask.columns {
-        let Some(field) = schema
-            .field_by_name(column)
-            .or_else(|| schema.field_by_name_case_insensitive(column))
-        else {
-            // Not in the current schema. Was it ever?
-            let once_had = metadata.schemas_iter().any(|past| {
-                past.field_by_name(column).is_some()
-                    || past.field_by_name_case_insensitive(column).is_some()
-            });
-            if once_had {
-                return Err(AppError::Forbidden(format!(
-                    "Policy withholds the column '{column}', which this table had and no \
-                     longer has — it was renamed or dropped. The mask now withholds \
-                     nothing, so the request is refused rather than served with the \
-                     restriction quietly missing. Update the policy to the current name, \
-                     or mask by label so a rename cannot escape it."
-                )));
-            }
-            // This table never had it, so the mask is about other tables and
-            // there is nothing here to withhold.
-            continue;
-        };
-        ids.insert(field.id);
-    }
 
     // A mask on a struct covers everything under it, walked structurally rather
     // than inferred from the dotted path. Iceberg *renders* a nested field as
     // `user.address.zip`, but nothing forbids a top-level column literally named
     // `user.address` — and a prefix test cannot tell the two apart. The nesting
     // is in the schema; there is no need to guess at it.
-    let nested: Vec<i32> = ids
-        .iter()
-        .flat_map(|id| descendant_ids(schema, *id))
+    let nested: Vec<i32> = columns
+        .schemas()
+        .flat_map(|schema| ids.iter().flat_map(|id| descendant_ids(schema, *id)))
         .collect();
     ids.extend(nested);
-    Ok(ids)
+    ids
 }
 
 /// Every field id nested beneath `id`, by walking the schema's own structure.
@@ -902,9 +887,8 @@ pub(crate) fn parent_ids(schema: &Schema) -> HashMap<i32, i32> {
 ///
 /// Statistics carry a column's minimum and maximum value, so sending them for a
 /// masked column publishes exactly what the mask hides. The check is on the
-/// **field id** resolved by [`masked_field_ids`], so a mask on a struct covers
-/// the fields beneath it and a renamed column has already been refused rather
-/// than silently matching nothing.
+/// **field id** resolved by [`masked_field_ids`], so a mask covers the fields
+/// beneath a struct and follows a renamed column.
 ///
 /// The field the *client* named resolves with the request's own
 /// `case-sensitive` flag, like every other column reference in a plan — see
@@ -912,7 +896,7 @@ pub(crate) fn parent_ids(schema: &Schema) -> HashMap<i32, i32> {
 ///
 /// # Errors
 ///
-/// [`AppError::BadRequest`] naming a field the schema does not have, or
+/// [`AppError::InvalidArgument`] naming a field the schema does not have, or
 /// [`AppError::Forbidden`] naming one policy withholds.
 fn stats_field_ids(
     names: Option<&[String]>,
@@ -924,35 +908,56 @@ fn stats_field_ids(
 
     let mut ids = HashSet::new();
     for name in names {
-        let field = match case {
-            CaseSensitivity::Sensitive => schema.field_by_name(name),
-            CaseSensitivity::Insensitive => schema.field_by_name_case_insensitive(name),
-        }
-        .ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "stats-fields names '{name}', which this table has no"
-            ))
-        })?;
-
-        // Statistics carry a column's minimum and maximum value, so sending
-        // them for a masked column publishes exactly what the mask hides. The
-        // comparison is on the **field id**, resolved once by
-        // [`masked_field_ids`], so a policy naming a struct withholds the fields
-        // beneath it and a policy naming a renamed column has already been
-        // refused rather than silently matching nothing.
-        if masked.contains(&field.id) {
-            let resolved = schema
-                .name_by_field_id(field.id)
-                .unwrap_or(field.name.as_str());
+        let id = case.resolve(schema, name).map_err(AppError::from)?;
+        if masked.contains(&id) {
+            let resolved = schema.name_by_field_id(id).unwrap_or(name);
             return Err(AppError::Forbidden(format!(
                 "Policy withholds the column '{resolved}', and its statistics would name \
                  its minimum and maximum values."
             )));
         }
 
-        ids.insert(field.id);
+        ids.insert(id);
     }
     Ok(Some(ids))
+}
+
+/// Refuses a client's filter over a masked column.
+///
+/// Pruning compares the filter with the column's bounds, so which files come
+/// back answers "is there a value like this?" — and enough such questions read
+/// the column. The policy's own filter is exempt: the caller does not choose it.
+///
+/// # Errors
+///
+/// [`AppError::Forbidden`] naming the column.
+fn refuse_masked_filter(
+    filter: &Filter,
+    columns: &ColumnHistory<'_>,
+    masked: &HashSet<i32>,
+) -> Result<()> {
+    match filter.field_ids().iter().find(|id| masked.contains(id)) {
+        None => Ok(()),
+        Some(id) => Err(AppError::Forbidden(format!(
+            "Policy withholds the column '{}', and filtering on it would reveal which \
+             values it holds. Remove it from the filter.",
+            columns.name(*id)
+        ))),
+    }
+}
+
+/// Checks that `select` names columns this table has.
+///
+/// # Errors
+///
+/// [`AppError::InvalidArgument`] naming the first it does not.
+fn validate_select(names: Option<&[String]>, schema: &Schema, case: CaseSensitivity) -> Result<()> {
+    for name in names.unwrap_or_default() {
+        if !iceberg::metadata_columns::is_metadata_column_name(name) {
+            case.resolve(schema, name).map_err(AppError::from)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a plan that could not be served without publishing a masked column.
@@ -982,7 +987,8 @@ fn stats_field_ids(
 ///
 /// [`AppError::Forbidden`] naming the column.
 fn refuse_masked_partition_columns(
-    metadata: &iceberg::spec::TableMetadata,
+    metadata: &TableMetadata,
+    columns: &ColumnHistory<'_>,
     masked: &HashSet<i32>,
 ) -> Result<()> {
     if masked.is_empty() {
@@ -998,10 +1004,7 @@ fn refuse_masked_partition_columns(
         .flat_map(|spec| spec.fields())
     {
         if masked.contains(&field.source_id) {
-            let column = metadata
-                .current_schema()
-                .name_by_field_id(field.source_id)
-                .map_or_else(|| format!("#{}", field.source_id), str::to_string);
+            let column = columns.name(field.source_id);
             return Err(AppError::Forbidden(format!(
                 "Policy withholds the column '{column}', and this table is partitioned on \
                  it. Every file in a scan plan carries its partition values, and Iceberg \
@@ -1014,93 +1017,17 @@ fn refuse_masked_partition_columns(
     Ok(())
 }
 
-/// What policy permits this caller to see, as one predicate.
-///
-/// The matching permits' filters are OR-ed, because permits grant: a caller
-/// matched by a permit allowing `region = 'EU'` and one allowing
-/// `region = 'US'` sees both. `None` means unrestricted, which is also what an
-/// unannotated permit produces.
-///
-/// # A branch this table cannot carry selects nothing
-///
-/// Never widened, which is why this parses with
-/// [`parse_policy_predicate`](crate::predicate::parse_policy_predicate) rather
-/// than the ordinary reader: a term the catalog cannot bind is *widened* in a
-/// client's filter, where a superset costs time and not correctness, and
-/// widening a restriction inverts it — `@row_filter("region = 'EU'")` would
-/// quietly become no filter at all.
-///
-/// But refusing the plan is not the other option, and used to be. A broad permit
-/// is the ordinary shape — `resource in Tenant::"acme"` carrying a filter on
-/// `region` reaches every table in the tenant, and most have no `region` column —
-/// so refusing breaks planning for most of a tenant. Worse, it is incoherent with
-/// the answer the same filter already gets on the wire: `loadTable` publishes it
-/// as the constant `false` and, because the table carries obligations, also sends
-/// `scan-planning-mode: server`. A client that obeys that instruction was being
-/// told it **must** plan here and then refused when it did.
-///
-/// So an unbindable branch contributes `AlwaysFalse` to the disjunction, which is
-/// what [`super::restrictions`] publishes for the same branch, arrived at by the
-/// same argument. Whole-branch rather than per-term, so the plan and the
-/// published restriction cannot disagree about which rows are withheld: `false`
-/// is the identity under OR, so other permits' branches still grant what they
-/// grant, and a filter whose every branch is unbindable selects no files at all —
-/// metadata readable, no rows, exactly as published.
-fn policy_predicate(
-    obligations: &Obligations,
-    schema: &iceberg::spec::SchemaRef,
-    case: CaseSensitivity,
-) -> Option<iceberg::expr::Predicate> {
-    let mut combined: Option<iceberg::expr::Predicate> = None;
-
-    for filter in &obligations.row_filters {
-        let predicate = parse_policy_predicate(filter, schema, case).unwrap_or_else(|reason| {
-            tracing::warn!(
-                reason = %reason,
-                "A policy row filter cannot be bound to this table; it selects no files, \
-                 matching the `false` this table's read-restrictions publish"
-            );
-            iceberg::expr::Predicate::AlwaysFalse
-        });
-        combined = Some(match combined {
-            Some(existing) => existing.or(predicate),
-            None => predicate,
-        });
-    }
-
-    combined
-}
-
 /// The filter the client must still apply to the rows it reads — sent only
 /// when policy restricts the rows.
 ///
-/// The client's own filter conjoined with what policy permits. Without a
-/// policy half there is nothing to send: the reader derives the residual from
-/// the filter it planned with, as the Iceberg expressions spec recommends. Both halves are
-/// needed: pruning is conservative, so a file that survives may hold rows the
-/// policy filter excludes, and an engine that applied only the half it sent
-/// would read them.
-///
-/// # The policy half is the published one, not the raw annotation
-///
-/// It comes from [`super::restrictions::row_filter`] — the same function that
-/// builds `required-row-filter` on `loadTable` — so the two cannot disagree.
-/// That matters for the branch this table cannot carry: the annotation names a
-/// column this schema does not have, and handing it over raw gives a conforming
-/// reader a filter it cannot apply, which the spec says it must then fail the
-/// query over. The published form says `false` for that branch, which the reader
-/// can apply, and which is what [`policy_predicate`] already pruned by.
-fn residual_filter(
-    requested: Option<&Value>,
-    obligations: &Obligations,
-    schema: &iceberg::spec::Schema,
-) -> Option<Value> {
-    // Without a policy half the residual would be the client's own filter,
-    // echoed on every task. The expressions spec asks a service to omit it
-    // ("Compatibility with REST catalog expressions"): a reader then derives it
-    // from the filter it sent, and a large `IN` list is not repeated per task.
-    let policy = super::restrictions::row_filter(schema, obligations)?;
-
+/// The client's own filter conjoined with the published form of the policy's:
+/// pruning is conservative, so a file that survives may hold rows the policy
+/// excludes. Without a policy half the residual would be the client's own
+/// filter, echoed on every task; the expressions spec asks a service to omit it
+/// ("Compatibility with REST catalog expressions"), and the reader derives it
+/// from the filter it sent.
+fn residual_filter(requested: Option<&Value>, policy: Option<&RowFilter>) -> Option<Value> {
+    let policy = policy?.to_json();
     Some(match requested {
         Some(requested) => json!({ "type": "and", "left": requested, "right": policy }),
         None => policy,
@@ -1111,148 +1038,140 @@ fn residual_filter(
 // Encoding a content file
 // ============================================================================
 
-/// Encodes a `DataFile` in the spec's `ContentFile` shape.
-///
-/// `partition_types` maps a partition spec id to the tuple type its files carry;
-/// see [`partition_types`] for why the value's declared type is needed.
-fn content_file_json(
-    file: &DataFile,
-    spec_id: i32,
-    schema: &Schema,
-    partition_types: &HashMap<i32, StructType>,
-    stats_fields: Option<&HashSet<i32>>,
-) -> Result<Value> {
-    let mut out = Map::new();
-
-    out.insert(
-        "content".to_string(),
-        json!(match file.content_type() {
-            DataContentType::Data => "data",
-            DataContentType::PositionDeletes => "position-deletes",
-            DataContentType::EqualityDeletes => "equality-deletes",
-        }),
-    );
-    out.insert("file-path".to_string(), json!(file.file_path()));
-    out.insert(
-        "file-format".to_string(),
-        json!(file.file_format().to_string().to_lowercase()),
-    );
-    out.insert("spec-id".to_string(), json!(spec_id));
-    out.insert(
-        "partition".to_string(),
-        Value::Array(partition_json(
-            file.partition(),
-            partition_types.get(&spec_id),
-        )?),
-    );
-    out.insert(
-        "file-size-in-bytes".to_string(),
-        json!(file.file_size_in_bytes()),
-    );
-    out.insert("record-count".to_string(), json!(file.record_count()));
-
-    if let Some(key_metadata) = file.key_metadata() {
-        out.insert("key-metadata".to_string(), json!(to_hex(key_metadata)));
-    }
-    if let Some(offsets) = file.split_offsets()
-        && !offsets.is_empty()
-    {
-        out.insert("split-offsets".to_string(), json!(offsets));
-    }
-    if let Some(sort_order_id) = file.sort_order_id() {
-        out.insert("sort-order-id".to_string(), json!(sort_order_id));
-    }
-    if let Some(first_row_id) = file.first_row_id() {
-        out.insert("first-row-id".to_string(), json!(first_row_id));
-    }
-    if let Some(equality_ids) = file.equality_ids()
-        && !equality_ids.is_empty()
-    {
-        out.insert("equality-ids".to_string(), json!(equality_ids));
-    }
-    if let Some(referenced) = referenced_data_file(file) {
-        out.insert("referenced-data-file".to_string(), json!(referenced));
-    }
-    if let Some(offset) = file.content_offset() {
-        out.insert("content-offset".to_string(), json!(offset));
-    }
-    if let Some(size) = file.content_size_in_bytes() {
-        out.insert("content-size-in-bytes".to_string(), json!(size));
-    }
-
-    // Column statistics are sent only for the fields the client named. They
-    // carry the min and max value of every column they describe, so sending
-    // them unasked publishes the contents of columns a mask would hide.
-    if let Some(wanted) = stats_fields {
-        insert_count_map(&mut out, "column-sizes", file.column_sizes(), wanted);
-        insert_count_map(&mut out, "value-counts", file.value_counts(), wanted);
-        insert_count_map(
-            &mut out,
-            "null-value-counts",
-            file.null_value_counts(),
-            wanted,
-        );
-        insert_count_map(
-            &mut out,
-            "nan-value-counts",
-            file.nan_value_counts(),
-            wanted,
-        );
-        insert_value_map(
-            &mut out,
-            "lower-bounds",
-            file.lower_bounds(),
-            wanted,
-            schema,
-        )?;
-        insert_value_map(
-            &mut out,
-            "upper-bounds",
-            file.upper_bounds(),
-            wanted,
-            schema,
-        )?;
-    }
-
-    Ok(Value::Object(out))
+/// Encodes content files in the spec's `ContentFile` shape.
+struct Encoder<'a> {
+    /// The schema bounds are typed by.
+    schema: &'a Schema,
+    /// Each partition spec's tuple type; see [`partition_types`].
+    partition_types: HashMap<i32, StructType>,
+    /// The fields the client asked statistics for.
+    stats_fields: Option<HashSet<i32>>,
 }
 
-/// Encodes what a scan task knows, for the common case where the manifests were
-/// not re-read.
-///
-/// The spec marks statistics optional, so a task without them is complete — and
-/// a client that wants them asks with `stats-fields`.
-fn data_file_json_from_task(
-    task: &iceberg::scan::FileScanTask,
-    partition_types: &HashMap<i32, StructType>,
-) -> Result<Value> {
-    let mut out = Map::new();
+impl Encoder<'_> {
+    fn content_file(&self, file: &DataFile, spec_id: i32) -> Result<Value> {
+        let mut out = Map::new();
 
-    out.insert("content".to_string(), json!("data"));
-    out.insert("file-path".to_string(), json!(task.data_file_path()));
-    out.insert(
-        "file-format".to_string(),
-        json!(task.data_file_format().to_string().to_lowercase()),
-    );
-    let spec_id = task.partition_spec().map_or(0, |spec| spec.spec_id());
-    out.insert("spec-id".to_string(), json!(spec_id));
-    out.insert(
-        "partition".to_string(),
-        Value::Array(match task.partition() {
-            Some(partition) => partition_json(partition, partition_types.get(&spec_id))?,
-            None => Vec::new(),
-        }),
-    );
-    out.insert(
-        "file-size-in-bytes".to_string(),
-        json!(task.file_size_in_bytes()),
-    );
-    out.insert("record-count".to_string(), json!(task.record_count()));
-    if let Some(first_row_id) = task.first_row_id() {
-        out.insert("first-row-id".to_string(), json!(first_row_id));
+        out.insert(
+            "content".to_string(),
+            json!(match file.content_type() {
+                DataContentType::Data => "data",
+                DataContentType::PositionDeletes => "position-deletes",
+                DataContentType::EqualityDeletes => "equality-deletes",
+            }),
+        );
+        out.insert("file-path".to_string(), json!(file.file_path()));
+        out.insert(
+            "file-format".to_string(),
+            json!(file.file_format().to_string().to_lowercase()),
+        );
+        out.insert("spec-id".to_string(), json!(spec_id));
+        out.insert(
+            "partition".to_string(),
+            Value::Array(partition_json(
+                file.partition(),
+                self.partition_types.get(&spec_id),
+            )?),
+        );
+        out.insert(
+            "file-size-in-bytes".to_string(),
+            json!(file.file_size_in_bytes()),
+        );
+        out.insert("record-count".to_string(), json!(file.record_count()));
+
+        if let Some(key_metadata) = file.key_metadata() {
+            out.insert("key-metadata".to_string(), json!(to_hex(key_metadata)));
+        }
+        if let Some(offsets) = file.split_offsets()
+            && !offsets.is_empty()
+        {
+            out.insert("split-offsets".to_string(), json!(offsets));
+        }
+        if let Some(sort_order_id) = file.sort_order_id() {
+            out.insert("sort-order-id".to_string(), json!(sort_order_id));
+        }
+        if let Some(first_row_id) = file.first_row_id() {
+            out.insert("first-row-id".to_string(), json!(first_row_id));
+        }
+        if let Some(equality_ids) = file.equality_ids()
+            && !equality_ids.is_empty()
+        {
+            out.insert("equality-ids".to_string(), json!(equality_ids));
+        }
+        if let Some(referenced) = referenced_data_file(file) {
+            out.insert("referenced-data-file".to_string(), json!(referenced));
+        }
+        if let Some(offset) = file.content_offset() {
+            out.insert("content-offset".to_string(), json!(offset));
+        }
+        if let Some(size) = file.content_size_in_bytes() {
+            out.insert("content-size-in-bytes".to_string(), json!(size));
+        }
+
+        // Column statistics are sent only for the fields the client named. They
+        // carry the min and max value of every column they describe, so sending
+        // them unasked publishes the contents of columns a mask would hide.
+        if let Some(wanted) = &self.stats_fields {
+            insert_count_map(&mut out, "column-sizes", file.column_sizes(), wanted);
+            insert_count_map(&mut out, "value-counts", file.value_counts(), wanted);
+            insert_count_map(
+                &mut out,
+                "null-value-counts",
+                file.null_value_counts(),
+                wanted,
+            );
+            insert_count_map(
+                &mut out,
+                "nan-value-counts",
+                file.nan_value_counts(),
+                wanted,
+            );
+            insert_value_map(
+                &mut out,
+                "lower-bounds",
+                file.lower_bounds(),
+                wanted,
+                self.schema,
+            )?;
+            insert_value_map(
+                &mut out,
+                "upper-bounds",
+                file.upper_bounds(),
+                wanted,
+                self.schema,
+            )?;
+        }
+
+        Ok(Value::Object(out))
     }
+}
 
-    Ok(Value::Object(out))
+/// The data file a scan task reads, and its partition spec, for the common case
+/// where the data manifests were not re-read.
+///
+/// A task does not carry the file's split offsets, sort order or statistics,
+/// all of which the spec makes optional.
+fn data_file_of(task: &FileScanTask) -> Result<(DataFile, i32)> {
+    let spec_id = task.partition_spec().map_or(0, |spec| spec.spec_id());
+    let record_count = task.record_count().ok_or_else(|| {
+        AppError::Internal(format!(
+            "the scan split '{}', which a plan describes whole",
+            task.data_file_path()
+        ))
+    })?;
+    let file = DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path(task.data_file_path().to_string())
+        .file_format(task.data_file_format())
+        .partition(task.partition().cloned().unwrap_or_else(Struct::empty))
+        .partition_spec_id(spec_id)
+        .record_count(record_count)
+        .file_size_in_bytes(task.file_size_in_bytes())
+        .key_metadata(task.key_metadata().map(<[u8]>::to_vec))
+        .first_row_id(task.first_row_id())
+        .build()
+        .map_err(|e| AppError::Internal(format!("could not describe a planned file: {e}")))?;
+    Ok((file, spec_id))
 }
 
 /// The type of every partition tuple this snapshot's files can carry, by spec id.
@@ -1306,10 +1225,9 @@ fn partition_json(partition: &Struct, fields: Option<&StructType>) -> Result<Vec
         .enumerate()
         .map(|(index, literal)| match (literal, declared.get(index)) {
             (None, _) => Ok(Value::Null),
-            (Some(literal), Some(field)) => literal
-                .clone()
-                .try_into_json(&field.field_type)
-                .map_err(AppError::from),
+            (Some(literal), Some(field)) => {
+                single_value_json(literal.clone(), &field.field_type).map_err(AppError::from)
+            }
             (Some(literal), None) => literal_json(literal),
         })
         .collect()
@@ -1394,11 +1312,7 @@ fn insert_value_map(
             .field_by_id(*id)
             .map(|field| field.field_type.as_ref().clone())
             .unwrap_or_else(|| Type::Primitive(datum.data_type().clone()));
-        encoded.push(
-            iceberg::spec::Literal::from(datum.clone())
-                .try_into_json(&field_type)
-                .map_err(AppError::from)?,
-        );
+        encoded.push(single_value_json(datum.clone().into(), &field_type).map_err(AppError::from)?);
     }
 
     out.insert(name.to_string(), json!({ "keys": keys, "values": encoded }));
@@ -1420,20 +1334,21 @@ mod tests {
     /// the file from the scan task, the stats path from the manifest entry, and
     /// both must describe the same file the same way.
     #[test]
-    fn the_default_path_carries_the_first_row_id() {
-        fn task(first_row_id: Option<i64>) -> iceberg::scan::FileScanTask {
+    fn the_default_path_carries_the_row_id_and_the_key() {
+        fn task(first_row_id: Option<i64>) -> FileScanTask {
             let schema = Schema::builder()
                 .with_fields(vec![
                     NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
                 ])
                 .build()
                 .unwrap();
-            iceberg::scan::FileScanTask::builder()
+            FileScanTask::builder()
                 .with_file_size_in_bytes(10)
                 .with_start(0)
                 .with_length(10)
                 .with_record_count(Some(5))
                 .with_first_row_id(first_row_id)
+                .with_key_metadata(Some([0xab, 0x01].into()))
                 .with_data_file_path("memory://wh/db/t/data/a.parquet".to_string())
                 .with_data_file_format(iceberg::spec::DataFileFormat::Parquet)
                 .with_schema(schema.into())
@@ -1443,10 +1358,15 @@ mod tests {
                 .unwrap()
         }
 
-        let with = data_file_json_from_task(&task(Some(1000)), &HashMap::new()).unwrap();
+        let with = encode(&data_file_of(&task(Some(1000))).unwrap().0);
         assert_eq!(with["first-row-id"], json!(1000), "{with}");
+        assert_eq!(
+            with["key-metadata"],
+            json!("ab01"),
+            "an encrypted file cannot be read without it: {with}"
+        );
 
-        let without = data_file_json_from_task(&task(None), &HashMap::new()).unwrap();
+        let without = encode(&data_file_of(&task(None)).unwrap().0);
         assert!(without.get("first-row-id").is_none(), "{without}");
     }
 
@@ -1614,31 +1534,30 @@ mod tests {
                     1,
                     "user",
                     Type::Struct(iceberg::spec::StructType::new(vec![
-                        NestedField::optional(2, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                        NestedField::optional(3, "id", Type::Primitive(PrimitiveType::Long)).into(),
                     ])),
                 )
                 .into(),
                 // A top-level column whose *name* contains a dot.
-                NestedField::optional(3, "user.ssn", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(2, "user.ssn", Type::Primitive(PrimitiveType::String)).into(),
             ])
             .build()
             .expect("schema builds");
 
         let parents = parent_ids(&schema);
         assert_eq!(
-            parents.get(&2),
+            parents.get(&3),
             Some(&1),
             "the nested field really is inside the struct"
         );
         assert_eq!(
-            parents.get(&3),
+            parents.get(&2),
             None,
             "the dotted top-level column is nobody's child"
         );
 
-        let masked = HashSet::from([1, 3]);
-        let projections = super::super::restrictions::read_restrictions(
-            &schema,
+        let projections = super::super::restrictions::for_table(
+            &metadata_with(schema),
             &Obligations {
                 row_filters: Vec::new(),
                 column_masks: vec![crate::auth::Mask::columns([
@@ -1646,7 +1565,6 @@ mod tests {
                     "user.ssn".to_string(),
                 ])],
             },
-            &masked,
         )
         .expect("restrictions build")
         .expect("some restrictions");
@@ -1658,7 +1576,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            HashSet::from([1, 3]),
+            HashSet::from([1, 2]),
             "both masked columns are published; neither swallows the other"
         );
     }
@@ -1667,14 +1585,11 @@ mod tests {
     /// ordinary shape, not an error: `resource in Tenant::"acme"` with a filter
     /// on `region` reaches every table in the tenant and most have no `region`.
     ///
-    /// It must select **no files**, and — this is the part that used to be
-    /// wrong — it must select no files rather than refusing the plan. Such a
-    /// table carries obligations, so its `loadTable` sends
-    /// `scan-planning-mode: server`; refusing here told a conforming client it
-    /// *must* plan through this endpoint and then denied it when it did.
+    /// It selects **no files** rather than refusing the plan: `loadTable` tells the
+    /// client it must plan here, so a refusal would leave it no way to comply.
     #[test]
     fn a_policy_filter_this_table_cannot_carry_selects_nothing() {
-        let schema = std::sync::Arc::new(nested_schema());
+        let schema = nested_schema();
         let obligations = Obligations {
             row_filters: vec![json!({
                 "type": "eq",
@@ -1684,10 +1599,10 @@ mod tests {
             column_masks: Vec::new(),
         };
 
-        let predicate = policy_predicate(&obligations, &schema, CaseSensitivity::Sensitive);
+        let predicate = bind(&schema, &obligations).map(|policy| policy.predicate(&schema));
         assert_eq!(
             predicate,
-            Some(iceberg::expr::Predicate::AlwaysFalse),
+            Some(Predicate::AlwaysFalse),
             "an unbindable branch denies every row instead of refusing the plan"
         );
     }
@@ -1696,7 +1611,7 @@ mod tests {
     /// the filters are OR-ed and `false` is the identity of that union.
     #[test]
     fn an_unbindable_branch_does_not_void_the_branches_beside_it() {
-        let schema = std::sync::Arc::new(nested_schema());
+        let schema = nested_schema();
         let obligations = Obligations {
             row_filters: vec![
                 json!({ "type": "eq", "term": "region", "value": "EU" }),
@@ -1705,44 +1620,23 @@ mod tests {
             column_masks: Vec::new(),
         };
 
-        let predicate = policy_predicate(&obligations, &schema, CaseSensitivity::Sensitive)
-            .expect("a predicate");
+        let predicate = bind(&schema, &obligations)
+            .expect("a filter")
+            .predicate(&schema);
         assert_ne!(
             predicate,
-            iceberg::expr::Predicate::AlwaysFalse,
+            Predicate::AlwaysFalse,
             "the bindable branch still grants what it grants"
         );
         assert_ne!(
             predicate,
-            iceberg::expr::Predicate::AlwaysTrue,
+            Predicate::AlwaysTrue,
             "and the unbindable one is never widened away"
         );
     }
 
-    /// The plan prunes by the same filter `loadTable` publishes. Two functions
-    /// answering this differently is how a caller is told to apply one
-    /// restriction while the server enforced another.
-    #[test]
-    fn the_residual_is_the_filter_load_table_publishes() {
-        let schema = nested_schema();
-        let obligations = Obligations {
-            row_filters: vec![json!({ "type": "eq", "term": "region", "value": "EU" })],
-            column_masks: Vec::new(),
-        };
-
-        let residual = residual_filter(None, &obligations, &schema).expect("a residual");
-        assert_eq!(
-            residual,
-            Value::Bool(false),
-            "the residual carries the published form, which a reader can apply — not the \
-             raw annotation, which names a column this table does not have and which a \
-             conforming reader would have to fail the query over"
-        );
-        assert_eq!(
-            residual,
-            super::super::restrictions::row_filter(&schema, &obligations).expect("published"),
-            "and it is literally the same function"
-        );
+    fn bind(schema: &Schema, obligations: &Obligations) -> Option<RowFilter> {
+        RowFilter::bind(&schema.into(), obligations)
     }
 
     /// An unrestricted caller's residual would be its own filter, echoed once
@@ -1755,7 +1649,10 @@ mod tests {
         let requested = json!({ "type": "eq", "term": "amount", "value": 7 });
 
         assert_eq!(
-            residual_filter(Some(&requested), &Obligations::default(), &schema),
+            residual_filter(
+                Some(&requested),
+                bind(&schema, &Obligations::default()).as_ref()
+            ),
             None,
             "nothing policy-relevant is carried, so nothing is sent"
         );
@@ -1773,13 +1670,11 @@ mod tests {
             column_masks: Vec::new(),
         };
 
-        let residual = residual_filter(Some(&requested), &obligations, &schema).expect("kept");
+        let policy = bind(&schema, &obligations).expect("a filter");
+        let residual = residual_filter(Some(&requested), Some(&policy)).expect("kept");
         assert_eq!(residual["type"], "and");
         assert_eq!(residual["left"], requested);
-        assert_eq!(
-            residual["right"],
-            super::super::restrictions::row_filter(&schema, &obligations).expect("published")
-        );
+        assert_eq!(residual["right"], policy.to_json());
     }
 
     fn nested_schema() -> Schema {
@@ -1814,7 +1709,7 @@ mod tests {
         };
 
         let metadata = metadata_with(schema);
-        let masked = masked_field_ids(&metadata, &obligations).expect("the mask resolves");
+        let masked = masked_field_ids(&(&metadata).into(), &obligations);
         let refused = stats_field_ids(
             Some(&["user.ssn".to_string()]),
             metadata.current_schema(),
@@ -1839,7 +1734,7 @@ mod tests {
 
         let metadata = metadata_with(schema);
         let current = metadata.current_schema();
-        let masked = masked_field_ids(&metadata, &obligations).expect("the mask resolves");
+        let masked = masked_field_ids(&(&metadata).into(), &obligations);
         let allowed = stats_field_ids(
             Some(&["amount".to_string()]),
             current,
@@ -1851,18 +1746,14 @@ mod tests {
         assert_eq!(allowed, Some(HashSet::from([amount])));
     }
 
-    /// The defect this resolver exists for. A `@column_mask` names a column; a
-    /// `commitTable` may rename one. Before masks were resolved to ids, the stale
-    /// name matched nothing and the statistics of the renamed column — its
-    /// minimum and maximum value — were served, while
-    /// [`Obligations::is_empty`] still reported the table restricted and so still
-    /// refused a credential. Fail-closed for delegation, fail-open for
-    /// disclosure, from one annotation.
+    /// A `@column_mask` names a column and a `commitTable` may rename one. The
+    /// mask stays on the field.
     #[test]
-    fn a_mask_naming_a_renamed_column_refuses_rather_than_withholding_nothing() {
+    fn a_mask_follows_a_renamed_nested_column() {
         // The schema the policy was written against.
         let original = nested_schema();
 
+        // The builder numbers nested fields last, so `ssn` is field 3.
         // `user.ssn` has been renamed to `user.tax_id`; the policy still says `ssn`.
         let renamed = Schema::builder()
             .with_fields(vec![
@@ -1870,12 +1761,12 @@ mod tests {
                     1,
                     "user",
                     Type::Struct(iceberg::spec::StructType::new(vec![
-                        NestedField::optional(2, "tax_id", Type::Primitive(PrimitiveType::String))
+                        NestedField::optional(3, "tax_id", Type::Primitive(PrimitiveType::String))
                             .into(),
                     ])),
                 )
                 .into(),
-                NestedField::optional(3, "amount", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "amount", Type::Primitive(PrimitiveType::Long)).into(),
             ])
             .build()
             .expect("schema builds");
@@ -1885,15 +1776,15 @@ mod tests {
             column_masks: vec![crate::auth::Mask::columns(["user.ssn".to_string()])],
         };
 
-        let resolved = masked_field_ids(&metadata_after_change(original, renamed), &obligations);
-        assert!(
-            matches!(resolved, Err(AppError::Forbidden(_))),
-            "a mask that resolves to no column must refuse, got {resolved:?}"
+        let metadata = metadata_after_change(original, renamed);
+        let renamed = metadata.current_schema().field_id_by_name("user.tax_id");
+        assert_eq!(
+            masked_field_ids(&(&metadata).into(), &obligations),
+            renamed.into_iter().collect(),
         );
     }
 
-    /// The other half of the same question, and the one that makes the schema
-    /// history necessary. A broad permit carrying `@column_mask("ssn")` reaches
+    /// A broad permit carrying `@column_mask("ssn")` reaches
     /// every table in a tenant, and most have no `ssn` — there is nothing to
     /// withhold and nothing is disclosed. Refusing here would break the ordinary
     /// way to say "mask `ssn` wherever it appears".
@@ -1907,8 +1798,7 @@ mod tests {
             ])],
         };
 
-        let masked = masked_field_ids(&metadata_with(schema), &obligations)
-            .expect("a mask this table never had is not an error");
+        let masked = masked_field_ids(&(&metadata_with(schema)).into(), &obligations);
         assert!(
             masked.is_empty(),
             "nothing here to withhold, got {masked:?}"
@@ -1928,7 +1818,7 @@ mod tests {
 
         let metadata = metadata_with(schema);
         let current = metadata.current_schema();
-        let masked = masked_field_ids(&metadata, &obligations).expect("the mask resolves");
+        let masked = masked_field_ids(&(&metadata).into(), &obligations);
 
         let struct_id = current.field_id_by_name("user").expect("user exists");
         let nested_id = current
@@ -1979,7 +1869,7 @@ mod tests {
 
         let metadata = metadata_with(schema);
         let current = metadata.current_schema();
-        let masked = masked_field_ids(&metadata, &obligations).expect("the mask resolves");
+        let masked = masked_field_ids(&(&metadata).into(), &obligations);
         let sibling = current
             .field_id_by_name("username")
             .expect("username exists");
@@ -2085,7 +1975,13 @@ mod tests {
 
     fn encode(file: &DataFile) -> Value {
         let schema = Schema::builder().build().expect("empty schema");
-        content_file_json(file, 0, &schema, &HashMap::new(), None).expect("encodes")
+        Encoder {
+            schema: &schema,
+            partition_types: HashMap::new(),
+            stats_fields: None,
+        }
+        .content_file(file, 0)
+        .expect("encodes")
     }
 
     /// A deletion vector cannot be applied without the file it belongs to, and a
@@ -2203,5 +2099,463 @@ mod tests {
 
         let equality = plan_with(&delete_file(DataContentType::EqualityDeletes, None, None));
         require_attachable_deletes(&equality).expect("an equality delete names no file");
+    }
+
+    // ------------------------------------------------------------------------
+    // Whole plans, over manifests written by the test
+    // ------------------------------------------------------------------------
+
+    fn field(id: i32, name: &str) -> Value {
+        json!({ "id": id, "name": name, "required": false, "type": "string" })
+    }
+
+    /// A v3 table whose schemas are `schemas`, oldest first and the last one
+    /// current, with one snapshot written under the *first*.
+    async fn planned_table(
+        schemas: &[Vec<Value>],
+        data: Vec<DataFile>,
+        deletes: Vec<DataFile>,
+    ) -> (tempfile::TempDir, Table) {
+        use iceberg::spec::{ManifestListWriter, ManifestWriterBuilder};
+
+        let schemas: Vec<Value> = schemas
+            .iter()
+            .enumerate()
+            .map(|(id, fields)| json!({ "type": "struct", "schema-id": id, "fields": fields }))
+            .collect();
+        let mut document = json!({
+            "format-version": 3,
+            "table-uuid": uuid::Uuid::new_v4(),
+            "location": "memory://wh/db/t",
+            "last-sequence-number": 1,
+            "last-updated-ms": 1_700_000_000_000_i64,
+            "last-column-id": 100,
+            "current-schema-id": schemas.len() - 1,
+            "schemas": schemas,
+            "partition-specs": [{ "spec-id": 0, "fields": [] }],
+            "default-spec-id": 0,
+            "last-partition-id": 999,
+            "sort-orders": [{ "order-id": 0, "fields": [] }],
+            "default-sort-order-id": 0,
+            "next-row-id": 100,
+        });
+        let empty: TableMetadata = serde_json::from_value(document.clone()).expect("metadata");
+        let schema = empty.schema_by_id(0).expect("schema 0").clone();
+        let spec = empty.default_partition_spec().as_ref().clone();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let io = crate::catalog::file_io::build_file_io().expect("file io");
+        let base = crate::location::url_from_path(dir.path());
+
+        let mut manifests = Vec::new();
+        for (name, files) in [("data", data), ("deletes", deletes)] {
+            if files.is_empty() {
+                continue;
+            }
+            let output = io.new_output(format!("{base}/{name}.avro")).unwrap();
+            let builder = ManifestWriterBuilder::new(output, Some(1), schema.clone(), spec.clone());
+            let mut writer = if name == "data" {
+                builder.build_v3_data()
+            } else {
+                builder.build_v3_deletes()
+            };
+            for file in files {
+                writer.add_file(file, 1).expect("file is added");
+            }
+            manifests.push(writer.write_manifest_file().await.expect("manifest"));
+        }
+        let list_path = format!("{base}/snap-1.avro");
+        let output = io.new_output(&list_path).unwrap().writer().await.unwrap();
+        let mut list = ManifestListWriter::v3(output, 1, None, 1, Some(0));
+        list.add_manifests(manifests.into_iter()).expect("list");
+        list.close().await.expect("list closes");
+
+        document["current-snapshot-id"] = json!(1);
+        document["refs"] = json!({ "main": { "snapshot-id": 1, "type": "branch" } });
+        document["snapshots"] = json!([{
+            "snapshot-id": 1,
+            "sequence-number": 1,
+            "timestamp-ms": 1_700_000_000_000_i64,
+            "manifest-list": list_path,
+            "schema-id": 0,
+            "first-row-id": 0,
+            "added-rows": 100,
+            "summary": { "operation": "append" },
+        }]);
+
+        let table = Table::builder()
+            .runtime(iceberg::Runtime::try_current().unwrap())
+            .identifier(iceberg::TableIdent::from_strs(["db", "t"]).unwrap())
+            .metadata(serde_json::from_value::<TableMetadata>(document).expect("metadata"))
+            .file_io(io)
+            .build()
+            .expect("table");
+        (dir, table)
+    }
+
+    /// A one-row data file whose string column `id` holds only `value`.
+    fn data_file(path: &str, id: i32, value: &str) -> DataFile {
+        iceberg::spec::DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_string())
+            .file_format(iceberg::spec::DataFileFormat::Parquet)
+            .record_count(1)
+            .file_size_in_bytes(10)
+            .partition_spec_id(0)
+            .value_counts(HashMap::from([(id, 1)]))
+            .null_value_counts(HashMap::from([(id, 0)]))
+            .lower_bounds(HashMap::from([(id, Datum::string(value))]))
+            .upper_bounds(HashMap::from([(id, Datum::string(value))]))
+            .build()
+            .expect("data file")
+    }
+
+    fn deletion_vector(puffin: &str, data: &str, offset: i64, size: i64) -> DataFile {
+        iceberg::spec::DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path(puffin.to_string())
+            .file_format(iceberg::spec::DataFileFormat::Puffin)
+            .record_count(1)
+            .file_size_in_bytes(500)
+            .partition_spec_id(0)
+            .referenced_data_file(Some(data.to_string()))
+            .content_offset(Some(offset))
+            .content_size_in_bytes(Some(size))
+            .build()
+            .expect("deletion vector")
+    }
+
+    fn masking(columns: &[&str]) -> Obligations {
+        Obligations {
+            row_filters: Vec::new(),
+            column_masks: vec![crate::auth::Mask::columns(columns.iter().copied())],
+        }
+    }
+
+    fn filtering(filter: Value) -> Obligations {
+        Obligations {
+            row_filters: vec![filter],
+            column_masks: Vec::new(),
+        }
+    }
+
+    fn filter_request(filter: Value) -> PlanTableScanRequest {
+        PlanTableScanRequest {
+            filter: Some(filter),
+            case_sensitive: true,
+            ..Default::default()
+        }
+    }
+
+    fn eq(column: &str, value: &str) -> Value {
+        json!({ "type": "eq", "term": column, "value": value })
+    }
+
+    async fn tasks(table: &Table, request: Value, obligations: Obligations) -> usize {
+        build_plan(table, &filter_request(request), &obligations)
+            .await
+            .expect("plans")
+            .file_scan_tasks
+            .len()
+    }
+
+    /// Writers pack many deletion vectors into one Puffin file, so the path
+    /// alone does not name one. Collapsed by path, every task but one loses its
+    /// deletes and the deleted rows come back.
+    #[tokio::test]
+    async fn deletion_vectors_sharing_a_puffin_file_stay_distinct() {
+        let (a, b) = ("memory://wh/db/t/a.parquet", "memory://wh/db/t/b.parquet");
+        let puffin = "memory://wh/db/t/dv.puffin";
+        let (_dir, table) = planned_table(
+            &[vec![field(1, "c")]],
+            vec![data_file(a, 1, "x"), data_file(b, 1, "x")],
+            vec![
+                deletion_vector(puffin, a, 4, 40),
+                deletion_vector(puffin, b, 44, 50),
+            ],
+        )
+        .await;
+
+        for stats_fields in [None, Some(vec!["c".to_string()])] {
+            let request = PlanTableScanRequest {
+                stats_fields,
+                case_sensitive: true,
+                ..Default::default()
+            };
+            let plan = build_plan(&table, &request, &Obligations::default())
+                .await
+                .expect("plans");
+            assert_eq!(plan.delete_files.len(), 2, "{:?}", plan.delete_files);
+            assert_eq!(plan.file_scan_tasks.len(), 2);
+            for task in &plan.file_scan_tasks {
+                let references = task["delete-file-references"].as_array().expect("deletes");
+                assert_eq!(references.len(), 1, "{task}");
+                let delete = &plan.delete_files[references[0].as_u64().unwrap() as usize];
+                assert_eq!(
+                    delete["referenced-data-file"], task["data-file"]["file-path"],
+                    "each task keeps its own vector"
+                );
+            }
+        }
+    }
+
+    /// Pruning by a masked column's bounds answers "is there a value like this?"
+    /// one request at a time, which reads the column the mask withholds.
+    #[tokio::test]
+    async fn a_client_filter_on_a_masked_column_is_refused() {
+        let user = json!({ "id": 2, "name": "user", "required": false, "type": {
+            "type": "struct", "fields": [field(3, "ssn")]
+        }});
+        let (_dir, table) = planned_table(
+            &[vec![field(1, "region"), user]],
+            vec![data_file("memory://wh/db/t/a.parquet", 1, "EU")],
+            Vec::new(),
+        )
+        .await;
+
+        let by_id = json!({ "type": "eq", "left": { "type": "reference", "id": 3 }, "right": "1" });
+        for (mask, filter) in [
+            ("region", eq("region", "EU")),
+            ("user.ssn", eq("user.ssn", "1")),
+            ("user", eq("user.ssn", "1")),
+            ("user", by_id),
+            (
+                "region",
+                json!({ "type": "not", "child": {
+                    "type": "or", "left": true, "right": { "type": "is-null", "term": "region" }
+                }}),
+            ),
+        ] {
+            let refused =
+                build_plan(&table, &filter_request(filter.clone()), &masking(&[mask])).await;
+            assert!(
+                matches!(refused, Err(AppError::Forbidden(_))),
+                "a filter over the masked {mask} was planned: {filter}"
+            );
+        }
+
+        assert_eq!(
+            tasks(&table, eq("region", "EU"), masking(&["user"])).await,
+            1,
+            "an unmasked column still filters"
+        );
+        let own = Obligations {
+            row_filters: vec![eq("region", "EU")],
+            ..masking(&["region"])
+        };
+        assert_eq!(
+            tasks(&table, json!(true), own).await,
+            1,
+            "the policy's own filter may read the column it masks"
+        );
+    }
+
+    /// A filter names columns of the schema the client sees, while pruning reads
+    /// files of the snapshot's. Matching the two by name is a `400` for a new
+    /// name and the wrong column for a reused one.
+    #[tokio::test]
+    async fn a_filter_follows_field_ids_into_the_snapshots_schema() {
+        let (_dir, table) = planned_table(
+            &[
+                vec![field(1, "k"), field(2, "a")],
+                vec![field(1, "k"), field(2, "b"), field(3, "a")],
+            ],
+            vec![data_file("memory://wh/db/t/a.parquet", 2, "x")],
+            Vec::new(),
+        )
+        .await;
+        let open = Obligations::default;
+
+        assert_eq!(tasks(&table, eq("b", "x"), open()).await, 1);
+        assert_eq!(
+            tasks(&table, eq("b", "y"), open()).await,
+            0,
+            "the renamed column still prunes by its own bounds"
+        );
+        assert_eq!(
+            tasks(&table, eq("a", "y"), open()).await,
+            1,
+            "the new `a` is in no file, so it cannot prune by the old one's bounds"
+        );
+        assert_eq!(
+            tasks(
+                &table,
+                json!({ "type": "not", "child": eq("a", "y") }),
+                open()
+            )
+            .await,
+            1,
+            "and widens under a negation too"
+        );
+
+        let by_id = |id: i32, value: &str| {
+            json!({
+                "type": "eq",
+                "left": { "type": "reference", "id": id },
+                "right": { "type": "literal", "value": value }
+            })
+        };
+        assert_eq!(
+            tasks(&table, json!(true), filtering(by_id(2, "x"))).await,
+            1
+        );
+        assert_eq!(
+            tasks(&table, json!(true), filtering(by_id(3, "x"))).await,
+            0,
+            "a restriction over a column no file has grants no file"
+        );
+        assert_eq!(
+            tasks(
+                &table,
+                json!(true),
+                filtering(json!({ "type": "not", "child": by_id(3, "x") }))
+            )
+            .await,
+            0,
+            "whichever way it is written"
+        );
+    }
+
+    /// `select` never narrows the response, so a projection the scan could not
+    /// run is no reason to refuse; a column that does not exist still is.
+    #[tokio::test]
+    async fn select_is_validated_against_the_schema_the_client_sees() {
+        let (_dir, table) = planned_table(
+            &[vec![field(1, "k")], vec![field(1, "k"), field(2, "added")]],
+            vec![data_file("memory://wh/db/t/a.parquet", 1, "x")],
+            Vec::new(),
+        )
+        .await;
+        let select = |name: &str| PlanTableScanRequest {
+            select: Some(vec![name.to_string()]),
+            case_sensitive: true,
+            ..Default::default()
+        };
+
+        let plan = build_plan(&table, &select("added"), &Obligations::default())
+            .await
+            .expect("a column added after the snapshot is selectable");
+        assert_eq!(plan.file_scan_tasks.len(), 1);
+
+        let refused = build_plan(&table, &select("nope"), &Obligations::default()).await;
+        assert!(matches!(refused, Err(AppError::InvalidArgument(_))));
+    }
+
+    /// Renaming `ssn` away and adding a new `ssn` moves the name, not the data.
+    /// The mask follows every field that ever carried it.
+    #[tokio::test]
+    async fn a_mask_covers_every_field_that_ever_carried_the_name() {
+        let (_dir, table) = planned_table(
+            &[
+                vec![field(1, "k"), field(2, "ssn")],
+                vec![field(1, "k"), field(2, "x")],
+                vec![field(1, "k"), field(2, "x"), field(3, "ssn")],
+            ],
+            vec![data_file("memory://wh/db/t/a.parquet", 2, "123")],
+            Vec::new(),
+        )
+        .await;
+
+        let masked = masked_field_ids(&table.metadata().into(), &masking(&["ssn"]));
+        assert_eq!(masked, HashSet::from([2, 3]));
+
+        let refused = build_plan(&table, &filter_request(eq("x", "123")), &masking(&["ssn"])).await;
+        assert!(matches!(refused, Err(AppError::Forbidden(_))));
+    }
+
+    /// A row filter whose name was carried by two live fields does not say which
+    /// one it restricts, so it grants nothing; one that was merely renamed keeps
+    /// restricting the same field.
+    #[tokio::test]
+    async fn a_row_filter_follows_a_rename_and_refuses_an_ambiguous_name() {
+        let file = || vec![data_file("memory://wh/db/t/a.parquet", 2, "EU")];
+        let first = vec![field(1, "k"), field(2, "region")];
+
+        let (_dir, renamed) = planned_table(
+            &[first.clone(), vec![field(1, "k"), field(2, "area")]],
+            file(),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(
+            published(&renamed, eq("region", "EU"))["left"]["id"],
+            json!(2)
+        );
+        assert_eq!(
+            tasks(&renamed, json!(true), filtering(eq("region", "EU"))).await,
+            1
+        );
+        assert_eq!(
+            tasks(&renamed, json!(true), filtering(eq("region", "US"))).await,
+            0
+        );
+
+        let (_dir, reused) = planned_table(
+            &[
+                first,
+                vec![field(1, "k"), field(2, "area"), field(3, "region")],
+            ],
+            file(),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(published(&reused, eq("region", "EU")), json!(false));
+        assert_eq!(
+            tasks(&reused, json!(true), filtering(eq("region", "EU"))).await,
+            0
+        );
+    }
+
+    fn published(table: &Table, filter: Value) -> Value {
+        super::super::restrictions::for_table(table.metadata(), &filtering(filter))
+            .expect("restrictions build")
+            .expect("restricted")
+            .required_row_filter
+            .expect("a filter")
+    }
+
+    /// What `loadTable` publishes and what the plan prunes by are one reading of
+    /// the policy's filter, whatever flag the client sent.
+    #[tokio::test]
+    async fn the_published_filter_and_the_pruning_one_agree() {
+        let count = json!({ "id": 2, "name": "count", "required": false, "type": "long" });
+        let (_dir, table) = planned_table(
+            &[vec![field(1, "region"), count]],
+            vec![data_file("memory://wh/db/t/a.parquet", 1, "EU")],
+            Vec::new(),
+        )
+        .await;
+
+        for (filter, grants) in [
+            (eq("region", "EU"), true),
+            (eq("REGION", "EU"), true),
+            (eq("nope", "EU"), false),
+            (json!({ "type": "eq", "term": "region", "value": 7 }), false),
+            (eq("count", "seven"), false),
+            (
+                json!({ "type": "starts-with", "term": "count", "value": 7 }),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                published(&table, filter.clone()) != json!(false),
+                grants,
+                "published: {filter}"
+            );
+            for case_sensitive in [true, false] {
+                let request = PlanTableScanRequest {
+                    case_sensitive,
+                    ..Default::default()
+                };
+                let plan = build_plan(&table, &request, &filtering(filter.clone()))
+                    .await
+                    .expect("plans");
+                assert_eq!(
+                    plan.file_scan_tasks.len() == 1,
+                    grants,
+                    "planned with case-sensitive={case_sensitive}: {filter}"
+                );
+            }
+        }
     }
 }

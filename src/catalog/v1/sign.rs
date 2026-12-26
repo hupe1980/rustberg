@@ -246,12 +246,11 @@ impl SigningEndpointConfig {
 /// - a custom `endpoint_host` with virtual-host style — `https://bucket.host/key`;
 /// - no custom endpoint — AWS's own `https://bucket.s3.region.amazonaws.com/key`.
 ///
-/// `None` for anything that is not an `s3://` location, because that is the only
-/// scheme this server can pre-sign.
+/// `None` for anything that is not an object in S3, because that is the only
+/// store this server can pre-sign for.
 pub fn object_url(location: &str, region: &str, config: &SigningEndpointConfig) -> Option<String> {
-    let rest = location.strip_prefix("s3://")?;
-    let (bucket, key) = rest.split_once('/')?;
-    if bucket.is_empty() || key.is_empty() {
+    let (bucket, key) = crate::location::split_s3(location)?;
+    if key.is_empty() {
         return None;
     }
 
@@ -422,19 +421,7 @@ pub async fn sign_request(
         .location()
         .to_string();
 
-    // Rustberg signs only for storage it manages. A federated mount's warehouse
-    // is somebody else's, and a signature for it would be this server lending
-    // authority over data it does not own.
-    //
-    // Two questions, because one of them is not enough. The signer's prefixes say
-    // what this deployment configured; the namespace's own warehouse says which
-    // of those this *table* may live in. Without the second, a mount reporting a
-    // table whose location points into this server's warehouse would be signed
-    // for — the mount's own catalog chose that string, and what a mount
-    // returns as untrusted input. See `AppState::manages_storage_for`.
-    if !state.manages_storage_for(namespace, &table_location).await
-        || !crate::location::is_vendable(state.request_signer.allowed_prefixes(), &table_location)
-    {
+    if !signs_for(&state, namespace, &table_location).await {
         record_signature(&state, &authorized, operation, &addressed, false)?;
         return Err(AppError::Forbidden(
             "This catalog does not sign requests for the storage this table lives in.".to_string(),
@@ -587,9 +574,16 @@ const REFUSED_SUBRESOURCES: &[&str] = &[
 /// inside the table location passes every containment check and publishes the
 /// file to the internet. A signature authorizes one request; it must never
 /// authorize an unbounded set of future ones.
+///
+/// The `x-amz-object-lock-*` headers set on an upload what the refused
+/// `retention` and `legal-hold` sub-resources set afterwards: an object the
+/// catalog then cannot purge. The bypass header is the same permission reversed.
 fn is_refused_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name == "x-amz-acl" || name.starts_with("x-amz-grant-")
+    name == "x-amz-acl"
+        || name == "x-amz-bypass-governance-retention"
+        || name.starts_with("x-amz-grant-")
+        || name.starts_with("x-amz-object-lock-")
 }
 
 /// Header naming the object a `CopyObject` or `UploadPartCopy` reads from.
@@ -816,6 +810,23 @@ fn refused_subresource(url: &reqwest::Url) -> Option<String> {
         })
 }
 
+/// Whether this server signs for a table of `namespace` at `location`.
+///
+/// Rustberg signs only for storage it manages. Two questions, because one of
+/// them is not enough. The signer's prefixes say what this deployment
+/// configured; the namespace's own warehouse says which of those this *table*
+/// may live in. Without the second, a mount reporting a table whose location
+/// points into this server's warehouse would be signed for, and that string is
+/// the mount's to choose. See [`AppState::manages_storage_for`].
+pub(super) async fn signs_for(
+    state: &AppState,
+    namespace: &iceberg::NamespaceIdent,
+    location: &str,
+) -> bool {
+    crate::location::is_vendable(state.request_signer.allowed_prefixes(), location)
+        && state.manages_storage_for(namespace, location).await
+}
+
 /// The object a `x-amz-copy-source` header names, as an `s3://` location.
 ///
 /// The header is `/{bucket}/{key}` or `{bucket}/{key}`, percent-encoded, with an
@@ -851,11 +862,10 @@ fn copy_source_location(headers: &HeaderMultiMap) -> Result<Option<String>> {
     let path = raw.split('?').next().unwrap_or(raw).trim();
     let path = path.strip_prefix('/').unwrap_or(path);
 
+    // Empty segments are kept: S3 keys are opaque, so `wh//t` is not `wh/t`, and
+    // the source checked has to be the source S3 reads.
     let mut segments = Vec::new();
     for raw_segment in path.split('/') {
-        if raw_segment.is_empty() {
-            continue;
-        }
         let decoded = percent_decode(raw_segment)?;
         if decoded.contains('/') || decoded.contains('\\') || decoded.contains('\0') {
             return Err(AppError::BadRequest(format!(
@@ -865,14 +875,15 @@ fn copy_source_location(headers: &HeaderMultiMap) -> Result<Option<String>> {
         segments.push(decoded);
     }
 
-    if segments.len() < 2 {
+    let bucket = segments.remove(0);
+    let key = segments.join("/");
+    if bucket.is_empty() || key.is_empty() {
         return Err(AppError::BadRequest(format!(
             "'{COPY_SOURCE_HEADER}' must name a bucket and a key, as '/bucket/key'."
         )));
     }
 
-    let bucket = segments.remove(0);
-    Ok(Some(format!("s3://{bucket}/{}", segments.join("/"))))
+    Ok(Some(format!("s3://{bucket}/{key}")))
 }
 
 /// Whether the query string carries `name` with no value, as `?delete` does.
@@ -1003,8 +1014,7 @@ fn percent_decode(segment: &str) -> Result<String> {
         if bytes[index] == b'%' {
             let hex = bytes
                 .get(index + 1..index + 3)
-                .and_then(|pair| std::str::from_utf8(pair).ok())
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .and_then(crate::predicate::hex_byte)
                 .ok_or_else(|| {
                     AppError::BadRequest("URI to sign has a malformed escape.".to_string())
                 })?;
@@ -1962,5 +1972,77 @@ mod tests {
             UrlStyle::VirtualHost
         );
         assert!(UrlStyle::parse("guess").is_err());
+    }
+
+    /// S3 keeps an empty segment, so the source it reads is the one checked:
+    /// `/wh//db/t/x` is an object outside `s3://wh/db/t`, and a source with no
+    /// bucket names nothing that can be confined.
+    #[test]
+    fn a_copy_source_is_checked_as_s3_reads_it() {
+        let copy = |source: &str| {
+            let payload = with_headers(
+                "https://wh.s3.eu-west-1.amazonaws.com/db/t/data/x.parquet",
+                "PUT",
+                &[("x-amz-copy-source", source)],
+            );
+            resolve("PUT", &payload, &config())
+        };
+
+        for source in ["/wh//db/t/data/a.parquet", "wh//db/t/data/a.parquet"] {
+            let (addressed, _) = copy(source).expect("names an object");
+            assert_eq!(addressed.locations[1], "s3://wh//db/t/data/a.parquet");
+            assert!(confine(&addressed, "s3://wh/db/t").is_err(), "{source}");
+        }
+        for source in ["//wh/db/t/data/a.parquet", "/wh/", "wh/"] {
+            assert!(copy(source).is_err(), "{source} names no bucket and key");
+        }
+    }
+
+    /// `%+f` is not an escape S3 decodes, so it is not one here either.
+    #[test]
+    fn an_escape_with_a_sign_is_malformed() {
+        assert!(percent_decode("a%+fb").is_err());
+        assert!(percent_decode("a%2").is_err());
+        assert_eq!(percent_decode("a%2Bb").unwrap(), "a+b");
+    }
+
+    /// Retention set through a header outlives every policy change here, exactly
+    /// like the `?retention` sub-resource that is refused.
+    #[test]
+    fn a_header_that_locks_the_object_is_refused() {
+        for header in [
+            "x-amz-object-lock-mode",
+            "X-Amz-Object-Lock-Retain-Until-Date",
+            "x-amz-object-lock-legal-hold",
+            "x-amz-bypass-governance-retention",
+        ] {
+            let payload = with_headers(
+                "https://wh.s3.eu-west-1.amazonaws.com/db/t/data/x.parquet",
+                "PUT",
+                &[(header, "COMPLIANCE")],
+            );
+            assert!(
+                resolve("PUT", &payload, &config()).is_err(),
+                "should have been refused: {header}"
+            );
+        }
+    }
+
+    /// Every spelling containment and vending accept has a pre-signed form.
+    #[test]
+    fn hadoop_scheme_aliases_have_a_presigned_form() {
+        for scheme in ["s3", "s3a", "s3n"] {
+            assert_eq!(
+                object_url(
+                    &format!("{scheme}://wh/db/t/f.parquet"),
+                    "eu-west-1",
+                    &config()
+                )
+                .as_deref(),
+                Some("https://wh.s3.eu-west-1.amazonaws.com/db/t/f.parquet"),
+                "{scheme}"
+            );
+        }
+        assert!(object_url("s3:///db/t/f.parquet", "eu-west-1", &config()).is_none());
     }
 }

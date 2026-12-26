@@ -29,17 +29,20 @@
 //!
 //! # Configuration
 //!
-//! Rate limits are configurable via `RateLimitConfig`:
+//! Each limit is present or absent; there is no switch beside them that could
+//! disagree. The default is the lockout alone, because a host embedding the
+//! catalog has its own ideas about how much traffic it serves. The server's
+//! defaults are `[rate_limit]`'s.
 //!
 //! ```rust
-//! use rustberg::auth::RateLimitConfig;
+//! use rustberg::auth::{Quota, RateLimitConfig};
 //!
-//! let config = RateLimitConfig::builder()
-//!     .per_ip_requests(1000)  // 1000 req/min per IP
-//!     .per_ip_burst(100)      // Burst of 100 requests
-//!     .per_tenant_requests(10000) // 10000 req/min per tenant
-//!     .enabled(true)
-//!     .build();
+//! let config = RateLimitConfig {
+//!     per_ip: Some(Quota { per_minute: 1_000, burst: 100 }),
+//!     per_tenant: Some(Quota { per_minute: 10_000, burst: 1_000 }),
+//!     ..Default::default()
+//! };
+//! # let _ = config;
 //! ```
 
 use std::net::IpAddr;
@@ -57,152 +60,89 @@ use serde::Serialize;
 // Rate Limit Configuration
 // ============================================================================
 
-/// Configuration for rate limiting behavior.
-#[derive(Debug, Clone)]
+/// A sustained rate, and how far a client may run ahead of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    /// Requests per minute, sustained.
+    pub per_minute: u32,
+    /// Requests that may arrive at once.
+    pub burst: u32,
+}
+
+/// When an address that keeps failing to authenticate is shut out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lockout {
+    /// Rejected credentials within an hour before the address is shut out.
+    pub max_failures: u32,
+    /// How long it stays out.
+    pub duration: Duration,
+}
+
+impl Default for Lockout {
+    fn default() -> Self {
+        Self {
+            max_failures: 5,
+            duration: Duration::from_secs(300),
+        }
+    }
+}
+
+/// What one client may spend. An absent limit is not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitConfig {
-    /// Whether rate limiting is enabled.
-    pub enabled: bool,
-
-    /// Maximum requests per minute per IP address.
-    pub per_ip_requests: u32,
-
-    /// Burst capacity for per-IP limiting (token bucket).
-    pub per_ip_burst: u32,
-
-    /// Maximum requests per minute per tenant.
-    pub per_tenant_requests: u32,
-
-    /// Burst capacity for per-tenant limiting.
-    pub per_tenant_burst: u32,
-
-    /// Maximum failed authentication attempts per IP before temporary ban.
-    pub auth_fail_limit: u32,
-
-    /// Duration to ban an IP after exceeding auth fail limit.
-    pub auth_fail_ban_duration: Duration,
+    /// Requests from one client address.
+    pub per_ip: Option<Quota>,
+    /// Requests from one authenticated tenant, across all its addresses.
+    pub per_tenant: Option<Quota>,
+    /// Shutting out an address that keeps presenting bad credentials.
+    pub lockout: Option<Lockout>,
 }
 
 impl Default for RateLimitConfig {
+    /// The lockout, and no request limits.
     fn default() -> Self {
         Self {
-            enabled: true,
-            per_ip_requests: 1000,      // 1000 req/min per IP
-            per_ip_burst: 100,          // Allow burst of 100
-            per_tenant_requests: 10000, // 10000 req/min per tenant
-            per_tenant_burst: 1000,     // Allow burst of 1000
-            auth_fail_limit: 10,        // 10 failed auths before ban
-            auth_fail_ban_duration: Duration::from_secs(300), // 5 minute ban
+            per_ip: None,
+            per_tenant: None,
+            lockout: Some(Lockout::default()),
         }
     }
 }
 
 impl RateLimitConfig {
-    /// Creates a new builder for rate limit configuration.
-    pub fn builder() -> RateLimitConfigBuilder {
-        RateLimitConfigBuilder::default()
-    }
-
-    /// Creates a disabled rate limit configuration (for testing).
-    pub fn disabled() -> Self {
+    /// Limits nothing.
+    pub const fn unlimited() -> Self {
         Self {
-            enabled: false,
-            ..Default::default()
+            per_ip: None,
+            per_tenant: None,
+            lockout: None,
         }
-    }
-
-    /// Creates a strict rate limit configuration (for production).
-    pub fn strict() -> Self {
-        Self {
-            enabled: true,
-            per_ip_requests: 100,
-            per_ip_burst: 20,
-            per_tenant_requests: 1000,
-            per_tenant_burst: 100,
-            auth_fail_limit: 5,
-            auth_fail_ban_duration: Duration::from_secs(600), // 10 minutes
-        }
-    }
-
-    /// Creates RateLimitConfig from file-based configuration.
-    ///
-    /// Returns None if rate limiting is disabled in the file config.
-    pub fn from_file_config(file_config: &crate::config::RateLimitConfigFile) -> Option<Self> {
-        if !file_config.enabled {
-            return Some(Self::disabled());
-        }
-
-        // Saturating throughout: the file says requests *per second* and the
-        // limiter counts per minute, so a generous configured value multiplies
-        // by 600 on its way to the tenant limit. `u32::MAX / 600` is 7.1
-        // million requests a second — a number an operator can plausibly write
-        // to mean "effectively unlimited", and one that would wrap to a limit of
-        // nearly zero. Saturating turns "absurdly large" into "as large as this
-        // can express", which is what was meant.
-        Some(Self {
-            enabled: true,
-            per_ip_requests: file_config.requests_per_second.saturating_mul(60),
-            per_ip_burst: file_config.burst_size,
-            // Ten times the per-IP allowance: a tenant is many clients.
-            per_tenant_requests: file_config.requests_per_second.saturating_mul(600),
-            per_tenant_burst: file_config.burst_size.saturating_mul(10),
-            auth_fail_limit: file_config.max_auth_failures,
-            auth_fail_ban_duration: Duration::from_secs(file_config.lockout_duration_seconds),
-        })
     }
 }
 
-/// Builder for rate limit configuration.
-#[derive(Default)]
-pub struct RateLimitConfigBuilder {
-    config: RateLimitConfig,
-}
-
-impl RateLimitConfigBuilder {
-    /// Sets whether rate limiting is enabled.
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.config.enabled = enabled;
-        self
-    }
-
-    /// Sets the per-IP request limit per minute.
-    pub fn per_ip_requests(mut self, requests: u32) -> Self {
-        self.config.per_ip_requests = requests;
-        self
-    }
-
-    /// Sets the per-IP burst capacity.
-    pub fn per_ip_burst(mut self, burst: u32) -> Self {
-        self.config.per_ip_burst = burst;
-        self
-    }
-
-    /// Sets the per-tenant request limit per minute.
-    pub fn per_tenant_requests(mut self, requests: u32) -> Self {
-        self.config.per_tenant_requests = requests;
-        self
-    }
-
-    /// Sets the per-tenant burst capacity.
-    pub fn per_tenant_burst(mut self, burst: u32) -> Self {
-        self.config.per_tenant_burst = burst;
-        self
-    }
-
-    /// Sets the auth failure limit before ban.
-    pub fn auth_fail_limit(mut self, limit: u32) -> Self {
-        self.config.auth_fail_limit = limit;
-        self
-    }
-
-    /// Sets the duration to ban after exceeding auth fail limit.
-    pub fn auth_fail_ban_duration(mut self, duration: Duration) -> Self {
-        self.config.auth_fail_ban_duration = duration;
-        self
-    }
-
-    /// Builds the rate limit configuration.
-    pub fn build(self) -> RateLimitConfig {
-        self.config
+impl From<&crate::config::RateLimitConfigFile> for RateLimitConfig {
+    /// The file counts per second and the limiter per minute, so the products
+    /// saturate: a value meaning "effectively unlimited" must not wrap to a
+    /// limit near zero.
+    fn from(file: &crate::config::RateLimitConfigFile) -> Self {
+        if !file.enabled {
+            return Self::unlimited();
+        }
+        Self {
+            per_ip: Some(Quota {
+                per_minute: file.requests_per_second.saturating_mul(60),
+                burst: file.burst_size,
+            }),
+            // Ten times the per-address allowance: a tenant is many clients.
+            per_tenant: Some(Quota {
+                per_minute: file.requests_per_second.saturating_mul(600),
+                burst: file.burst_size.saturating_mul(10),
+            }),
+            lockout: file.track_auth_failures.then_some(Lockout {
+                max_failures: file.max_auth_failures,
+                duration: Duration::from_secs(file.lockout_duration_seconds),
+            }),
+        }
     }
 }
 
@@ -227,14 +167,22 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    /// Creates a new token bucket.
-    fn new(capacity: u32, requests_per_minute: u32) -> Self {
+    fn new(quota: Quota) -> Self {
         Self {
-            capacity,
-            tokens: capacity as f64,
-            refill_rate: requests_per_minute as f64 / 60.0,
+            capacity: quota.burst,
+            tokens: quota.burst as f64,
+            refill_rate: quota.per_minute as f64 / 60.0,
             last_refill: std::time::Instant::now(),
         }
+    }
+
+    fn shared(quota: Quota) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::new(quota)))
+    }
+
+    /// Seconds until the bucket is full again.
+    fn full_in(&self) -> u64 {
+        ((self.capacity as f64 - self.tokens) / self.refill_rate).ceil() as u64
     }
 
     /// Attempts to consume a token. Returns true if successful.
@@ -296,12 +244,6 @@ impl AuthFailureEntry {
             first_failure: std::time::Instant::now(),
             ban_until: None,
         }
-    }
-
-    fn is_banned(&self) -> bool {
-        self.ban_until
-            .map(|until| std::time::Instant::now() < until)
-            .unwrap_or(false)
     }
 
     fn ban_remaining_secs(&self) -> Option<u64> {
@@ -443,24 +385,6 @@ impl RateLimiter {
         }
     }
 
-    /// Creates a new rate limiter with default configuration.
-    pub fn default_limiter() -> Arc<Self> {
-        Arc::new(Self::new(RateLimitConfig::default()))
-    }
-
-    /// Returns whether rate limiting is enabled.
-    pub fn is_enabled(&self) -> bool {
-        self.config.enabled
-    }
-
-    /// Checks if an IP is currently banned due to auth failures.
-    pub fn is_ip_banned(&self, ip: &IpAddr) -> bool {
-        self.auth_failures
-            .get(&ClientBucket::of(*ip))
-            .map(|entry| entry.lock().is_banned())
-            .unwrap_or(false)
-    }
-
     /// Returns the ban remaining seconds for an IP.
     pub fn ip_ban_remaining(&self, ip: &IpAddr) -> Option<u64> {
         self.auth_failures
@@ -470,9 +394,9 @@ impl RateLimiter {
 
     /// Records a failed authentication attempt for an IP.
     pub fn record_auth_failure(&self, ip: &IpAddr) {
-        if !self.config.enabled {
+        let Some(lockout) = self.config.lockout else {
             return;
-        }
+        };
 
         let bucket = ClientBucket::of(*ip);
         let entry = self
@@ -490,12 +414,12 @@ impl RateLimiter {
         entry.failures = entry.failures.saturating_add(1);
 
         // Check if we should ban
-        if entry.failures >= self.config.auth_fail_limit {
-            entry.ban_until = Some(std::time::Instant::now() + self.config.auth_fail_ban_duration);
+        if entry.failures >= lockout.max_failures {
+            entry.ban_until = Some(std::time::Instant::now() + lockout.duration);
             tracing::warn!(
                 client = %bucket,
                 failures = entry.failures,
-                ban_duration_secs = self.config.auth_fail_ban_duration.as_secs(),
+                ban_duration_secs = lockout.duration.as_secs(),
                 "IP banned due to excessive auth failures"
             );
         }
@@ -503,129 +427,41 @@ impl RateLimiter {
 
     /// Records a successful authentication, resetting failure count.
     pub fn record_auth_success(&self, ip: &IpAddr) {
-        if !self.config.enabled {
-            return;
+        if self.config.lockout.is_some() {
+            self.auth_failures.invalidate(&ClientBucket::of(*ip));
         }
-
-        // Remove failure tracking on successful auth
-        self.auth_failures.invalidate(&ClientBucket::of(*ip));
     }
 
-    /// Checks the per-IP rate limit. Returns Ok if allowed, Err with retry info if limited.
-    pub fn check_ip_limit(&self, ip: &IpAddr) -> Result<RateLimitInfo, RateLimitExceeded> {
-        if !self.config.enabled {
-            return Ok(RateLimitInfo::unlimited());
-        }
-
-        // Check if IP is banned
-        if self.is_ip_banned(ip) {
-            let retry_after = self.ip_ban_remaining(ip).unwrap_or(60);
+    /// Admits a request from `ip`, or says when to come back.
+    ///
+    /// `None` means no per-address limit applies, so there is nothing to tell
+    /// the client.
+    pub fn check_ip_limit(&self, ip: &IpAddr) -> Result<Option<RateLimitInfo>, RateLimitExceeded> {
+        if let Some(retry_after) = self.ip_ban_remaining(ip) {
             return Err(RateLimitExceeded {
-                limit: self.config.per_ip_requests,
-                remaining: 0,
-                retry_after,
+                limit: None,
+                retry_after: retry_after.max(1),
                 limit_type: LimitType::IpBanned,
             });
         }
-
-        let entry = self.ip_limiters.get_with(ClientBucket::of(*ip), || {
-            Arc::new(Mutex::new(TokenBucket::new(
-                self.config.per_ip_burst,
-                self.config.per_ip_requests,
-            )))
-        });
-
-        let mut bucket = entry.lock();
-
-        if bucket.try_acquire() {
-            Ok(RateLimitInfo {
-                limit: self.config.per_ip_requests,
-                remaining: bucket.remaining(),
-                reset_secs: 60, // Window resets in ~60 seconds
-                limit_type: LimitType::PerIp,
-            })
-        } else {
-            Err(RateLimitExceeded {
-                limit: self.config.per_ip_requests,
-                remaining: 0,
-                retry_after: bucket.retry_after(),
-                limit_type: LimitType::PerIp,
-            })
-        }
+        let Some(quota) = self.config.per_ip else {
+            return Ok(None);
+        };
+        let bucket = self
+            .ip_limiters
+            .get_with(ClientBucket::of(*ip), || TokenBucket::shared(quota));
+        spend(&bucket, quota, LimitType::PerIp).map(Some)
     }
 
-    /// Checks the per-tenant rate limit. Returns Ok if allowed, Err with retry info if limited.
-    pub fn check_tenant_limit(&self, tenant_id: &str) -> Result<RateLimitInfo, RateLimitExceeded> {
-        if !self.config.enabled {
-            return Ok(RateLimitInfo::unlimited());
-        }
-
-        let entry = self.tenant_limiters.get_with(tenant_id.to_string(), || {
-            Arc::new(Mutex::new(TokenBucket::new(
-                self.config.per_tenant_burst,
-                self.config.per_tenant_requests,
-            )))
-        });
-
-        let mut bucket = entry.lock();
-
-        if bucket.try_acquire() {
-            Ok(RateLimitInfo {
-                limit: self.config.per_tenant_requests,
-                remaining: bucket.remaining(),
-                reset_secs: 60,
-                limit_type: LimitType::PerTenant,
-            })
-        } else {
-            Err(RateLimitExceeded {
-                limit: self.config.per_tenant_requests,
-                remaining: 0,
-                retry_after: bucket.retry_after(),
-                limit_type: LimitType::PerTenant,
-            })
-        }
-    }
-
-    /// Checks both IP and tenant limits. Returns the most restrictive result.
-    pub fn check_limits(
-        &self,
-        ip: &IpAddr,
-        tenant_id: Option<&str>,
-    ) -> Result<RateLimitInfo, RateLimitExceeded> {
-        // First check IP limit (applies to all requests)
-        let ip_result = self.check_ip_limit(ip)?;
-
-        // Then check tenant limit (only for authenticated requests)
-        if let Some(tenant_id) = tenant_id {
-            let tenant_result = self.check_tenant_limit(tenant_id)?;
-
-            // Return the more restrictive limit info
-            if tenant_result.remaining < ip_result.remaining {
-                return Ok(tenant_result);
-            }
-        }
-
-        Ok(ip_result)
-    }
-
-    /// Returns the current rate limit state for an IP without consuming a token.
-    ///
-    /// Use this to populate rate-limit response headers after the request has
-    /// already been admitted by `check_ip_limit`.
-    pub fn peek_ip_limit(&self, ip: &IpAddr) -> Option<RateLimitInfo> {
-        if !self.config.enabled {
-            return Some(RateLimitInfo::unlimited());
-        }
-
-        self.ip_limiters.get(&ClientBucket::of(*ip)).map(|entry| {
-            let bucket = entry.lock();
-            RateLimitInfo {
-                limit: self.config.per_ip_requests,
-                remaining: bucket.remaining(),
-                reset_secs: 60,
-                limit_type: LimitType::PerIp,
-            }
-        })
+    /// Admits a request from an authenticated tenant, or says when to come back.
+    pub fn check_tenant_limit(&self, tenant_id: &str) -> Result<(), RateLimitExceeded> {
+        let Some(quota) = self.config.per_tenant else {
+            return Ok(());
+        };
+        let bucket = self
+            .tenant_limiters
+            .get_with_by_ref(tenant_id, || TokenBucket::shared(quota));
+        spend(&bucket, quota, LimitType::PerTenant).map(drop)
     }
 
     /// Number of clients currently tracked, for tests and diagnostics.
@@ -638,10 +474,27 @@ impl RateLimiter {
         self.ip_limiters.run_pending_tasks();
         self.ip_limiters.entry_count()
     }
+}
 
-    /// Returns the current configuration.
-    pub fn config(&self) -> &RateLimitConfig {
-        &self.config
+/// Takes one token, or refuses.
+fn spend(
+    bucket: &Mutex<TokenBucket>,
+    quota: Quota,
+    limit_type: LimitType,
+) -> Result<RateLimitInfo, RateLimitExceeded> {
+    let mut bucket = bucket.lock();
+    if bucket.try_acquire() {
+        Ok(RateLimitInfo {
+            limit: quota.per_minute,
+            remaining: bucket.remaining(),
+            reset_secs: bucket.full_in(),
+        })
+    } else {
+        Err(RateLimitExceeded {
+            limit: Some(quota.per_minute),
+            retry_after: bucket.retry_after(),
+            limit_type,
+        })
     }
 }
 
@@ -649,45 +502,23 @@ impl RateLimiter {
 // Rate Limit Info
 // ============================================================================
 
-/// Information about current rate limit state.
-#[derive(Debug, Clone)]
+/// What a client has left after an admitted request.
+#[derive(Debug, Clone, Copy)]
 pub struct RateLimitInfo {
-    /// Maximum requests allowed in the window.
+    /// Requests per minute, sustained.
     pub limit: u32,
-    /// Remaining requests in the current window.
+    /// Requests that would be admitted right now.
     pub remaining: u32,
-    /// Seconds until the window resets.
+    /// Seconds until the full burst is available again.
     pub reset_secs: u64,
-    /// Type of rate limit.
-    pub limit_type: LimitType,
 }
 
 impl RateLimitInfo {
-    /// Creates info for unlimited (rate limiting disabled).
-    fn unlimited() -> Self {
-        Self {
-            limit: u32::MAX,
-            remaining: u32::MAX,
-            reset_secs: 0,
-            limit_type: LimitType::None,
-        }
-    }
-
     /// Returns response headers for this rate limit info.
-    pub fn headers(&self) -> Vec<(HeaderName, HeaderValue)> {
-        if matches!(self.limit_type, LimitType::None) {
-            return vec![];
-        }
-
-        vec![
-            (
-                HeaderName::from_static("x-ratelimit-limit"),
-                HeaderValue::from(self.limit),
-            ),
-            (
-                HeaderName::from_static("x-ratelimit-remaining"),
-                HeaderValue::from(self.remaining),
-            ),
+    pub fn headers(&self) -> [(HeaderName, HeaderValue); 3] {
+        [
+            (LIMIT_HEADER, HeaderValue::from(self.limit)),
+            (REMAINING_HEADER, HeaderValue::from(self.remaining)),
             (
                 HeaderName::from_static("x-ratelimit-reset"),
                 HeaderValue::from(self.reset_secs),
@@ -696,16 +527,17 @@ impl RateLimitInfo {
     }
 }
 
-/// Type of rate limit being applied.
+const LIMIT_HEADER: HeaderName = HeaderName::from_static("x-ratelimit-limit");
+const REMAINING_HEADER: HeaderName = HeaderName::from_static("x-ratelimit-remaining");
+
+/// Which limit refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitType {
-    /// No rate limiting.
-    None,
     /// Per-IP address limit.
     PerIp,
     /// Per-tenant limit.
     PerTenant,
-    /// IP is temporarily banned.
+    /// The address is shut out after repeated authentication failures.
     IpBanned,
 }
 
@@ -716,33 +548,31 @@ pub enum LimitType {
 /// Error returned when rate limit is exceeded.
 #[derive(Debug, Clone)]
 pub struct RateLimitExceeded {
-    /// Maximum requests allowed.
-    pub limit: u32,
-    /// Remaining requests (always 0 when exceeded).
-    pub remaining: u32,
+    /// Requests per minute allowed; `None` when the address is shut out.
+    pub limit: Option<u32>,
     /// Seconds until retry is allowed.
     pub retry_after: u64,
     /// Type of limit that was exceeded.
     pub limit_type: LimitType,
 }
 
-impl RateLimitExceeded {
-    /// Returns response headers for this rate limit error.
-    pub fn headers(&self) -> Vec<(HeaderName, HeaderValue)> {
-        vec![
-            (
-                HeaderName::from_static("x-ratelimit-limit"),
-                HeaderValue::from(self.limit),
+impl std::fmt::Display for RateLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let retry = self.retry_after;
+        match (self.limit_type, self.limit) {
+            (LimitType::IpBanned, _) | (_, None) => write!(
+                f,
+                "This address is shut out after repeated authentication failures. Retry after {retry} seconds."
             ),
-            (
-                HeaderName::from_static("x-ratelimit-remaining"),
-                HeaderValue::from(self.remaining),
+            (LimitType::PerIp, Some(limit)) => write!(
+                f,
+                "Rate limit exceeded for this address: {limit} requests/minute. Retry after {retry} seconds."
             ),
-            (
-                HeaderName::from_static("retry-after"),
-                HeaderValue::from(self.retry_after),
+            (LimitType::PerTenant, Some(limit)) => write!(
+                f,
+                "Rate limit exceeded for this tenant: {limit} requests/minute. Retry after {retry} seconds."
             ),
-        ]
+        }
     }
 }
 
@@ -764,26 +594,10 @@ pub struct RateLimitErrorBody {
 
 impl IntoResponse for RateLimitExceeded {
     fn into_response(self) -> Response {
-        let message = match self.limit_type {
-            LimitType::IpBanned => format!(
-                "IP temporarily banned due to excessive authentication failures. Retry after {} seconds.",
-                self.retry_after
-            ),
-            LimitType::PerIp => format!(
-                "Rate limit exceeded for IP address. Limit: {} requests/minute. Retry after {} seconds.",
-                self.limit, self.retry_after
-            ),
-            LimitType::PerTenant => format!(
-                "Rate limit exceeded for tenant. Limit: {} requests/minute. Retry after {} seconds.",
-                self.limit, self.retry_after
-            ),
-            LimitType::None => "Rate limit exceeded".to_string(),
-        };
-
         let body = RateLimitErrorResponse {
             error: RateLimitErrorBody {
                 code: StatusCode::TOO_MANY_REQUESTS.as_u16(),
-                message,
+                message: self.to_string(),
                 // Named once, in `crate::error`. This layer having its own copy
                 // is how the API reference came to document a type nothing
                 // emitted.
@@ -794,9 +608,14 @@ impl IntoResponse for RateLimitExceeded {
 
         let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
 
-        // Add rate limit headers
-        for (name, value) in self.headers() {
-            response.headers_mut().insert(name, value);
+        let headers = response.headers_mut();
+        headers.insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from(self.retry_after),
+        );
+        if let Some(limit) = self.limit {
+            headers.insert(LIMIT_HEADER, HeaderValue::from(limit));
+            headers.insert(REMAINING_HEADER, HeaderValue::from(0));
         }
 
         response
@@ -846,12 +665,7 @@ mod tests {
 
     #[test]
     fn an_ipv6_flood_exhausts_one_bucket_rather_than_minting_one_each() {
-        let limiter = RateLimiter::new(
-            RateLimitConfig::builder()
-                .per_ip_burst(5)
-                .per_ip_requests(60)
-                .build(),
-        );
+        let limiter = RateLimiter::new(per_ip(60, 5));
 
         // Every request from a different address inside one /64.
         let mut refused = 0;
@@ -875,201 +689,129 @@ mod tests {
             requests_per_second: u32::MAX,
             ..Default::default()
         };
-        let config = RateLimitConfig::from_file_config(&file).unwrap();
-        assert_eq!(config.per_ip_requests, u32::MAX);
-        assert_eq!(config.per_tenant_requests, u32::MAX);
+        let config = RateLimitConfig::from(&file);
+        assert_eq!(config.per_ip.unwrap().per_minute, u32::MAX);
+        assert_eq!(config.per_tenant.unwrap().per_minute, u32::MAX);
     }
 
     fn test_ip() -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
     }
 
-    #[test]
-    fn test_rate_limiter_disabled() {
-        let limiter = RateLimiter::new(RateLimitConfig::disabled());
-        let ip = test_ip();
-
-        // Should always succeed when disabled
-        for _ in 0..10000 {
-            assert!(limiter.check_ip_limit(&ip).is_ok());
+    fn per_ip(per_minute: u32, burst: u32) -> RateLimitConfig {
+        RateLimitConfig {
+            per_ip: Some(Quota { per_minute, burst }),
+            ..RateLimitConfig::unlimited()
         }
     }
 
-    #[test]
-    fn test_rate_limiter_basic() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(10)
-            .per_ip_burst(5)
-            .build();
-
-        let limiter = RateLimiter::new(config);
-        let ip = test_ip();
-
-        // First 5 requests should succeed (burst capacity)
-        for i in 0..5 {
-            let result = limiter.check_ip_limit(&ip);
-            assert!(result.is_ok(), "Request {} should succeed", i);
+    fn lockout(max_failures: u32) -> RateLimitConfig {
+        RateLimitConfig {
+            lockout: Some(Lockout {
+                max_failures,
+                duration: Duration::from_secs(10),
+            }),
+            ..RateLimitConfig::unlimited()
         }
-
-        // 6th request should fail (burst exhausted)
-        let result = limiter.check_ip_limit(&ip);
-        assert!(result.is_err(), "Request 6 should be rate limited");
     }
 
+    /// An embedded catalog limits no traffic unless told to, and still stops
+    /// somebody guessing credentials.
     #[test]
-    fn test_rate_limit_info_headers() {
-        let info = RateLimitInfo {
-            limit: 1000,
-            remaining: 500,
-            reset_secs: 60,
-            limit_type: LimitType::PerIp,
-        };
-
-        let headers = info.headers();
-        assert_eq!(headers.len(), 3);
-    }
-
-    #[test]
-    fn test_auth_failure_tracking() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .auth_fail_limit(3)
-            .auth_fail_ban_duration(Duration::from_secs(10))
-            .build();
-
-        let limiter = RateLimiter::new(config);
+    fn the_default_is_the_lockout_alone() {
+        let limiter = RateLimiter::new(RateLimitConfig::default());
         let ip = test_ip();
-
-        // Record failures
-        limiter.record_auth_failure(&ip);
-        assert!(!limiter.is_ip_banned(&ip));
-
-        limiter.record_auth_failure(&ip);
-        assert!(!limiter.is_ip_banned(&ip));
-
-        limiter.record_auth_failure(&ip);
-        assert!(
-            limiter.is_ip_banned(&ip),
-            "IP should be banned after 3 failures"
-        );
-
-        // Check that requests are rejected
-        let result = limiter.check_ip_limit(&ip);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().limit_type, LimitType::IpBanned);
-    }
-
-    #[test]
-    fn test_auth_success_resets_failures() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .auth_fail_limit(5)
-            .build();
-
-        let limiter = RateLimiter::new(config);
-        let ip = test_ip();
-
-        // Record some failures
-        limiter.record_auth_failure(&ip);
-        limiter.record_auth_failure(&ip);
-
-        // Record success
-        limiter.record_auth_success(&ip);
-
-        // Failures should be reset
-        assert!(!limiter.is_ip_banned(&ip));
-    }
-
-    #[test]
-    fn test_tenant_rate_limiting() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_tenant_requests(5)
-            .per_tenant_burst(3)
-            .build();
-
-        let limiter = RateLimiter::new(config);
-        let tenant = "test-tenant";
-
-        // First 3 requests should succeed (burst)
-        for i in 0..3 {
-            let result = limiter.check_tenant_limit(tenant);
-            assert!(result.is_ok(), "Request {} should succeed", i);
+        for _ in 0..10_000 {
+            assert!(limiter.check_ip_limit(&ip).unwrap().is_none());
+            assert!(limiter.check_tenant_limit("acme").is_ok());
         }
-
-        // 4th request should fail
-        let result = limiter.check_tenant_limit(tenant);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().limit_type, LimitType::PerTenant);
-    }
-
-    #[test]
-    fn test_combined_limits() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(100)
-            .per_ip_burst(50)
-            .per_tenant_requests(10)
-            .per_tenant_burst(5)
-            .build();
-
-        let limiter = RateLimiter::new(config);
-        let ip = test_ip();
-        let tenant = "test-tenant";
-
-        // Should respect the more restrictive tenant limit
         for _ in 0..5 {
-            let result = limiter.check_limits(&ip, Some(tenant));
-            assert!(result.is_ok());
+            limiter.record_auth_failure(&ip);
         }
-
-        // 6th request should fail due to tenant limit
-        let result = limiter.check_limits(&ip, Some(tenant));
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().limit_type, LimitType::PerTenant);
+        assert!(limiter.check_ip_limit(&ip).is_err());
     }
 
     #[test]
-    fn test_rate_limit_response() {
-        let exceeded = RateLimitExceeded {
-            limit: 1000,
-            remaining: 0,
-            retry_after: 60,
-            limit_type: LimitType::PerIp,
-        };
+    fn failures_are_not_counted_when_tracking_is_off() {
+        let limiter =
+            RateLimiter::new(RateLimitConfig::from(&crate::config::RateLimitConfigFile {
+                track_auth_failures: false,
+                ..Default::default()
+            }));
+        let ip = test_ip();
+        for _ in 0..50 {
+            limiter.record_auth_failure(&ip);
+        }
+        assert!(limiter.check_ip_limit(&ip).is_ok());
+    }
 
-        let response = exceeded.into_response();
+    #[test]
+    fn a_burst_is_admitted_and_the_next_request_is_not() {
+        let limiter = RateLimiter::new(per_ip(10, 5));
+        let ip = test_ip();
+        for left in (0..5).rev() {
+            assert_eq!(
+                limiter.check_ip_limit(&ip).unwrap().unwrap().remaining,
+                left
+            );
+        }
+        let refused = limiter.check_ip_limit(&ip).unwrap_err();
+        assert_eq!(refused.limit_type, LimitType::PerIp);
+        assert!(refused.retry_after >= 1);
+    }
+
+    #[test]
+    fn repeated_failures_shut_an_address_out() {
+        let limiter = RateLimiter::new(lockout(3));
+        let ip = test_ip();
+        limiter.record_auth_failure(&ip);
+        limiter.record_auth_failure(&ip);
+        assert!(limiter.check_ip_limit(&ip).is_ok());
+
+        limiter.record_auth_failure(&ip);
+        let refused = limiter.check_ip_limit(&ip).unwrap_err();
+        assert_eq!(refused.limit_type, LimitType::IpBanned);
+    }
+
+    #[test]
+    fn a_successful_authentication_clears_the_count() {
+        let limiter = RateLimiter::new(lockout(3));
+        let ip = test_ip();
+        for _ in 0..5 {
+            limiter.record_auth_failure(&ip);
+            limiter.record_auth_failure(&ip);
+            limiter.record_auth_success(&ip);
+        }
+        assert!(limiter.check_ip_limit(&ip).is_ok());
+    }
+
+    #[test]
+    fn a_tenant_has_one_allowance_across_its_addresses() {
+        let limiter = RateLimiter::new(RateLimitConfig {
+            per_tenant: Some(Quota {
+                per_minute: 5,
+                burst: 3,
+            }),
+            ..RateLimitConfig::unlimited()
+        });
+        for _ in 0..3 {
+            assert!(limiter.check_tenant_limit("acme").is_ok());
+        }
+        let refused = limiter.check_tenant_limit("acme").unwrap_err();
+        assert_eq!(refused.limit_type, LimitType::PerTenant);
+        assert!(limiter.check_tenant_limit("other").is_ok());
+    }
+
+    #[test]
+    fn a_refusal_says_when_to_come_back() {
+        let limiter = RateLimiter::new(per_ip(60, 1));
+        let ip = test_ip();
+        let _ = limiter.check_ip_limit(&ip);
+        let response = limiter.check_ip_limit(&ip).unwrap_err().into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(response.headers().contains_key("retry-after"));
-        assert!(response.headers().contains_key("x-ratelimit-limit"));
-    }
-
-    #[test]
-    fn test_config_builder() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(500)
-            .per_ip_burst(50)
-            .per_tenant_requests(5000)
-            .per_tenant_burst(500)
-            .auth_fail_limit(10)
-            .auth_fail_ban_duration(Duration::from_secs(600))
-            .build();
-
-        assert!(config.enabled);
-        assert_eq!(config.per_ip_requests, 500);
-        assert_eq!(config.per_ip_burst, 50);
-        assert_eq!(config.per_tenant_requests, 5000);
-        assert_eq!(config.auth_fail_limit, 10);
-    }
-
-    #[test]
-    fn test_strict_config() {
-        let config = RateLimitConfig::strict();
-        assert!(config.enabled);
-        assert_eq!(config.per_ip_requests, 100);
-        assert_eq!(config.auth_fail_limit, 5);
+        assert_eq!(response.headers()["retry-after"], "1");
+        assert_eq!(response.headers()["x-ratelimit-limit"], "60");
+        assert_eq!(response.headers()["x-ratelimit-remaining"], "0");
     }
 
     /// Tracking state is keyed by the client's own address, so it must be
@@ -1082,13 +824,7 @@ mod tests {
     /// denial of service in the denial-of-service defence.
     #[test]
     fn tracked_clients_are_bounded() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(1000)
-            .per_ip_burst(1000)
-            .build();
-
-        let limiter = RateLimiter::new(config);
+        let limiter = RateLimiter::new(per_ip(1000, 1000));
 
         // Far more distinct addresses than a real deployment sees, and trivial
         // for one host to produce from an IPv6 range.
@@ -1108,13 +844,7 @@ mod tests {
     /// client under the cap keeps its bucket across consecutive requests.
     #[test]
     fn an_active_client_keeps_its_bucket() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(10)
-            .per_ip_burst(3)
-            .build();
-
-        let limiter = RateLimiter::new(config);
+        let limiter = RateLimiter::new(per_ip(10, 3));
         let ip: IpAddr = "192.168.1.1".parse().unwrap();
 
         assert!(limiter.check_ip_limit(&ip).is_ok());
@@ -1127,44 +857,5 @@ mod tests {
             limiter.check_ip_limit(&ip).is_err(),
             "the bucket was recreated, so the limit did not apply"
         );
-    }
-
-    #[test]
-    fn test_peek_ip_limit_does_not_consume_token() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(10)
-            .per_ip_burst(10)
-            .build();
-
-        let limiter = RateLimiter::new(config);
-        let ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
-
-        // First consume a token so the bucket exists
-        let info = limiter.check_ip_limit(&ip).unwrap();
-        let remaining_after_check = info.remaining;
-
-        // Peek should return the same remaining count (no consumption)
-        let peek_info = limiter.peek_ip_limit(&ip).expect("bucket should exist");
-        assert_eq!(peek_info.remaining, remaining_after_check);
-
-        // Peek again — still no consumption
-        let peek_info2 = limiter.peek_ip_limit(&ip).expect("bucket should exist");
-        assert_eq!(peek_info2.remaining, remaining_after_check);
-    }
-
-    #[test]
-    fn test_peek_ip_limit_returns_none_for_unknown_ip() {
-        let config = RateLimitConfig::builder()
-            .enabled(true)
-            .per_ip_requests(10)
-            .per_ip_burst(10)
-            .build();
-
-        let limiter = RateLimiter::new(config);
-        let ip: std::net::IpAddr = "10.0.0.99".parse().unwrap();
-
-        // No bucket exists yet
-        assert!(limiter.peek_ip_limit(&ip).is_none());
     }
 }

@@ -26,8 +26,11 @@
 //! and time-travel and snapshot expiry both need history that no ref points at.
 //! Pruning by default would silently break them.
 
+use std::collections::HashSet;
+
 use iceberg::spec::TableMetadata;
 use serde::Deserialize;
+use serde::ser::{Error as _, Serialize, Serializer};
 
 use crate::error::{AppError, Result};
 
@@ -85,74 +88,62 @@ impl SnapshotsQuery {
     }
 }
 
-/// Returns `metadata` carrying only the snapshots `scope` asks for.
+/// Table metadata as one response carries it: whole, or without the snapshots
+/// `scope` leaves out.
 ///
-/// [`SnapshotScope::All`] hands the metadata back untouched — the common path,
-/// and it must not pay for a rebuild it does not need.
-///
-/// # Errors
-///
-/// Propagates a metadata build failure, which would mean the pruned document
-/// failed its own invariants.
-pub fn apply_scope(metadata: TableMetadata, scope: SnapshotScope) -> Result<TableMetadata> {
-    if scope == SnapshotScope::All {
-        return Ok(metadata);
-    }
-
-    // Snapshots a ref points at are the ones to keep; everything else goes.
-    // Computed as the complement because the builder removes by id.
-    let referenced = referenced_snapshot_ids(&metadata)?;
-
-    let unreferenced: Vec<i64> = metadata
-        .snapshots()
-        .map(|s| s.snapshot_id())
-        .filter(|id| !referenced.contains(id))
-        .collect();
-
-    if unreferenced.is_empty() {
-        return Ok(metadata);
-    }
-
-    // `into_builder` wants the location the metadata was read from; `None` is
-    // correct here because nothing is being committed — this is a projection for
-    // one response, and it is never written back.
-    let pruned = metadata
-        .into_builder(None)
-        .remove_snapshots(&unreferenced)
-        .build()
-        .map_err(|e| {
-            AppError::Internal(format!(
-                "Failed to prune unreferenced snapshots from table metadata: {e}"
-            ))
-        })?
-        .metadata;
-
-    Ok(pruned)
+/// The filter runs on the serialised document rather than through the metadata
+/// builder. The builder makes a *new version* of a table: it moves
+/// `last-updated-ms`, trims the snapshot log, and rejects a document whose log
+/// is absent. This is one response's view of the version that exists.
+#[derive(Debug, Clone)]
+pub struct ScopedMetadata {
+    metadata: TableMetadata,
+    scope: SnapshotScope,
 }
 
-/// Snapshot ids that a branch or tag points at.
-///
-/// Read out of the serialized form because `TableMetadata` keeps its `refs` map
-/// private and exposes only `snapshot_for_ref(name)`, which needs the names this
-/// is trying to discover. `current_snapshot()` is not a substitute: it is the
-/// head of `main` alone, so relying on it would silently drop every tag and
-/// every other branch — the snapshots a client asking for `refs` most needs.
-///
-/// The extra serialization is paid only when `snapshots=refs` was requested,
-/// which is exactly the request that goes on to save far more than it costs.
-fn referenced_snapshot_ids(metadata: &TableMetadata) -> Result<std::collections::HashSet<i64>> {
-    let value = serde_json::to_value(metadata)
-        .map_err(|e| AppError::Internal(format!("Failed to inspect table metadata refs: {e}")))?;
+impl ScopedMetadata {
+    /// `metadata`, showing the snapshots `scope` asks for.
+    pub const fn new(metadata: TableMetadata, scope: SnapshotScope) -> Self {
+        Self { metadata, scope }
+    }
+}
 
-    Ok(value
-        .get("refs")
-        .and_then(|refs| refs.as_object())
-        .map(|refs| {
-            refs.values()
-                .filter_map(|r| r.get("snapshot-id").and_then(serde_json::Value::as_i64))
-                .collect()
-        })
-        .unwrap_or_default())
+/// The whole document.
+impl From<TableMetadata> for ScopedMetadata {
+    fn from(metadata: TableMetadata) -> Self {
+        Self::new(metadata, SnapshotScope::All)
+    }
+}
+
+impl Serialize for ScopedMetadata {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.scope == SnapshotScope::All {
+            return self.metadata.serialize(serializer);
+        }
+
+        let mut document = serde_json::to_value(&self.metadata).map_err(S::Error::custom)?;
+        // The refs are read from the document because `TableMetadata` keeps the
+        // map private; the current snapshot alone would drop every tag and every
+        // other branch.
+        let kept: HashSet<i64> = document["refs"]
+            .as_object()
+            .into_iter()
+            .flat_map(|refs| refs.values())
+            .filter_map(|reference| reference["snapshot-id"].as_i64())
+            .chain(self.metadata.current_snapshot_id())
+            .collect();
+        if let Some(snapshots) = document
+            .get_mut("snapshots")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            snapshots.retain(|snapshot| {
+                snapshot["snapshot-id"]
+                    .as_i64()
+                    .is_some_and(|id| kept.contains(&id))
+            });
+        }
+        document.serialize(serializer)
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +190,68 @@ mod tests {
     fn the_scope_has_a_stable_wire_spelling() {
         assert_eq!(SnapshotScope::All.as_str(), "all");
         assert_eq!(SnapshotScope::Refs.as_str(), "refs");
+    }
+
+    /// Three snapshots, one of them referenced only by a tag, and no
+    /// `snapshot-log` — what a table written elsewhere may well look like.
+    fn metadata() -> TableMetadata {
+        let snapshot = |id: i64| {
+            serde_json::json!({
+                "snapshot-id": id,
+                "sequence-number": id,
+                "timestamp-ms": 1_700_000_000_000_i64 + id,
+                "manifest-list": format!("s3://wh/t/snap-{id}.avro"),
+                "schema-id": 0,
+                "summary": { "operation": "append" },
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+            "location": "s3://wh/t",
+            "last-sequence-number": 3,
+            "last-updated-ms": 1_700_000_000_003_i64,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{ "type": "struct", "schema-id": 0, "fields": [
+                { "id": 1, "name": "id", "required": true, "type": "long" }
+            ]}],
+            "partition-specs": [{ "spec-id": 0, "fields": [] }],
+            "default-spec-id": 0,
+            "last-partition-id": 999,
+            "sort-orders": [{ "order-id": 0, "fields": [] }],
+            "default-sort-order-id": 0,
+            "current-snapshot-id": 3,
+            "refs": {
+                "main": { "snapshot-id": 3, "type": "branch" },
+                "audit": { "snapshot-id": 1, "type": "tag" }
+            },
+            "snapshots": [snapshot(1), snapshot(2), snapshot(3)],
+        }))
+        .expect("metadata parses")
+    }
+
+    /// `refs` drops unreferenced snapshots and touches nothing else: this is one
+    /// response's view of the document, not a new version of the table.
+    #[test]
+    fn refs_removes_only_unreferenced_snapshots() {
+        let mut full = serde_json::to_value(metadata()).expect("serialises");
+        let mut scoped = serde_json::to_value(ScopedMetadata::new(metadata(), SnapshotScope::Refs))
+            .expect("serialises");
+
+        let ids = |document: &mut serde_json::Value| {
+            let mut ids: Vec<i64> = document["snapshots"]
+                .take()
+                .as_array()
+                .expect("snapshots")
+                .iter()
+                .map(|s| s["snapshot-id"].as_i64().expect("id"))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(&mut scoped), [1, 3]);
+        assert_eq!(ids(&mut full), [1, 2, 3]);
+        assert_eq!(scoped, full, "everything but the list is untouched");
     }
 }

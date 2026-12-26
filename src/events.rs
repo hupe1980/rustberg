@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// How many undelivered events are held before new ones are dropped.
 const QUEUE_DEPTH: usize = 4096;
@@ -48,7 +50,18 @@ pub struct Events {
     tx: mpsc::Sender<Value>,
     source: Arc<str>,
     dropped: Arc<AtomicU64>,
+    delivery: Option<Delivery>,
 }
+
+/// The delivery task, and how it is told to finish.
+#[derive(Debug, Clone)]
+struct Delivery {
+    closing: CancellationToken,
+    task: TaskTracker,
+}
+
+/// How long closing waits for queued events to be delivered.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Events {
     /// Starts the delivery task and returns the sender.
@@ -65,19 +78,41 @@ impl Events {
             },
             None => None,
         };
-        let (events, rx) = Self::channel(&config.source);
+        let (mut events, rx) = Self::channel(&config.source);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|e| e.to_string())?;
-        tokio::spawn(deliver(
+        let delivery = Delivery {
+            closing: CancellationToken::new(),
+            task: TaskTracker::new(),
+        };
+        delivery.task.spawn(deliver(
             rx,
             client,
             config.url.clone(),
             token,
             events.dropped.clone(),
+            delivery.closing.clone(),
         ));
+        delivery.task.close();
+        events.delivery = Some(delivery);
         Ok(events)
+    }
+
+    /// Delivers what is queued, for up to five seconds, and stops. Later events
+    /// are dropped. Closing twice is not an error.
+    pub async fn close(&self) {
+        let Some(delivery) = &self.delivery else {
+            return;
+        };
+        delivery.closing.cancel();
+        if tokio::time::timeout(CLOSE_TIMEOUT, delivery.task.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("table events were still undelivered at shutdown and are lost");
+        }
     }
 
     /// A sender and the queue it feeds, with no delivery task: for tests and
@@ -88,6 +123,7 @@ impl Events {
             tx,
             source: source.into(),
             dropped: Arc::new(AtomicU64::new(0)),
+            delivery: None,
         };
         (events, rx)
     }
@@ -163,8 +199,18 @@ async fn deliver(
     url: String,
     token: Option<String>,
     dropped: Arc<AtomicU64>,
+    closing: CancellationToken,
 ) {
-    while let Some(event) = rx.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = rx.recv() => event,
+            () = closing.cancelled(), if !rx.is_closed() => {
+                // Refuses new events; the ones already queued still come out.
+                rx.close();
+                continue;
+            }
+        };
+        let Some(event) = event else { return };
         let mut request = client
             .post(&url)
             .header("content-type", "application/cloudevents+json")

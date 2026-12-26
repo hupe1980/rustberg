@@ -1,58 +1,69 @@
 //! `Idempotency-Key` support, so a retried mutation executes once.
 //!
-//! A handler authorizes, then looks the key up, then acts, then stores the
-//! response. That order is the correctness argument: a cache hit answers
-//! without touching the catalog, so consulting it first would serve a request
-//! that was never authorized — and keep serving it after the grant was revoked.
+//! Every mutating handler authorizes, then hands its work to
+//! [`Idempotency::run`], with or without a key. Authorizing first is the
+//! correctness argument: a receipt answers without touching the catalog, so
+//! consulting it earlier would keep serving a request after the grant behind it
+//! was revoked.
 //!
-//! # Keys are scoped to a principal
+//! # One key, one request
 //!
-//! The key is client-chosen, so without scoping the header is a cross-tenant
-//! read primitive: anyone could supply another tenant's value and be handed
-//! their cached `createTable` response, metadata and vended credentials
-//! included. The scope joins principal, tenant, method and path with the unit
-//! separator, which none of them can contain.
+//! The key is client-chosen, so it is scoped to a principal: without that,
+//! anyone could send another caller's key and be handed their response. Within
+//! that scope it names a single request. The operation, the resource and the body
+//! are hashed beside it, and the same key with a different hash is a `422` —
+//! answering it from the receipt would report work that was never done.
 //!
-//! # A retry, not a race
+//! # What is kept
 //!
-//! The receipt is written *after* the operation, so two requests carrying the
-//! same key **concurrently** both execute. That is deliberate. Reserving the key
-//! first would need a second round trip to the shared store on the happy path of
-//! every mutation, plus a lease with an expiry, plus a rule for what a caller
-//! sees while the first attempt is still in flight — and it would buy protection
-//! against a case that is not what the header is for. `Idempotency-Key` exists
-//! for a *retry*: a client that did not hear the answer and asks again. Two
-//! genuinely simultaneous attempts at the same commit are already resolved,
-//! correctly, by compare-and-swap — the loser gets a `409`.
+//! A success, and a refusal the same request would meet again (a `4xx`, `409`
+//! included). Not a `5xx`, nor an answer about the caller or the moment rather
+//! than the request (`401`, `403`, `408`, `429`): after those the key is free.
+//!
+//! A receipt holds what the operation *did*, not the response: a handler renders
+//! that per request. So nothing that depends on the caller's present rights, a
+//! storage credential above all, is ever stored or replayed.
+//!
+//! # An attempt outlives its request
+//!
+//! The work runs in its own task. A client that disconnects, or a request that
+//! times out, stops *waiting* and nothing more: the operation is not cut off
+//! half-way, and the receipt is there for the retry. A retry that arrives while
+//! the first attempt still runs waits for its answer.
 //!
 //! # Replicas share the store
 //!
-//! The cache is in-process, and behind a load balancer a retry lands on a
-//! different replica and executes a second time — which is the one thing the
-//! key exists to prevent, while `/v1/config` advertises a reuse window. So a
-//! deployment that can have replicas at all (Postgres; redb takes an exclusive
-//! file lock) backs the cache with a [`SharedIdempotencyStore`], and the local
-//! cache becomes a read-through in front of it.
+//! Behind a load balancer a retry lands on a different replica. A deployment that
+//! can have replicas at all (Postgres; redb takes an exclusive file lock) keeps
+//! its receipts in a [`SharedIdempotencyStore`]. An attempt claims the key there
+//! before it starts, and holds it on a lease so that a replica that dies does not
+//! hold it forever.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
+use axum::response::{IntoResponse, Json as AxumJson, Response};
 use moka::sync::Cache;
-use serde::Serialize;
-use std::time::{Duration, Instant};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 
+use super::extract::Json;
+use crate::app::AppState;
 use crate::auth::Principal;
+use crate::error::{AppError, ErrorModel, IcebergErrorResponse, Result};
 
 /// Header name for idempotency keys.
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
 /// Response header marking a response that was **replayed** rather than executed.
-///
-/// Set by [`CachedResponse::into_axum_response`] and nowhere else. Setting it on
-/// the response that did the work as well would put it on every response
-/// carrying a key, and it would then distinguish nothing — which is the one
-/// thing it exists to do.
 pub const IDEMPOTENCY_KEY_USED_HEADER: &str = "idempotency-key-used";
 
 /// Default TTL for idempotency keys (24 hours).
@@ -61,21 +72,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(86400);
 /// Maximum length for idempotency keys.
 const MAX_KEY_LENGTH: usize = 256;
 
-/// Joins the parts of a cache scope.
-///
-/// The unit separator cannot appear in a principal id, a tenant, or a validated
-/// path segment, so no two distinct scopes render to the same string. Joining
-/// with `:` would let a principal named `a:b` collide with tenant `b`.
-/// Separates the fields of an idempotency key's scope.
-///
-/// Deliberately *not* [`crate::names::PART_SEPARATOR`], despite being the same
-/// byte. That constant is the namespace-part separator and has one job; this
-/// joins a principal, a tenant, a method and a path, which are not namespace
-/// parts and never become one. Importing it would couple two rules that have no
-/// reason to change together — the mirror of the copy that constant exists to
-/// prevent. What matters here is only that no field can contain it: an id and a
-/// tenant are held to the name rule, a method is a fixed token, and a path
-/// arrives percent-encoded.
+/// Joins principal, tenant and key. None of them can contain it, so no two
+/// scopes render to the same string.
 const SCOPE_SEPARATOR: &str = "\u{1F}";
 
 /// Most entries the in-process cache holds.
@@ -85,153 +83,293 @@ const SCOPE_SEPARATOR: &str = "\u{1F}";
 /// key its idempotency, which is the same outcome as never having sent one.
 const MAX_CACHE_SIZE: u64 = 100_000;
 
+/// How long a replica holds a key for an attempt it has not finished.
+///
+/// Only a replica that died lets it run out, and until then a retry elsewhere is
+/// told to come back. Well past any request's own timeout.
+const LEASE: Duration = Duration::from_secs(120);
+
+/// How long a retry waits for another replica's attempt, and how often it looks.
+const REMOTE_WAIT: Duration = Duration::from_secs(20);
+const REMOTE_POLL: Duration = Duration::from_millis(100);
+
 // ============================================================================
-// Idempotency Key
+// The key a request carries
 // ============================================================================
 
-/// A validated idempotency key, scoped to one principal and one operation.
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub struct IdempotencyKey {
-    key: String,
-    /// Principal, tenant, method and path. See the module docs for why the
-    /// principal belongs here.
-    scope: String,
+/// The `Idempotency-Key` of a request, with a digest of its body.
+///
+/// As an extractor on its own it is for a request without a body; [`Keyed`]
+/// extracts it together with one.
+#[derive(Debug)]
+pub struct Idempotency(Option<(String, [u8; 32])>);
+
+impl Idempotency {
+    /// A key that keeps no receipt: the work still runs to its end.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    /// Whether the request carried a usable key.
+    pub fn is_keyed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Runs `work` once for this key and returns what it did, now or on an
+    /// earlier attempt.
+    ///
+    /// `resource` is whatever the request names outside its body. Call only
+    /// after authorizing.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `work` returns; [`AppError::UnprocessableEntity`] for a key that
+    /// already names a different request; [`AppError::ServiceUnavailable`] when
+    /// the shared store cannot be asked, or another replica is still at work.
+    pub async fn run<T, F>(
+        self,
+        state: &AppState,
+        principal: &Principal,
+        operation: &'static str,
+        resource: &impl Serialize,
+        work: F,
+    ) -> Result<Outcome<T>>
+    where
+        T: Serialize + DeserializeOwned + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let Some((key, body)) = self.0 else {
+            let value = state.idempotency_cache.detached(work).await?;
+            return Ok(Outcome::Done {
+                value,
+                replayed: false,
+            });
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(
+            serde_json::to_vec(&(operation, resource))
+                .map_err(|e| AppError::Internal(format!("Unhashable resource: {e}")))?,
+        );
+        hasher.update(body);
+
+        let scoped = [principal.id(), principal.tenant_id(), &key].join(SCOPE_SEPARATOR);
+        state
+            .idempotency_cache
+            .run(scoped, hasher.finalize().into(), work)
+            .await
+    }
 }
 
-impl IdempotencyKey {
-    /// Creates an idempotency key scoped to `principal` and the operation.
-    ///
-    /// Returns `None` when the client-supplied value is empty, over
-    /// the maximum key length, or contains anything but ASCII alphanumerics, `-` and
-    /// `_`. A rejected key is treated as absent, so the request proceeds
-    /// normally rather than failing — a malformed key costs the caller
-    /// idempotency, not the operation.
-    pub fn new(
-        key: impl Into<String>,
-        method: &str,
-        path: &str,
-        principal: &Principal,
-    ) -> Option<Self> {
-        let key = key.into();
+/// The header's value, if it is a usable key.
+///
+/// One that is empty, too long, or outside ASCII letters, digits, `-` and `_` is
+/// treated as absent. The alphabet covers UUIDs and excludes the separator.
+fn header_key(headers: &HeaderMap) -> Option<String> {
+    let key = headers.get(IDEMPOTENCY_KEY_HEADER)?.to_str().ok()?;
+    let usable = (1..=MAX_KEY_LENGTH).contains(&key.len())
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    usable.then(|| key.to_string())
+}
 
-        if key.is_empty() || key.len() > MAX_KEY_LENGTH {
-            return None;
+impl<S: Send + Sync> FromRequestParts<S> for Idempotency {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        Ok(Self(header_key(&parts.headers).map(|key| (key, [0; 32]))))
+    }
+}
+
+/// A mutation's JSON body, and the key the request carried.
+pub struct Keyed<T>(pub T, pub Idempotency);
+
+impl<T, S> FromRequest<S> for Keyed<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self> {
+        let Some(key) = header_key(req.headers()) else {
+            let Json(payload) = Json::from_request(req, state).await?;
+            return Ok(Self(payload, Idempotency::none()));
+        };
+
+        // Read once as a tree, for the digest, and once as the type it is.
+        let (parts, body) = req.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|rejection| match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => AppError::PayloadTooLarge(rejection.body_text()),
+                _ => AppError::BadRequest(rejection.body_text()),
+            })?;
+        let request = Request::from_parts(parts, Body::from(bytes.clone()));
+        let Json(payload) = Json::from_request(request, state).await?;
+
+        let tree = serde_json::from_slice(&bytes)
+            .map_err(|e| AppError::BadRequest(format!("Invalid JSON body: {e}")))?;
+        let mut hasher = Sha256::new();
+        hash_json(&tree, &mut hasher);
+        Ok(Self(
+            payload,
+            Idempotency(Some((key, hasher.finalize().into()))),
+        ))
+    }
+}
+
+/// Hashes a JSON value by what it says: a client that builds its body again may
+/// order an object's keys differently, and that is the same request.
+fn hash_json(value: &serde_json::Value, hasher: &mut Sha256) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(key, _)| *key);
+            hasher.update(b"{");
+            for (key, value) in entries {
+                hasher.update(Value::from(key.as_str()).to_string());
+                hash_json(value, hasher);
+            }
+            hasher.update(b"}");
         }
-
-        // The alphabet covers the UUIDv7 the spec asks for and the shapes
-        // clients actually send, and excludes the separator below — so a key
-        // cannot forge a scope boundary.
-        if !key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return None;
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for item in items {
+                hash_json(item, hasher);
+            }
+            hasher.update(b"]");
         }
-
-        // The unit separator cannot appear in a principal id, a tenant, or a
-        // validated path segment, so no two distinct scopes can render to the
-        // same string. Joining with `:` would let a principal named `a:b` collide
-        // with tenant `b`.
-        Some(Self {
-            key,
-            scope: [principal.id(), principal.tenant_id(), method, path].join(SCOPE_SEPARATOR),
-        })
-    }
-
-    /// Extracts an idempotency key from request headers.
-    pub fn from_headers(
-        headers: &HeaderMap,
-        method: &str,
-        path: &str,
-        principal: &Principal,
-    ) -> Option<Self> {
-        headers
-            .get(IDEMPOTENCY_KEY_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|key| Self::new(key, method, path, principal))
-    }
-
-    /// Returns the raw key value.
-    pub fn value(&self) -> &str {
-        &self.key
-    }
-
-    /// The single string a shared store keys on.
-    ///
-    /// Scope and key joined by the same separator the scope itself uses, so the
-    /// mapping is injective for the same reason.
-    pub fn storage_key(&self) -> String {
-        format!("{}{SCOPE_SEPARATOR}{}", self.scope, self.key)
+        scalar => {
+            hasher.update(scalar.to_string());
+            hasher.update(b",");
+        }
     }
 }
 
 // ============================================================================
-// Cached Response
+// What came of it
 // ============================================================================
 
-/// A cached response for idempotent requests.
+/// What a mutation came to, on this attempt or an earlier one.
+#[derive(Debug)]
+pub enum Outcome<T> {
+    /// It took effect.
+    Done {
+        /// What the operation did.
+        value: T,
+        /// Whether an earlier attempt did it. See [`mark_replayed`].
+        replayed: bool,
+    },
+    /// An earlier attempt was refused, and this is that refusal.
+    Refused(Response),
+}
+
+impl<T: Serialize> Outcome<T> {
+    /// A `200` whose body is the value.
+    pub fn into_json(self) -> Response {
+        self.respond(|value| AxumJson(value).into_response())
+    }
+}
+
+impl Outcome<()> {
+    /// A `204`.
+    pub fn into_no_content(self) -> Response {
+        self.respond(|()| StatusCode::NO_CONTENT.into_response())
+    }
+}
+
+impl<T> Outcome<T> {
+    fn respond(self, render: impl FnOnce(T) -> Response) -> Response {
+        match self {
+            Self::Done { value, replayed } => {
+                let mut response = render(value);
+                if replayed {
+                    mark_replayed(&mut response);
+                }
+                response
+            }
+            Self::Refused(response) => response,
+        }
+    }
+}
+
+/// Says on `response` that it was replayed, so a client can tell a successful
+/// retry from a first attempt.
+pub fn mark_replayed(response: &mut Response) {
+    response.headers_mut().insert(
+        IDEMPOTENCY_KEY_USED_HEADER,
+        HeaderValue::from_static("true"),
+    );
+}
+
+/// The record of a finished attempt: `200` with what it did, or the refusal.
 #[derive(Debug, Clone)]
-pub struct CachedResponse {
-    /// HTTP status code.
+pub struct Receipt {
+    /// `200`, or the status of the refusal.
     pub status: StatusCode,
-    /// Response body.
+    /// The operation's value, or the error body, as JSON.
     pub body: Bytes,
-    /// Content-Type header.
-    pub content_type: Option<String>,
-    /// When this response was cached.
-    pub cached_at: Instant,
 }
 
-impl CachedResponse {
-    /// Creates a new cached response.
-    pub fn new(status: StatusCode, body: Bytes, content_type: Option<String>) -> Self {
-        Self {
-            status,
-            body,
-            content_type,
-            cached_at: Instant::now(),
-        }
-    }
-
-    /// Creates a cached response from JSON.
-    ///
-    /// Returns `None` if the value cannot be serialized (logged as warning).
-    pub fn from_json<T: Serialize>(status: StatusCode, value: &T) -> Option<Self> {
-        match serde_json::to_vec(value) {
+impl Receipt {
+    /// The receipt for `result`, or `None` when the next attempt may differ.
+    fn of<T: Serialize>(result: &Result<T>) -> Option<Self> {
+        let (status, body) = match result {
+            Ok(value) => (StatusCode::OK, serde_json::to_vec(value)),
+            Err(error) => {
+                let status = error.status_code();
+                let about_the_moment = matches!(
+                    status,
+                    StatusCode::UNAUTHORIZED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::TOO_MANY_REQUESTS
+                );
+                if !status.is_client_error() || about_the_moment {
+                    return None;
+                }
+                let body = IcebergErrorResponse {
+                    error: ErrorModel {
+                        message: error.to_string(),
+                        error_type: error.error_type().to_string(),
+                        code: status.as_u16(),
+                        stack: Vec::new(),
+                    },
+                };
+                (status, serde_json::to_vec(&body))
+            }
+        };
+        match body {
             Ok(body) => Some(Self {
                 status,
-                body: Bytes::from(body),
-                content_type: Some("application/json".to_string()),
-                cached_at: Instant::now(),
+                body: body.into(),
             }),
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to serialize response for idempotency cache");
+                tracing::error!(error = %e, "An operation's result could not be recorded");
                 None
             }
         }
     }
 
-    /// Converts to an Axum response.
-    pub fn into_axum_response(self) -> axum::response::Response {
-        use axum::http::header::CONTENT_TYPE;
-        use axum::response::IntoResponse;
-
-        let mut response = (self.status, self.body).into_response();
-
-        if let Some(content_type) = self.content_type
-            && let Ok(value) = HeaderValue::from_str(&content_type)
-        {
-            response.headers_mut().insert(CONTENT_TYPE, value);
+    fn replay<T: DeserializeOwned>(&self) -> Result<Outcome<T>> {
+        if self.status.is_success() {
+            let value = serde_json::from_slice(&self.body)
+                .map_err(|e| AppError::Internal(format!("Unreadable idempotency receipt: {e}")))?;
+            return Ok(Outcome::Done {
+                value,
+                replayed: true,
+            });
         }
-
-        // Says the response was replayed rather than executed, so a client can
-        // tell a successful retry from a first attempt.
-        response.headers_mut().insert(
-            IDEMPOTENCY_KEY_USED_HEADER,
-            HeaderValue::from_static("true"),
-        );
-
-        response
+        let headers = [(header::CONTENT_TYPE, "application/json")];
+        let mut response = (self.status, headers, self.body.clone()).into_response();
+        mark_replayed(&mut response);
+        Ok(Outcome::Refused(response))
     }
 }
 
@@ -239,41 +377,94 @@ impl CachedResponse {
 // Shared store
 // ============================================================================
 
-/// A store replicas share, so a retry that lands elsewhere still sees the first
-/// response.
+/// What a [`SharedIdempotencyStore`] says to an attempt that wants a key.
+#[derive(Debug)]
+pub enum Claim {
+    /// The key is this attempt's. The number identifies the lease.
+    Held(i64),
+    /// An earlier attempt finished.
+    Settled(Receipt),
+    /// The key already names a different request.
+    Mismatch,
+    /// Another attempt holds the key.
+    Running,
+}
+
+/// Where replicas keep receipts they all can read.
 ///
 /// Implemented by the Postgres catalog, which is the only backend a multi-replica
 /// deployment can use.
 #[async_trait::async_trait]
 pub trait SharedIdempotencyStore: Send + Sync + std::fmt::Debug {
-    /// The response recorded for `key`, if one is and has not expired.
+    /// Claims `key` for `lease`, atomically: of several callers one is told
+    /// [`Claim::Held`]. An expired claim or receipt counts as absent.
     ///
     /// # Errors
     ///
     /// Whatever the backing store reported.
-    async fn get(&self, key: &str) -> Result<Option<CachedResponse>, String>;
+    async fn claim(
+        &self,
+        key: &str,
+        fingerprint: &[u8; 32],
+        lease: Duration,
+    ) -> Result<Claim, String>;
 
-    /// Records `response` for `key`, expiring after `ttl`.
+    /// Ends a lease: with a receipt to keep for `ttl`, or by freeing the key.
+    /// Does nothing if the lease ran out and the key went to someone else.
     ///
     /// # Errors
     ///
     /// Whatever the backing store reported.
-    async fn put(&self, key: &str, response: &CachedResponse, ttl: Duration) -> Result<(), String>;
+    async fn finish(
+        &self,
+        key: &str,
+        lease: i64,
+        receipt: Option<&Receipt>,
+        ttl: Duration,
+    ) -> Result<(), String>;
 }
 
 // ============================================================================
 // Idempotency Cache
 // ============================================================================
 
-/// Idempotent responses, in process and optionally shared across replicas.
+/// Attempts running in this process, and their receipts — unless a shared store
+/// keeps those.
 #[derive(Clone)]
 pub struct IdempotencyCache {
-    /// Bounded, TTL-evicting local cache. Also the read-through in front of
-    /// `shared`.
-    cache: Cache<IdempotencyKey, CachedResponse>,
-    /// Where replicas agree, when there is more than one.
+    slots: Cache<String, Arc<Slot>>,
     shared: Option<Arc<dyn SharedIdempotencyStore>>,
     ttl: Duration,
+    /// Mutations in progress, keyed or not, whose clients may have gone.
+    running: TaskTracker,
+}
+
+/// One key: the request it names, and how far that has got.
+struct Slot {
+    fingerprint: [u8; 32],
+    progress: watch::Sender<Progress>,
+}
+
+enum Progress {
+    Running,
+    Settled(Receipt),
+    /// Ended with nothing to replay; the key is free.
+    Released,
+}
+
+impl Slot {
+    /// Waits for the attempt to end. `None` when it left no receipt.
+    async fn receipt(&self) -> Option<Receipt> {
+        let mut progress = self.progress.subscribe();
+        match &*progress
+            .wait_for(|p| !matches!(p, Progress::Running))
+            .await
+            .ok()?
+        {
+            Progress::Settled(receipt) => Some(receipt.clone()),
+            Progress::Running | Progress::Released => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for IdempotencyCache {
@@ -289,73 +480,186 @@ impl IdempotencyCache {
     /// An in-process cache with the given TTL.
     pub fn new(ttl: Duration) -> Self {
         Self {
-            cache: Cache::builder()
+            slots: Cache::builder()
                 .max_capacity(MAX_CACHE_SIZE)
                 .time_to_live(ttl)
                 .build(),
             shared: None,
             ttl,
+            running: TaskTracker::new(),
         }
     }
 
-    /// The same cache, backed by a store every replica can read.
+    /// The same, with receipts in a store every replica reads.
     pub fn with_shared_store(mut self, store: Arc<dyn SharedIdempotencyStore>) -> Self {
         self.shared = Some(store);
         self
     }
 
-    /// Whether replicas share this cache.
-    pub fn is_shared(&self) -> bool {
-        self.shared.is_some()
+    /// Waits for mutations in progress, for up to `limit`; whether all ended.
+    pub(crate) async fn settled(&self, limit: Duration) -> bool {
+        self.running.close();
+        tokio::time::timeout(limit, self.running.wait())
+            .await
+            .is_ok()
     }
 
-    /// The response recorded for `key`, if any.
-    ///
-    /// A shared-store failure is reported as a miss rather than as an error: the
-    /// request then executes, which for a commit means a `409` at worst, while
-    /// refusing it would turn a cache outage into a write outage.
-    pub async fn get(&self, key: &IdempotencyKey) -> Option<CachedResponse> {
-        if let Some(hit) = self.cache.get(key) {
-            return Some(hit);
-        }
-
-        let shared = self.shared.as_ref()?;
-        match shared.get(&key.storage_key()).await {
-            Ok(Some(response)) => {
-                self.cache.insert(key.clone(), response.clone());
-                Some(response)
-            }
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(error = %e, "Idempotency store unavailable; treating as a miss");
-                None
-            }
-        }
-    }
-
-    /// Records `response` for `key`.
-    ///
-    /// Best-effort against the shared store, for the same reason: a write that
-    /// succeeded must not be reported as failed because its receipt could not be
-    /// filed.
-    pub async fn set(&self, key: IdempotencyKey, response: CachedResponse) {
-        if let Some(shared) = self.shared.as_ref()
-            && let Err(e) = shared.put(&key.storage_key(), &response, self.ttl).await
-        {
-            tracing::warn!(error = %e, "Failed to record an idempotency key");
-        }
-        self.cache.insert(key, response);
+    /// Runs `work` to its end, whether or not the caller stays to hear it.
+    async fn detached<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        self.running
+            .spawn(work.in_current_span())
+            .await
+            .map_err(|e| AppError::Internal(format!("The operation did not finish: {e}")))?
     }
 
     /// The configured TTL, which `/v1/config` advertises.
     pub fn ttl(&self) -> Duration {
         self.ttl
     }
+
+    async fn run<T, F>(&self, key: String, fingerprint: [u8; 32], work: F) -> Result<Outcome<T>>
+    where
+        T: Serialize + DeserializeOwned + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let slot = loop {
+            let entry = self.slots.entry_by_ref(&key).or_insert_with(|| {
+                Arc::new(Slot {
+                    fingerprint,
+                    progress: watch::Sender::new(Progress::Running),
+                })
+            });
+            if entry.is_fresh() {
+                break entry.into_value();
+            }
+            let slot = entry.into_value();
+            if slot.fingerprint != fingerprint {
+                return Err(reused());
+            }
+            if let Some(receipt) = slot.receipt().await {
+                return receipt.replay();
+            }
+        };
+
+        let attempt = Attempt {
+            cache: self.clone(),
+            key,
+            slot,
+        };
+        self.detached(attempt.run(work)).await
+    }
 }
 
 impl Default for IdempotencyCache {
     fn default() -> Self {
         Self::new(DEFAULT_TTL)
+    }
+}
+
+/// A running attempt. Dropped without settling — a panic, a shutdown — it frees
+/// the key, so nobody waits for an answer that is not coming.
+struct Attempt {
+    cache: IdempotencyCache,
+    key: String,
+    slot: Arc<Slot>,
+}
+
+impl Attempt {
+    async fn run<T, F>(self, work: F) -> Result<Outcome<T>>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Future<Output = Result<T>>,
+    {
+        let Some(shared) = self.cache.shared.clone() else {
+            let result = work.await;
+            if let Some(receipt) = Receipt::of(&result) {
+                self.slot.progress.send_replace(Progress::Settled(receipt));
+            }
+            return done(result);
+        };
+
+        let lease = match claim(&*shared, &self.key, &self.slot.fingerprint).await? {
+            Claim::Held(lease) => lease,
+            Claim::Settled(receipt) => return receipt.replay(),
+            Claim::Mismatch => return Err(reused()),
+            Claim::Running => {
+                return Err(AppError::ServiceUnavailable(
+                    "Another replica is still working on this Idempotency-Key".to_string(),
+                ));
+            }
+        };
+        let result = work.await;
+        let receipt = Receipt::of(&result);
+        if let Err(e) = shared
+            .finish(&self.key, lease, receipt.as_ref(), self.cache.ttl)
+            .await
+        {
+            // The operation stands, so its caller is told so. A retry waits for
+            // the lease to run out and then executes.
+            tracing::error!(error = %e, "Failed to record an idempotency receipt");
+        }
+        if let Some(receipt) = receipt {
+            self.slot.progress.send_replace(Progress::Settled(receipt));
+        }
+        done(result)
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        // With a shared store the slot only joins attempts in this process: one
+        // place says what a key came to, and when it expires.
+        let settled = matches!(*self.slot.progress.borrow(), Progress::Settled(_));
+        if !settled || self.cache.shared.is_some() {
+            self.cache.slots.invalidate(&self.key);
+        }
+        if !settled {
+            self.slot.progress.send_replace(Progress::Released);
+        }
+    }
+}
+
+fn done<T>(result: Result<T>) -> Result<Outcome<T>> {
+    result.map(|value| Outcome::Done {
+        value,
+        replayed: false,
+    })
+}
+
+fn reused() -> AppError {
+    AppError::UnprocessableEntity(
+        "This Idempotency-Key was already used for a different request. Use a new key for \
+         each operation, and the same one only to retry it."
+            .to_string(),
+    )
+}
+
+/// Claims `key`, waiting a while for another replica that holds it.
+///
+/// A store that cannot be asked refuses the request: it is the database the
+/// catalog itself lives in, and running anyway would drop the guarantee the
+/// client sent the key for.
+async fn claim(
+    shared: &dyn SharedIdempotencyStore,
+    key: &str,
+    fingerprint: &[u8; 32],
+) -> Result<Claim> {
+    let deadline = Instant::now() + REMOTE_WAIT;
+    loop {
+        match shared.claim(key, fingerprint, LEASE).await {
+            Ok(Claim::Running) if Instant::now() < deadline => {
+                tokio::time::sleep(REMOTE_POLL).await;
+            }
+            Ok(claim) => return Ok(claim),
+            Err(e) => {
+                return Err(AppError::ServiceUnavailable(format!(
+                    "The idempotency store did not answer: {e}"
+                )));
+            }
+        }
     }
 }
 
@@ -366,267 +670,230 @@ impl Default for IdempotencyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AuthMethod, PrincipalBuilder, PrincipalType};
-
-    /// A principal to scope test keys with.
-    fn who(id: &str) -> Principal {
-        PrincipalBuilder::new(id, id, PrincipalType::ApiKey, "acme", AuthMethod::ApiKey).build()
-    }
     use std::collections::HashMap;
-    use std::thread;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn test_idempotency_key_validation() {
-        // Valid keys
-        assert!(IdempotencyKey::new("abc123", "POST", "/v1/tables", &who("alice")).is_some());
-        assert!(
-            IdempotencyKey::new("uuid-with-dashes", "POST", "/v1/tables", &who("alice")).is_some()
-        );
-        assert!(
-            IdempotencyKey::new("key_with_underscores", "POST", "/v1/tables", &who("alice"))
-                .is_some()
-        );
+    const REQUEST: [u8; 32] = [1; 32];
 
-        // Invalid keys
-        assert!(IdempotencyKey::new("", "POST", "/v1/tables", &who("alice")).is_none()); // Empty
-        assert!(
-            IdempotencyKey::new("key with spaces", "POST", "/v1/tables", &who("alice")).is_none()
-        ); // Spaces
-        assert!(IdempotencyKey::new("key@symbol", "POST", "/v1/tables", &who("alice")).is_none()); // Invalid char
-
-        // Too long
-        let long_key = "a".repeat(MAX_KEY_LENGTH + 1);
-        assert!(IdempotencyKey::new(&long_key, "POST", "/v1/tables", &who("alice")).is_none());
+    fn cache() -> IdempotencyCache {
+        IdempotencyCache::new(Duration::from_secs(60))
     }
 
-    /// The client chooses the key, so two principals routinely pick the same one.
-    /// Without the principal in the scope, the header is a cross-tenant read
-    /// primitive: send someone else's key and receive their cached response.
-    #[test]
-    fn the_same_key_from_two_principals_is_two_entries() {
-        let alice = IdempotencyKey::new("shared", "POST", "/v1/tables", &who("alice")).unwrap();
-        let bob = IdempotencyKey::new("shared", "POST", "/v1/tables", &who("bob")).unwrap();
-        assert_ne!(
-            alice, bob,
-            "one principal could read another's cached response"
-        );
-    }
-
-    /// Scope parts are joined with a separator no part may contain, so a
-    /// principal named `a:b` cannot be made to collide with another scope.
-    #[test]
-    fn scope_parts_cannot_be_confused() {
-        let odd = IdempotencyKey::new("k", "POST", "/v1/tables", &who("alice:acme")).unwrap();
-        let plain = IdempotencyKey::new("k", "POST", "/v1/tables", &who("alice")).unwrap();
-        assert_ne!(odd, plain);
-    }
-
-    #[test]
-    fn test_idempotency_key_scoping() {
-        let key1 = IdempotencyKey::new("same-key", "POST", "/v1/tables", &who("alice")).unwrap();
-        let key2 = IdempotencyKey::new("same-key", "DELETE", "/v1/tables", &who("alice")).unwrap();
-        let key3 =
-            IdempotencyKey::new("same-key", "POST", "/v1/namespaces", &who("alice")).unwrap();
-
-        // Same key value but different scopes should be different
-        assert_ne!(key1, key2);
-        assert_ne!(key1, key3);
-        assert_ne!(key2, key3);
-    }
-
-    #[test]
-    fn test_idempotency_key_from_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            IDEMPOTENCY_KEY_HEADER,
-            HeaderValue::from_static("test-key-123"),
-        );
-
-        let key =
-            IdempotencyKey::from_headers(&headers, "POST", "/v1/tables", &who("alice")).unwrap();
-        assert_eq!(key.value(), "test-key-123");
-    }
-
-    /// Expiry belongs to the cache, not to the entry: the local cache is
-    /// TTL-evicting and the shared store filters on `expires_at_ms`. An entry
-    /// that could be asked whether it had expired was a third answer nobody
-    /// consulted, and a place for the three to disagree.
-    #[tokio::test]
-    async fn an_entry_expires_with_the_cache_that_holds_it() {
-        let cache = IdempotencyCache::new(Duration::from_millis(50));
-        let key = IdempotencyKey::new("expiring", "POST", "/v1/tables", &who("alice")).unwrap();
-        cache
-            .set(
-                key.clone(),
-                CachedResponse::new(StatusCode::OK, Bytes::from("body"), None),
-            )
-            .await;
-
-        assert!(cache.get(&key).await.is_some());
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        cache.cache.run_pending_tasks();
-        assert!(cache.get(&key).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_stored_response_comes_back() {
-        let cache = IdempotencyCache::new(Duration::from_secs(60));
-        let key = IdempotencyKey::new("test-key", "POST", "/v1/tables", &who("alice")).unwrap();
-
-        assert!(cache.get(&key).await.is_none());
-
-        cache
-            .set(
-                key.clone(),
-                CachedResponse::new(
-                    StatusCode::CREATED,
-                    Bytes::from(r#"{"result": "ok"}"#),
-                    Some("application/json".to_string()),
-                ),
-            )
-            .await;
-
-        assert_eq!(cache.get(&key).await.unwrap().status, StatusCode::CREATED);
-    }
-
-    #[tokio::test]
-    async fn a_response_stops_coming_back_after_the_ttl() {
-        let cache = IdempotencyCache::new(Duration::from_millis(10));
-        let key = IdempotencyKey::new("test-key", "POST", "/v1/tables", &who("alice")).unwrap();
-
-        cache
-            .set(
-                key.clone(),
-                CachedResponse::new(StatusCode::OK, Bytes::from("test"), None),
-            )
-            .await;
-        assert!(cache.get(&key).await.is_some());
-
-        thread::sleep(Duration::from_millis(20));
-        assert!(cache.get(&key).await.is_none());
-    }
-
-    /// Replicas share a store; the local cache is a read-through in front of it.
-    #[tokio::test]
-    async fn a_shared_store_answers_a_replica_that_never_saw_the_request() {
-        #[derive(Debug, Default)]
-        struct Memory(std::sync::Mutex<HashMap<String, (u16, Vec<u8>)>>);
-
-        #[async_trait::async_trait]
-        impl SharedIdempotencyStore for Memory {
-            async fn get(&self, key: &str) -> Result<Option<CachedResponse>, String> {
-                Ok(self.0.lock().unwrap().get(key).map(|(status, body)| {
-                    CachedResponse::new(
-                        StatusCode::from_u16(*status).unwrap(),
-                        Bytes::from(body.clone()),
-                        None,
-                    )
-                }))
-            }
-
-            async fn put(
-                &self,
-                key: &str,
-                response: &CachedResponse,
-                _ttl: Duration,
-            ) -> Result<(), String> {
-                self.0.lock().unwrap().insert(
-                    key.to_string(),
-                    (response.status.as_u16(), response.body.to_vec()),
-                );
-                Ok(())
+    /// Runs `result` under key `k`; returns whether it was replayed.
+    async fn attempt(cache: &IdempotencyCache, result: Result<u32>) -> Result<bool> {
+        match cache
+            .run("k".to_string(), REQUEST, async move { result })
+            .await?
+        {
+            Outcome::Done { replayed, .. } => Ok(replayed),
+            Outcome::Refused(response) => {
+                assert!(response.status().is_client_error());
+                Ok(true)
             }
         }
-
-        let shared = Arc::new(Memory::default());
-        let key = IdempotencyKey::new("shared", "POST", "/v1/tables", &who("alice")).unwrap();
-
-        let first =
-            IdempotencyCache::new(Duration::from_secs(60)).with_shared_store(shared.clone());
-        first
-            .set(
-                key.clone(),
-                CachedResponse::new(StatusCode::OK, Bytes::from("once"), None),
-            )
-            .await;
-
-        // A different replica: same store, cold local cache.
-        let second = IdempotencyCache::new(Duration::from_secs(60)).with_shared_store(shared);
-        let hit = second
-            .get(&key)
-            .await
-            .expect("the retry must see the first response");
-        assert_eq!(hit.body, Bytes::from("once"));
-    }
-
-    /// A store that cannot answer must not refuse the write it was recording.
-    #[tokio::test]
-    async fn a_broken_shared_store_is_a_miss_rather_than_a_failure() {
-        #[derive(Debug)]
-        struct Broken;
-
-        #[async_trait::async_trait]
-        impl SharedIdempotencyStore for Broken {
-            async fn get(&self, _: &str) -> Result<Option<CachedResponse>, String> {
-                Err("down".to_string())
-            }
-            async fn put(&self, _: &str, _: &CachedResponse, _: Duration) -> Result<(), String> {
-                Err("down".to_string())
-            }
-        }
-
-        let cache =
-            IdempotencyCache::new(Duration::from_secs(60)).with_shared_store(Arc::new(Broken));
-        let key = IdempotencyKey::new("k", "POST", "/v1/tables", &who("alice")).unwrap();
-
-        cache
-            .set(
-                key.clone(),
-                CachedResponse::new(StatusCode::OK, Bytes::from("x"), None),
-            )
-            .await;
-        // The local half still works, and nothing panicked.
-        assert!(cache.get(&key).await.is_some());
     }
 
     #[test]
-    fn test_cached_response_from_json() {
-        #[derive(Serialize)]
-        struct TestResponse {
-            message: String,
-        }
-
-        let value = TestResponse {
-            message: "success".to_string(),
+    fn a_key_is_ascii_letters_digits_dashes_and_underscores() {
+        let key = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(IDEMPOTENCY_KEY_HEADER, value.parse().unwrap());
+            header_key(&headers)
         };
+        assert!(key("01895c3e-8844-7fff-a5cb-7a583a3e51fe").is_some());
+        assert!(key(&"a".repeat(MAX_KEY_LENGTH)).is_some());
+        assert!(key("with_underscore").is_some());
+        for bad in ["", "with space", "at@sign", &"a".repeat(MAX_KEY_LENGTH + 1)] {
+            assert!(key(bad).is_none(), "{bad:?}");
+        }
+    }
 
-        let response = CachedResponse::from_json(StatusCode::CREATED, &value).unwrap();
-        assert_eq!(response.status, StatusCode::CREATED);
-        assert_eq!(response.content_type, Some("application/json".to_string()));
-        assert!(
-            std::str::from_utf8(&response.body)
-                .unwrap()
-                .contains("success")
+    #[test]
+    fn a_body_is_hashed_by_what_it_says() {
+        let hash = |text: &str| {
+            let mut hasher = Sha256::new();
+            hash_json(&serde_json::from_str(text).unwrap(), &mut hasher);
+            hasher.finalize()
+        };
+        assert_eq!(
+            hash(r#"{"a": 1, "b": {"c": [], "d": null}}"#),
+            hash(r#"{"b":{"d":null,"c":[]},"a":1}"#)
         );
+        for (one, other) in [
+            ("[1, 2]", "[2, 1]"),
+            ("[1, 2]", "[12]"),
+            ("[[1], 2]", "[[1, 2]]"),
+            (r#"{"a": "1"}"#, r#"{"a": 1}"#),
+            (r#"{"a": {}, "b": 1}"#, r#"{"a": {"b": 1}}"#),
+        ] {
+            assert_ne!(hash(one), hash(other), "{one} {other}");
+        }
+    }
+
+    /// The spec's finalization rules: keep a success and a `4xx` the request
+    /// would meet again, free the key after anything else.
+    #[tokio::test]
+    async fn only_an_answer_that_would_repeat_is_kept() {
+        let refused = |error: AppError| async move {
+            let cache = cache();
+            attempt(&cache, Err(error)).await.unwrap_err();
+            attempt(&cache, Ok(1)).await.unwrap()
+        };
+        assert!(refused(AppError::TableAlreadyExists("t".into())).await);
+        assert!(refused(AppError::CommitConflict("c".into())).await);
+        assert!(refused(AppError::BadRequest("b".into())).await);
+        assert!(refused(AppError::NoSuchTable("t".into())).await);
+
+        assert!(!refused(AppError::Internal("i".into())).await);
+        assert!(!refused(AppError::ServiceUnavailable("s".into())).await);
+        assert!(!refused(AppError::NotSupported("n".into())).await);
+        assert!(!refused(AppError::Forbidden("f".into())).await);
+        assert!(!refused(AppError::RateLimited).await);
+
+        let cache = cache();
+        assert!(!attempt(&cache, Ok(1)).await.unwrap());
+        assert!(attempt(&cache, Ok(2)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_receipt_expires_with_its_ttl() {
+        let cache = IdempotencyCache::new(Duration::from_millis(20));
+        assert!(!attempt(&cache, Ok(1)).await.unwrap());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!attempt(&cache, Ok(1)).await.unwrap());
+    }
+
+    /// Work that panics leaves the key free and nobody waiting.
+    #[tokio::test]
+    async fn a_panic_frees_the_key() {
+        let cache = cache();
+        let work = async { panic!("on purpose") };
+        let died: Result<Outcome<u32>> = cache.run("k".to_string(), REQUEST, work).await;
+        assert!(matches!(died, Err(AppError::Internal(_))));
+        assert!(!attempt(&cache, Ok(1)).await.unwrap());
     }
 
     /// The cache is bounded, so a caller cannot exhaust memory by sending keys.
     #[tokio::test]
     async fn the_cache_is_bounded() {
-        let cache = IdempotencyCache::new(Duration::from_secs(3600));
-
+        let cache = cache();
         for i in 0..MAX_CACHE_SIZE + 1_000 {
-            let key =
-                IdempotencyKey::new(format!("key-{i}"), "POST", "/v1/t", &who("alice")).unwrap();
-            cache
-                .set(
-                    key,
-                    CachedResponse::new(StatusCode::OK, Bytes::from("test"), None),
-                )
-                .await;
+            cache.slots.insert(
+                format!("key-{i}"),
+                Arc::new(Slot {
+                    fingerprint: REQUEST,
+                    progress: watch::Sender::new(Progress::Released),
+                }),
+            );
+        }
+        cache.slots.run_pending_tasks();
+        assert!(cache.slots.entry_count() <= MAX_CACHE_SIZE);
+    }
+
+    /// A shared store in memory: fingerprint, and the receipt once there is one.
+    #[derive(Debug, Default)]
+    struct Memory(Mutex<HashMap<String, Held>>);
+
+    type Held = ([u8; 32], Option<Receipt>);
+
+    #[async_trait::async_trait]
+    impl SharedIdempotencyStore for Memory {
+        async fn claim(&self, key: &str, fp: &[u8; 32], _: Duration) -> Result<Claim, String> {
+            let mut rows = self.0.lock().unwrap();
+            Ok(match rows.get(key) {
+                None => {
+                    rows.insert(key.to_string(), (*fp, None));
+                    Claim::Held(0)
+                }
+                Some((found, _)) if found != fp => Claim::Mismatch,
+                Some((_, Some(receipt))) => Claim::Settled(receipt.clone()),
+                Some((_, None)) => Claim::Running,
+            })
+        }
+        async fn finish(
+            &self,
+            key: &str,
+            _: i64,
+            receipt: Option<&Receipt>,
+            _: Duration,
+        ) -> Result<(), String> {
+            let mut rows = self.0.lock().unwrap();
+            match receipt {
+                Some(receipt) => rows.get_mut(key).unwrap().1 = Some(receipt.clone()),
+                None => drop(rows.remove(key)),
+            }
+            Ok(())
+        }
+    }
+
+    /// Two replicas racing on one key run the work once, and the loser waits for
+    /// the winner's answer.
+    #[tokio::test]
+    async fn replicas_racing_on_one_key_run_once() {
+        let store = Arc::new(Memory::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let replica = || {
+            let cache = cache().with_shared_store(store.clone());
+            let runs = runs.clone();
+            async move {
+                cache
+                    .run("k".to_string(), REQUEST, async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(runs.fetch_add(1, Ordering::SeqCst))
+                    })
+                    .await
+            }
+        };
+        let (a, b) = tokio::join!(replica(), replica());
+        for outcome in [a, b] {
+            assert!(matches!(outcome, Ok(Outcome::Done { value: 0, .. })));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let other = cache().with_shared_store(store);
+        let reused: Result<Outcome<u32>> =
+            other.run("k".to_string(), [2; 32], async { Ok(1) }).await;
+        assert!(matches!(reused, Err(AppError::UnprocessableEntity(_))));
+    }
+
+    /// A failure frees the key for every replica.
+    #[tokio::test]
+    async fn a_failure_on_one_replica_can_be_retried_on_another() {
+        let store = Arc::new(Memory::default());
+        let first = cache().with_shared_store(store.clone());
+        attempt(&first, Err(AppError::Internal("down".into())))
+            .await
+            .unwrap_err();
+        let second = cache().with_shared_store(store);
+        assert!(!attempt(&second, Ok(1)).await.unwrap());
+    }
+
+    /// A store that cannot say whether the key was used refuses the request;
+    /// running it anyway could run it twice.
+    #[tokio::test]
+    async fn a_broken_shared_store_refuses_keyed_work() {
+        #[derive(Debug)]
+        struct Broken;
+
+        #[async_trait::async_trait]
+        impl SharedIdempotencyStore for Broken {
+            async fn claim(&self, _: &str, _: &[u8; 32], _: Duration) -> Result<Claim, String> {
+                Err("down".to_string())
+            }
+            async fn finish(
+                &self,
+                _: &str,
+                _: i64,
+                _: Option<&Receipt>,
+                _: Duration,
+            ) -> Result<(), String> {
+                Err("down".to_string())
+            }
         }
 
-        cache.cache.run_pending_tasks();
-        assert!(cache.cache.entry_count() <= MAX_CACHE_SIZE);
+        let cache = cache().with_shared_store(Arc::new(Broken));
+        let refused = attempt(&cache, Ok(1)).await;
+        assert!(matches!(refused, Err(AppError::ServiceUnavailable(_))));
     }
 }

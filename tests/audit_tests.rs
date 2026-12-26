@@ -28,10 +28,9 @@ async fn app_with(auditor: Arc<Auditor>) -> (App, String) {
         .with_policies(POLICIES)
         .with_api_keys(vec![api_key])
         .with_auditor(auditor)
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
     (app, secret)
 }
 
@@ -116,10 +115,9 @@ async fn permits_and_denials_are_both_recorded() {
             Box::new(FileSink::open(&path).unwrap()),
             true,
         )))
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
     let _ = send(
         &denied_app,
         Method::POST,
@@ -244,17 +242,12 @@ async fn every_shape_of_rejected_credential_is_recorded() {
     }
 
     // Every way a presented token fails, and one way nothing was presented.
-    let cases: [(fn() -> rustberg::auth::AuthError, bool); 6] = [
+    let cases: [(fn() -> rustberg::auth::AuthError, bool); 4] = [
         (
             || rustberg::auth::AuthError::InvalidToken("bad signature".into()),
             true,
         ),
-        (
-            || rustberg::auth::AuthError::MalformedToken("not three segments".into()),
-            true,
-        ),
         (|| rustberg::auth::AuthError::TokenExpired, true),
-        (|| rustberg::auth::AuthError::ExpiredCredentials, true),
         (|| rustberg::auth::AuthError::ApiKeyDisabled, true),
         // Nothing was presented, so there is nothing to record.
         (|| rustberg::auth::AuthError::Unauthenticated, false),
@@ -431,10 +424,9 @@ async fn a_read_still_serves_when_it_cannot_be_recorded() {
         .with_policies(POLICIES)
         .with_api_keys(vec![api_key])
         .with_auditor(Arc::new(Auditor::new(Box::new(BrokenSink), true)))
-        .build_with_api_keys()
+        .build()
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
     // Listing is a read: it must answer even though every record is lost.
     let status = send(&app, Method::GET, "/v1/namespaces", &secret, None).await;
@@ -537,10 +529,9 @@ async fn a_default_denial_names_no_policy() {
         .with_policies(POLICIES)
         .with_api_keys(vec![api_key])
         .with_auditor(auditor)
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     let _ = send(
         &app,
@@ -647,10 +638,9 @@ async fn vending_app(path: &std::path::Path, role: &str, policies: &str) -> (App
         .with_api_keys(vec![api_key])
         .with_credential_provider(Arc::new(StubProvider))
         .with_auditor(auditor)
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     let secret = secret.to_string();
     assert_eq!(
@@ -808,10 +798,9 @@ async fn a_broken_sink_refuses_mutations_and_serves_reads() {
         .with_api_keys(vec![api_key])
         .with_credential_provider(Arc::new(StubProvider))
         .with_auditor(Arc::new(Auditor::new(Box::new(BrokenSink), true)))
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
     let secret = secret.to_string();
 
     assert_eq!(
@@ -847,10 +836,9 @@ async fn a_denied_mutation_is_denied_not_unavailable() {
         .with_policies(POLICIES)
         .with_api_keys(vec![api_key])
         .with_auditor(Arc::new(Auditor::new(Box::new(BrokenSink), true)))
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     let status = send(
         &app,
@@ -974,10 +962,9 @@ async fn a_label_write_is_recorded_with_its_purpose() {
             Box::new(FileSink::open(&path).unwrap()),
             true,
         )))
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
     let secret = secret.to_string();
     let schema = serde_json::json!({ "type": "struct", "fields": [
         { "id": 1, "name": "id", "required": true, "type": "long" }
@@ -1033,10 +1020,9 @@ async fn a_grant_and_the_reads_it_opened_share_one_id() {
             Box::new(FileSink::open(&path).unwrap()),
             true,
         )))
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
     let (owner_secret, reader_secret) = (owner_secret, reader_secret.to_string());
     let schema = serde_json::json!({ "type": "struct", "fields": [
         { "id": 1, "name": "id", "required": true, "type": "long" }
@@ -1114,4 +1100,50 @@ async fn a_grant_and_the_reads_it_opened_share_one_id() {
         .expect("the granted read was recorded");
     assert_eq!(read["grant_id"], id.as_str());
     assert_eq!(read["purpose"], "training");
+}
+
+/// A host's transaction leaves what the same requests over HTTP would: one
+/// decision for each table, naming who made it.
+#[tokio::test]
+async fn every_table_of_an_in_process_transaction_is_recorded() {
+    use iceberg::{NamespaceIdent, TableCreation, TableIdent};
+    use rustberg::catalog::TableCommit;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let auditor = Arc::new(Auditor::new(Box::new(FileSink::open(&path).unwrap()), true));
+    let (app, _secret) = app_with(auditor.clone()).await;
+    let host = app.as_principal(
+        rustberg::auth::Principal::embedded("host", "acme")
+            .with_role("admin")
+            .build(),
+    );
+    let sales = NamespaceIdent::new("sales".to_string());
+    host.create_namespace(&sales, Default::default())
+        .await
+        .unwrap();
+    for name in ["orders", "lines"] {
+        let creation = TableCreation::builder()
+            .name(name.to_string())
+            .schema(iceberg::spec::Schema::builder().build().unwrap())
+            .build();
+        host.stage_table(&sales, creation).await.unwrap();
+    }
+    auditor.flush().unwrap();
+    let before = std::fs::read_to_string(&path).unwrap().len();
+
+    let commits = ["orders", "lines"]
+        .map(|name| TableCommit::create(TableIdent::new(sales.clone(), name.into()), Vec::new()));
+    host.commit_transaction(commits.to_vec()).await.unwrap();
+    auditor.flush().unwrap();
+
+    let trail = std::fs::read_to_string(&path).unwrap();
+    let decisions: Vec<&str> = trail[before..].lines().collect();
+    for name in ["orders", "lines"] {
+        let about = decisions
+            .iter()
+            .filter(|line| line.contains(name) && line.contains("host"))
+            .count();
+        assert_eq!(about, 1, "{name}: {decisions:#?}");
+    }
 }

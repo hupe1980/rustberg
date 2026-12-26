@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { credential, forget, remember } from "./session";
-import { call, nsPath } from "./api";
+import { call, listTables, nsPath } from "./api";
 import { changes, diff, fold } from "./diff";
 import { tokenize } from "./cedar";
 import { masked, snippets } from "./snippets";
@@ -34,6 +34,21 @@ describe("session", () => {
     expect(seen[0]!.auth).toBe("Bearer rb_secret");
     expect(seen[0]!.url).not.toContain("rb_secret");
     expect(credential()).toBeNull();
+  });
+});
+
+describe("listing", () => {
+  it("asks for pages from the first request on, and follows them all", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const token = new URL(url, "http://catalog").searchParams.get("pageToken")!;
+      seen.push(token);
+      const n = seen.length;
+      const body = { identifiers: [{ namespace: ["s"], name: `t${n}` }], "next-page-token": n < 150 ? `p${n}` : null };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    expect(await listTables(["s"])).toHaveLength(150);
+    expect(seen.slice(0, 3)).toEqual(["", "p1", "p2"]);
   });
 });
 

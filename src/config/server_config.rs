@@ -9,22 +9,23 @@
 //! # Example config.toml
 //!
 //! ```toml
+//! [server]
 //! host = "0.0.0.0"
 //! port = 8000
 //!
-//! [auth]
-//! api_key_enabled = true
-//! jwt_enabled = false
+//! [[server.auth.api_keys]]
+//! name = "etl"
+//! tenant = "acme"
+//! roles = ["writer"]
+//! key_env = "RUSTBERG_KEY_ETL"
 //!
 //! [tls]
-//! enabled = true
 //! cert_path = "/path/to/cert.pem"
 //! key_path = "/path/to/key.pem"
 //!
 //! [storage]
 //! catalog_url = "file:///var/lib/rustberg/data"
 //! warehouse_location = "s3://my-bucket/warehouse"
-//!
 //!
 //! [rate_limit]
 //! requests_per_second = 100
@@ -42,7 +43,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Fifteen minutes, matching SigV4's own ceiling for a pre-signed request.
+/// Fifteen minutes. SigV4 itself would allow seven days.
 const fn default_presign_ttl_seconds() -> u64 {
     900
 }
@@ -133,18 +134,10 @@ impl Default for ServerConfig {
 }
 
 /// Authentication configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
-    /// Enable API key authentication (default: true)
-    #[serde(default = "default_true")]
-    pub api_key_enabled: bool,
-
-    /// Enable JWT/OIDC authentication (default: false)
-    #[serde(default)]
-    pub jwt_enabled: bool,
-
-    /// JWT/OIDC configuration (required if jwt_enabled is true)
+    /// JWT/OIDC authentication. Present is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwt: Option<JwtConfigSerde>,
 
@@ -282,18 +275,6 @@ impl ApiKeyConfig {
             .with_roles(self.roles.clone())
             .with_purposes(self.purposes.clone())
             .build_with_key(&secret))
-    }
-}
-
-impl Default for AuthConfig {
-    fn default() -> Self {
-        Self {
-            api_key_enabled: true,
-            jwt_enabled: false,
-            policy_file: None,
-            api_keys: Vec::new(),
-            jwt: None,
-        }
     }
 }
 
@@ -560,6 +541,11 @@ pub struct MountConfig {
     #[serde(default)]
     pub warehouse_location: String,
 
+    /// Which warehouse of a `rest` catalog to mount, by the name or identifier
+    /// that catalog knows it by. Needed where it serves more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warehouse: Option<String>,
+
     /// Environment variable holding a bearer token for a `rest` mount.
     ///
     /// Named rather than inlined, so this file holds no credential. A variable
@@ -672,7 +658,7 @@ pub struct SigningConfig {
     /// authorisation in the string and are replayable by whoever holds one until
     /// it expires, which is why this is minutes and not hours.
     ///
-    /// Fifteen minutes by default, matching SigV4's own ceiling for a session.
+    /// Fifteen minutes by default; at most 604800, the seven days SigV4 allows.
     #[serde(default = "default_presign_ttl_seconds")]
     pub presign_ttl_seconds: u64,
 
@@ -829,36 +815,24 @@ fn default_audit_sink() -> String {
     "stdout".to_string()
 }
 
-/// TLS configuration from file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `[tls]`: how this server is reached.
+///
+/// Either a certificate and its key, or `insecure_http`, saying that something
+/// in front terminates TLS. With neither the server does not start.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfigFile {
-    /// Enable TLS.
-    #[serde(default)]
-    pub enabled: bool,
-
-    /// Path to TLS certificate file.
+    /// The certificate chain, PEM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cert_path: Option<String>,
 
-    /// Path to TLS private key file.
+    /// Its private key, PEM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
 
-    /// Allow insecure HTTP (development only).
+    /// Serve plain HTTP.
     #[serde(default)]
     pub insecure_http: bool,
-}
-
-impl Default for TlsConfigFile {
-    fn default() -> Self {
-        Self {
-            enabled: false, // Disabled by default, enable with cert/key paths
-            cert_path: None,
-            key_path: None,
-            insecure_http: true, // Allow HTTP for local development
-        }
-    }
 }
 
 /// Catalog and warehouse locations.
@@ -867,14 +841,12 @@ impl Default for TlsConfigFile {
 pub struct StorageConfig {
     /// Where the catalog database lives.
     ///
-    /// The catalog is a local redb file, so only two forms are valid:
     /// - `file:///path/to/dir` — a directory holding `catalog.redb` (default)
+    /// - `postgres://…` — a shared catalog, for more than one replica
     /// - `memory://` — ephemeral, discarded on shutdown; for tests only
     ///
-    /// Object-store URLs are **not** valid here and are rejected at startup.
-    /// Earlier versions advertised `s3://`/`gs://`/`az://` for this field, from
-    /// when catalog state itself lived on object storage. The *warehouse* still
-    /// may — see [`warehouse_location`](Self::warehouse_location).
+    /// Object-store URLs are for the *warehouse*, and are rejected here: see
+    /// [`warehouse_location`](Self::warehouse_location).
     #[serde(default = "default_catalog_url")]
     pub catalog_url: String,
 
@@ -1169,10 +1141,14 @@ impl RustbergConfig {
             }
         }
 
-        // TLS needs both halves of the keypair, or neither.
-        if self.tls.enabled && (self.tls.cert_path.is_none() != self.tls.key_path.is_none()) {
+        if self.tls.cert_path.is_some() != self.tls.key_path.is_some() {
             return Err(ConfigError::ValidationError(
-                "TLS requires both cert_path and key_path, or neither (for a self-signed cert)"
+                "[tls] needs both cert_path and key_path".to_string(),
+            ));
+        }
+        if self.tls.cert_path.is_some() && self.tls.insecure_http {
+            return Err(ConfigError::ValidationError(
+                "[tls] names a certificate and sets insecure_http. Remove one of the two."
                     .to_string(),
             ));
         }
@@ -1214,20 +1190,13 @@ impl RustbergConfig {
             server: ServerConfig {
                 host: "0.0.0.0".to_string(),
                 port: 8000,
-                auth: AuthConfig {
-                    api_key_enabled: true,
-                    jwt_enabled: false,
-                    jwt: None,
-                    policy_file: None,
-                    api_keys: Vec::new(),
-                },
+                auth: AuthConfig::default(),
                 cors: CorsConfig::default(),
                 ui: UiConfig::default(),
                 trusted_proxies: Vec::new(),
                 shutdown_delay_seconds: 0,
             },
             tls: TlsConfigFile {
-                enabled: true,
                 cert_path: Some("/path/to/cert.pem".to_string()),
                 key_path: Some("/path/to/key.pem".to_string()),
                 insecure_http: false,
@@ -1271,8 +1240,6 @@ mod tests {
         let config = ServerConfig::default();
         assert_eq!(config.host, "0.0.0.0");
         assert_eq!(config.port, 8000);
-        assert!(config.auth.api_key_enabled);
-        assert!(!config.auth.jwt_enabled);
         assert!(config.auth.jwt.is_none());
     }
 
@@ -1377,8 +1344,6 @@ mod tests {
             port: 9000,
             shutdown_delay_seconds: 0,
             auth: AuthConfig {
-                api_key_enabled: true,
-                jwt_enabled: true,
                 policy_file: None,
                 api_keys: Vec::new(),
                 jwt: Some(JwtConfigSerde {
@@ -1403,8 +1368,6 @@ mod tests {
 
         assert_eq!(deserialized.host, "127.0.0.1");
         assert_eq!(deserialized.port, 9000);
-        assert!(deserialized.auth.api_key_enabled);
-        assert!(deserialized.auth.jwt_enabled);
         assert!(deserialized.auth.jwt.is_some());
         assert_eq!(deserialized.trusted_proxies, vec!["10.0.0.0/8".to_string()]);
     }
@@ -1416,12 +1379,7 @@ mod tests {
             host = "127.0.0.1"
             port = 9000
 
-            [server.auth]
-            api_key_enabled = true
-            jwt_enabled = false
-
             [tls]
-            enabled = false
             insecure_http = true
 
             [storage]
@@ -1438,17 +1396,32 @@ mod tests {
         let config = RustbergConfig::parse_str(toml_content).unwrap();
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 9000);
-        assert!(!config.tls.enabled);
+        assert!(config.tls.insecure_http);
         assert!(config.storage.catalog_url.starts_with("file://"));
         assert_eq!(config.rate_limit.requests_per_second, 50);
         assert_eq!(config.logging.level, "debug");
+    }
+
+    /// A file that says nothing about TLS must not be how a server comes to
+    /// send credentials in the clear.
+    #[test]
+    fn plain_http_is_never_the_default() {
+        assert!(!TlsConfigFile::default().insecure_http);
+        assert!(!RustbergConfig::parse_str("").unwrap().tls.insecure_http);
+    }
+
+    #[test]
+    fn a_certificate_beside_plain_http_is_refused() {
+        let refused = RustbergConfig::parse_str(
+            "[tls]\ncert_path = \"c\"\nkey_path = \"k\"\ninsecure_http = true\n",
+        );
+        assert!(refused.is_err());
     }
 
     #[test]
     fn test_rustberg_config_validation_tls() {
         let config = RustbergConfig {
             tls: TlsConfigFile {
-                enabled: true,
                 cert_path: Some("/path/to/cert".to_string()),
                 key_path: None,
                 insecure_http: false,

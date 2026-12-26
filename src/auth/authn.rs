@@ -167,12 +167,9 @@ impl ApiKeyAuthenticator {
     /// every standard client — the documented Spark and PyIceberg examples all
     /// returned `401`.
     ///
-    /// Reading a bearer token here does not conflict with JWT authentication.
-    /// [`ChainAuthenticator`] tries the JWT authenticator first, and a value that
-    /// is not a well-formed token falls through to here. An API key is
-    /// unambiguous anyway: it carries the `rb_` prefix, which no JWT has, and
-    /// [`validate_key_format`](Self::validate_key_format) rejects anything else
-    /// before the value is used.
+    /// A bearer value without the `rb_` prefix is not an API key but another
+    /// mechanism's credential, so it counts as none here: calling it a wrong key
+    /// would turn an identity provider's outage into a rejected credential.
     fn extract_key(headers: &HeaderMap) -> Option<String> {
         if let Some(key) = headers.get(API_KEY_HEADER).and_then(|v| v.to_str().ok()) {
             return Some(key.to_string());
@@ -184,9 +181,9 @@ impl ApiKeyAuthenticator {
             .and_then(|value| {
                 // The scheme is case-insensitive per RFC 7235.
                 let (scheme, token) = value.split_once(' ')?;
-                scheme
-                    .eq_ignore_ascii_case("Bearer")
-                    .then(|| token.trim().to_string())
+                let token = token.trim();
+                (scheme.eq_ignore_ascii_case("Bearer") && token.starts_with(API_KEY_PREFIX))
+                    .then(|| token.to_string())
             })
     }
 
@@ -264,9 +261,6 @@ impl Authenticator for ApiKeyAuthenticator {
             return Err(AuthError::TokenExpired);
         }
 
-        // Record the usage
-        let _ = self.store.record_usage(&api_key.id).await;
-
         Ok(Self::key_to_principal(&api_key))
     }
 
@@ -282,7 +276,9 @@ impl Authenticator for ApiKeyAuthenticator {
 /// Authenticator that tries multiple authenticators in order.
 ///
 /// The first authenticator to successfully authenticate the request wins.
-/// If all authenticators fail, the error from the last one is returned.
+/// If all of them fail, a failure of this server's own — an unreachable identity
+/// provider — is reported over a rejected credential, because the mechanism that
+/// could not answer might have accepted it. Otherwise the last error is returned.
 pub struct ChainAuthenticator {
     authenticators: Vec<Arc<dyn Authenticator>>,
 }
@@ -310,8 +306,11 @@ impl Authenticator for ChainAuthenticator {
                 Ok(principal) => return Ok(principal),
                 Err(AuthError::Unauthenticated) => continue,
                 Err(e) => {
-                    last_error = e;
-                    continue;
+                    if matches!(last_error, AuthError::Unauthenticated)
+                        || last_error.credential_was_rejected()
+                    {
+                        last_error = e;
+                    }
                 }
             }
         }
@@ -554,5 +553,75 @@ mod tests {
     #[test]
     fn absent_credentials_extract_nothing() {
         assert_eq!(ApiKeyAuthenticator::extract_key(&HeaderMap::new()), None);
+    }
+
+    // ── Several mechanisms ────────────────────────────────────────────────
+
+    /// Fails every request the same way.
+    struct Failing(fn() -> AuthError);
+
+    #[async_trait]
+    impl Authenticator for Failing {
+        async fn authenticate(&self, _: &HeaderMap) -> Result<Principal> {
+            Err((self.0)())
+        }
+
+        fn auth_method(&self) -> AuthMethod {
+            AuthMethod::Bearer
+        }
+    }
+
+    fn api_keys() -> ApiKeyAuthenticator {
+        ApiKeyAuthenticator::new(Arc::new(super::super::store::InMemoryApiKeyStore::new()))
+    }
+
+    /// A bearer value that is not an API key is another mechanism's credential,
+    /// not a wrong key.
+    #[tokio::test]
+    async fn a_bearer_token_that_is_not_an_api_key_is_no_api_key_at_all() {
+        let error = api_keys()
+            .authenticate(&headers(&[("authorization", "Bearer eyJhbGciOi.e30.c2ln")]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AuthError::Unauthenticated), "{error:?}");
+    }
+
+    /// An identity provider's outage is reported as one, whatever the other
+    /// mechanisms make of the credential: as a rejected credential it would
+    /// count towards a ban and lock out every client that noticed.
+    #[tokio::test]
+    async fn an_outage_is_not_reported_as_a_bad_credential() {
+        for order in [[0, 1], [1, 0]] {
+            let steps: [Arc<dyn Authenticator>; 2] = [
+                Arc::new(Failing(|| AuthError::External("jwks unreachable".into()))),
+                Arc::new(api_keys()),
+            ];
+            let chain = ChainAuthenticator::new(order.map(|i| steps[i].clone()).to_vec());
+            for credential in [
+                ("authorization", "Bearer eyJhbGciOi.e30.c2ln"),
+                ("x-api-key", "rb_not-a-key-12345"),
+            ] {
+                let error = chain
+                    .authenticate(&headers(&[credential]))
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, AuthError::External(_)), "{error:?}");
+                assert!(!error.credential_was_rejected());
+            }
+        }
+    }
+
+    /// The step that knows the credential's kind keeps the last word on it.
+    #[tokio::test]
+    async fn a_rejected_token_stays_rejected_past_the_api_key_step() {
+        let chain = ChainAuthenticator::new(vec![
+            Arc::new(Failing(|| AuthError::InvalidToken("bad signature".into()))),
+            Arc::new(api_keys()),
+        ]);
+        let error = chain
+            .authenticate(&headers(&[("authorization", "Bearer eyJhbGciOi.e30.c2ln")]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AuthError::InvalidToken(_)), "{error:?}");
     }
 }

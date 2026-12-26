@@ -39,16 +39,9 @@
 //!
 //! # And nothing beyond that
 //!
-//! An *allowlist* of ASCII alphanumerics, `_`, `-` and `.` is a far stronger
-//! claim than anything above needs, and it rejects names Iceberg permits and
-//! real deployments have: `分析.売上` and `café_visits` are legitimate tables.
-//! Every engine, every object store and all three uses above handle UTF-8.
-//!
-//! Filesystem folklore is out for the same reason. **Windows device names**
-//! (`CON`, `LPT1`, …) fail loudly at write time, on the one warehouse kind where
-//! they fail at all. **A leading dot** makes a hidden file, and nothing here
-//! depends on seeing it in `ls`. Neither is a security control, and enforcing
-//! them costs interoperability to buy the appearance of rigour.
+//! `分析.売上` and `café_visits` are legitimate tables, so there is no ASCII
+//! allowlist. Windows device names and leading dots are allowed too: refusing
+//! them protects nothing.
 
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};

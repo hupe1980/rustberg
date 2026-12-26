@@ -1,5 +1,5 @@
 # Rustberg configuration. Copy to rustberg.toml and adjust.
-# Searched in order: ./rustberg.toml, /etc/rustberg/config.toml, ./config/rustberg.toml
+# Name it with --config or RUSTBERG_CONFIG; no path is searched.
 # Every setting: https://hupe1980.github.io/rustberg/docs/configuration/
 
 # ── Server ───────────────────────────────────────────────────────────────────
@@ -21,8 +21,6 @@ enabled = true
 
 # ── Authentication ───────────────────────────────────────────────────────────
 [server.auth]
-api_key_enabled = true
-
 # A key is the principal Rustberg::ApiKey::"<name>". The secret comes from the
 # environment; unset or empty is a startup failure. Two entries with one name are
 # one principal with two secrets — that is how a key is rotated.
@@ -34,7 +32,6 @@ api_key_enabled = true
 # purposes = ["etl"]                      # context.purpose; Rustberg-Purpose picks one of several
 
 # OIDC / JWT: the path for people and workloads, and for revocation without a restart.
-# jwt_enabled = true
 # [server.auth.jwt]
 # issuer    = "https://auth.example.com"   # discovered via .well-known
 # audiences = ["rustberg"]                 # one per client application; never empty
@@ -55,11 +52,12 @@ api_key_enabled = true
 # allowed_headers = ["*"]
 
 # ── TLS ──────────────────────────────────────────────────────────────────────
+# One or the other; with neither the server does not start. --dev generates a
+# self-signed certificate.
 [tls]
-enabled = false
 # cert_path = "/etc/rustberg/tls/cert.pem"
 # key_path  = "/etc/rustberg/tls/key.pem"
-insecure_http = true   # development only
+insecure_http = true   # something in front terminates TLS
 
 # ── Storage ──────────────────────────────────────────────────────────────────
 [storage]
@@ -184,5 +182,6 @@ provider = "none"         # none | aws | gcs | azure
 # [mount.partner]
 # backend     = "rest"
 # catalog_url = "https://catalog.partner.example"
+# warehouse   = "analytics"      # if the remote serves several
 # owner       = "acme"
 # token_env   = "RUSTBERG_PARTNER_TOKEN"

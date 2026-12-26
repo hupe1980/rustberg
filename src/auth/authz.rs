@@ -15,7 +15,6 @@ use std::net::IpAddr;
 
 use crate::labels::{LabelSelector, Labels};
 
-use super::error::{AuthError, Result};
 use super::principal::Principal;
 
 // ============================================================================
@@ -39,7 +38,7 @@ pub enum ResourceType {
     Table,
     /// A view within a namespace.
     View,
-    /// The tenant's policy set.
+    /// The policy set.
     ///
     /// Policy is itself a protected resource, or the model is circular: whoever
     /// can write policy can grant themselves anything, so "may you change the
@@ -149,7 +148,11 @@ impl Resource {
         }
     }
 
-    /// The tenant's policy set.
+    /// The policy set.
+    ///
+    /// There is one, governing every tenant, and it hangs under the operator's:
+    /// `tenant_id` is the deployment's default tenant, never the caller's. See
+    /// [`guard::authorize_policy_set`](crate::catalog::v1::guard::authorize_policy_set).
     ///
     /// Read with [`Action::Read`] and changed with [`Action::Manage`]. There is
     /// no separate action pair: `Manage` already means "administer this thing",
@@ -367,17 +370,6 @@ impl AuthzContext {
             ..self.clone()
         }
     }
-
-    /// Returns the same context re-aimed at a different resource.
-    ///
-    /// Used by the list endpoints, which evaluate one decision per candidate
-    /// child against an otherwise identical context.
-    pub fn for_resource(&self, resource: Resource) -> Self {
-        Self {
-            resource,
-            ..self.clone()
-        }
-    }
 }
 
 // ============================================================================
@@ -402,14 +394,6 @@ impl AuthzDecision {
     /// Returns true if access is denied.
     pub fn is_denied(&self) -> bool {
         matches!(self, AuthzDecision::Deny(_))
-    }
-
-    /// Converts to a Result, returning Err with AuthError::Forbidden if denied.
-    pub fn into_result(self) -> Result<()> {
-        match self {
-            AuthzDecision::Allow => Ok(()),
-            AuthzDecision::Deny(reason) => Err(AuthError::Forbidden(reason)),
-        }
     }
 }
 
@@ -747,6 +731,14 @@ pub trait Authorizer: Send + Sync {
         None
     }
 
+    /// Whether a decision can depend on [`Resource::tags`].
+    ///
+    /// Asked before a listing decides its rows: labels are a catalog read per
+    /// table, skipped when no rule looks at them. `true` is always correct.
+    fn reads_tags(&self) -> bool {
+        true
+    }
+
     /// Whether `ctx` is permitted, with no record written.
     ///
     /// For questions the *server* asks on its own behalf rather than on the
@@ -781,15 +773,9 @@ impl Authorizer for AllowAllAuthorizer {
     async fn decide(&self, _ctx: &AuthzContext) -> AuthzOutcome {
         AuthzOutcome::allow()
     }
-}
 
-/// Authorizer that denies every request.
-pub struct DenyAllAuthorizer;
-
-#[async_trait]
-impl Authorizer for DenyAllAuthorizer {
-    async fn decide(&self, _ctx: &AuthzContext) -> AuthzOutcome {
-        AuthzOutcome::deny("Access denied by default policy")
+    fn reads_tags(&self) -> bool {
+        false
     }
 }
 
@@ -834,12 +820,6 @@ mod tests {
         assert!(obligations.is_empty());
     }
 
-    #[tokio::test]
-    async fn deny_all_refuses() {
-        assert!(DenyAllAuthorizer.decide(&ctx()).await.decision.is_denied());
-        assert!(!DenyAllAuthorizer.permits(&ctx()).await);
-    }
-
     /// `decide` returns the obligations rather than dropping them. Dropping
     /// them is what made `@row_filter` silently ineffective.
     #[tokio::test]
@@ -862,16 +842,6 @@ mod tests {
         assert_eq!(updated.principal.id(), base.principal.id());
         assert_eq!(updated.request.source_ip, base.request.source_ip);
         assert_eq!(updated.resource.path(), base.resource.path());
-    }
-
-    #[test]
-    fn for_resource_preserves_action_and_request() {
-        let base = ctx().with_request(RequestContext::from_ip(Ipv4Addr::new(10, 0, 0, 1).into()));
-        let updated = base.for_resource(Resource::table("tenant-1", ["ns"], "other"));
-
-        assert_eq!(updated.action, Action::Read);
-        assert_eq!(updated.resource.name.as_deref(), Some("other"));
-        assert_eq!(updated.request.source_ip, base.request.source_ip);
     }
 
     #[test]

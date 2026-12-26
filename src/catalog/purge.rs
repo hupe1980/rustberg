@@ -2,59 +2,44 @@
 //!
 //! # Why this is not `iceberg::drop_table_data`
 //!
-//! Upstream's helper walks the metadata, collects every path it finds and
-//! deletes all of them. That is right for a *client*, which deletes its own
-//! table with its own credentials.
+//! Upstream's helper deletes every path the metadata names. That is right for a
+//! *client*, which deletes its own table with its own credentials. A catalog
+//! deletes with the **server's** storage role, using paths the caller wrote.
 //!
-//! A catalog deletes with the **server's** storage role, on behalf of a caller,
-//! using paths the caller wrote. Two of those come straight off a commit — a
-//! manifest list, a Puffin file — and [`location::LocationBound::ensure_commit`]
-//! confines them. The one it cannot confine is the **contents of a manifest**:
-//! checking what an engine's Avro file lists would mean reading every manifest on
-//! every commit, putting the catalog in the data path on the write side.
+//! [`location::LocationBound::ensure_commit`] confines the paths a commit names
+//! directly. It cannot confine the **contents of a manifest** without reading
+//! every manifest on every commit. A purge reads the manifests anyway, so the
+//! check is here, at a string comparison per path.
 //!
-//! So the check moves to where it is cheap and exact. A purge already reads the
-//! manifests; filtering costs a string comparison per path. A caller that names
-//! another tenant's data file in its own manifest gets an orphan, not a
-//! deletion.
+//! # "The table's own" is its `location`
 //!
-//! # "The table's own" is its `location`, and nothing else
-//!
-//! Not the warehouse — that is where the other tenants are, so it is what the
-//! server's role already reaches and no bound at all.
-//!
-//! And deliberately not `write.data.path` or `write.metadata.path`. A property is
-//! client-supplied like every other input: a table naming `s3://wh/other-tenant/`
-//! as its data path moves this hole one field along. Confining them to the
-//! warehouse does not help, for the reason above; confining them to the table's
-//! location makes them redundant.
+//! Not the warehouse, which is where the other tenants are. And not
+//! `write.data.path` or `write.metadata.path`: a property is client-supplied, so a
+//! table naming `s3://wh/other-tenant/` as its data path would escape the bound.
 //!
 //! # Skipping is the safe direction
 //!
 //! A path outside the table's location is **not deleted**, and is counted in a
-//! warning. That leaves an orphaned file, which costs storage and can be found.
-//! The other way deletes a file this table never owned, which cannot be undone.
-//! A deployment that separates data from metadata pays for it here, loudly.
+//! warning. An orphaned file costs storage and can be found; deleting a file this
+//! table never owned cannot be undone. A deployment that keeps data apart from
+//! metadata has to remove that data itself.
 //!
-//! # A file that cannot be read gets the same answer, for the same reason
-//!
-//! A manifest list or a manifest this purge cannot open is one whose data files
-//! it cannot enumerate — and the answer to "a file I cannot account for" is
-//! already *leave it and say so*. Failing the whole purge instead is worse than
-//! it looks. The metadata naming the files to delete is reachable only through
-//! the registry entry being removed, so the entry goes first and the walk
-//! follows; aborting the walk therefore answers `500` for a drop that already
-//! happened, and the client that retries is told the table does not exist. The
-//! ordinary way to reach it is a snapshot whose files somebody expired out of
-//! band, which is not this server's failure at all.
+//! A manifest that cannot be read gets the same answer: its files cannot be
+//! enumerated, so they are left and reported. The registry entry is removed
+//! before the walk starts, so failing here would answer `500` for a drop that
+//! already happened.
 //!
 //! [`location::LocationBound::ensure_commit`]: crate::location::LocationBound::ensure_commit
 
 use std::collections::HashSet;
 
 use futures::{StreamExt, stream};
+use iceberg::spec::{MetadataLog, TableMetadata};
 use iceberg::table::Table;
 use iceberg::{Error, Result};
+
+/// The table property that turns on deleting expired metadata files.
+const DELETE_AFTER_COMMIT: &str = "write.metadata.delete-after-commit.enabled";
 
 /// Table properties that may name a prefix outside the table's own location.
 ///
@@ -78,14 +63,33 @@ const MANIFEST_READ_CONCURRENCY: usize = 10;
 /// part of a drop.
 const DELETE_CONCURRENCY: usize = 10;
 
-/// Deletes the files `table` references, confined to the table's own location.
-///
-/// # Errors
-///
-/// Whatever the storage layer returned. A file that is simply absent is not an
-/// error — a purge races nothing, but it does follow a drop that may itself have
-/// followed a partial one.
-pub async fn purge_table_data(table: &Table) -> Result<()> {
+/// A purge whose questions are answered: what is left cannot be refused, so the
+/// catalog entry can go first.
+pub(crate) struct Purge {
+    table: Table,
+    /// `gc.enabled`: the table's own statement that its data files are not
+    /// shared with another table.
+    data_files: bool,
+}
+
+impl Purge {
+    /// # Errors
+    ///
+    /// A `gc.enabled` that does not parse. Either guess would be wrong for
+    /// somebody, so the drop is refused while there is still a table to fix.
+    pub(crate) fn of(table: Table) -> Result<Self> {
+        let data_files = table.metadata().table_properties().gc_enabled()?;
+        Ok(Self { table, data_files })
+    }
+
+    /// Deletes the files the table references, confined to its own location.
+    /// What cannot be read or deleted is an orphan named in a warning.
+    pub(crate) async fn run(self) {
+        delete_table_files(&self.table, self.data_files).await;
+    }
+}
+
+async fn delete_table_files(table: &Table, with_data_files: bool) {
     let metadata = table.metadata_ref();
     let root = metadata.location().to_string();
     warn_about_write_paths(table);
@@ -147,29 +151,16 @@ pub async fn purge_table_data(table: &Table) -> Result<()> {
 
     // Data files come out of the manifests, and are the only paths here this
     // catalog never wrote itself.
-    //
-    // `gc.enabled` is the table's own statement that its data files are not
-    // shared with another table. Upstream honours it and so does this: a
-    // deployment that points two tables at one set of files has said so, and a
-    // purge must not act on the assumption it did not.
     let mut skipped = 0usize;
-    if deletes_data_files(&metadata)? {
+    if with_data_files {
         let (data_files, unreadable_manifests) = read_data_file_paths(table, &manifests).await;
         unreadable += unreadable_manifests;
-        skipped += delete_confined(table, &root, data_files).await?;
+        skipped += delete_confined(table, &root, data_files).await;
     }
 
-    skipped += delete_confined(table, &root, manifests).await?;
-    skipped += delete_confined(table, &root, manifest_lists).await?;
-    skipped += delete_confined(
-        table,
-        &root,
-        metadata
-            .metadata_log()
-            .iter()
-            .map(|entry| entry.metadata_file.clone()),
-    )
-    .await?;
+    skipped += delete_confined(table, &root, manifests).await;
+    skipped += delete_confined(table, &root, manifest_lists).await;
+    skipped += delete_confined(table, &root, metadata_history(table, &root).await).await;
     skipped += delete_confined(
         table,
         &root,
@@ -177,7 +168,7 @@ pub async fn purge_table_data(table: &Table) -> Result<()> {
             .statistics_iter()
             .map(|stats| stats.statistics_path.clone()),
     )
-    .await?;
+    .await;
     skipped += delete_confined(
         table,
         &root,
@@ -185,12 +176,12 @@ pub async fn purge_table_data(table: &Table) -> Result<()> {
             .partition_statistics_iter()
             .map(|stats| stats.statistics_path.clone()),
     )
-    .await?;
+    .await;
 
     // The pointer this catalog wrote, last, so a failure above leaves the table
     // still readable rather than dangling.
     if let Some(location) = table.metadata_location() {
-        skipped += delete_confined(table, &root, [location.to_string()]).await?;
+        skipped += delete_confined(table, &root, [location.to_string()]).await;
     }
 
     if unreadable > 0 {
@@ -220,8 +211,85 @@ pub async fn purge_table_data(table: &Table) -> Result<()> {
              now and can be removed by hand."
         );
     }
+}
 
-    Ok(())
+/// Every earlier metadata file of `table`, including those its log has dropped.
+///
+/// `write.metadata.previous-versions-max` (default 100) trims the log, so the
+/// current metadata names only the latest of them. Each earlier file still
+/// carries the log it was written with, so reading the oldest one named and
+/// following *its* log reaches the rest. The walk stops at a file that is gone —
+/// what clean-up on commit leaves — or outside the table, or at the bound.
+async fn metadata_history(table: &Table, root: &str) -> Vec<String> {
+    /// A walk costs one read per `previous-versions-max` commits, so this is a
+    /// hundred thousand commits at the default.
+    const MAX_HOPS: usize = 1_000;
+
+    let mut found: Vec<String> = table
+        .metadata()
+        .metadata_log()
+        .iter()
+        .map(|entry| entry.metadata_file.clone())
+        .collect();
+    let mut seen: HashSet<String> = found.iter().cloned().collect();
+    let mut oldest = found.first().cloned();
+
+    for _ in 0..MAX_HOPS {
+        let Some(path) = oldest.take() else { break };
+        if !crate::location::is_within(root, &path) {
+            break;
+        }
+        let Ok(earlier) = TableMetadata::read_from(table.file_io(), &path).await else {
+            break;
+        };
+        for entry in earlier.metadata_log() {
+            if seen.insert(entry.metadata_file.clone()) {
+                // The first new one is the oldest this file names.
+                oldest.get_or_insert_with(|| entry.metadata_file.clone());
+                found.push(entry.metadata_file.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Whether the table asks for expired metadata files to be deleted.
+pub(crate) fn expires_metadata(metadata: &TableMetadata) -> bool {
+    metadata
+        .properties()
+        .get(DELETE_AFTER_COMMIT)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Deletes the metadata files a landed commit dropped from the table's log, when
+/// the table asks for that with `write.metadata.delete-after-commit.enabled`.
+///
+/// `expired` is what the metadata builder removed while enforcing
+/// `write.metadata.previous-versions-max`, so the log and the files cannot
+/// disagree about the limit. Call it only once the pointer has moved: until then
+/// the previous metadata is still the table.
+///
+/// Infallible: the commit has landed, and a file that could not be deleted is an
+/// orphan named in a warning.
+pub(crate) async fn delete_expired_metadata(table: &Table, expired: &[MetadataLog]) {
+    let metadata = table.metadata();
+    if !expires_metadata(metadata) {
+        return;
+    }
+
+    // A registered table's log is whatever its author wrote, so a name in both
+    // halves is possible and the live half wins.
+    let live: HashSet<&str> = metadata
+        .metadata_log()
+        .iter()
+        .map(|entry| entry.metadata_file.as_str())
+        .chain(table.metadata_location())
+        .collect();
+    let paths = expired
+        .iter()
+        .map(|entry| entry.metadata_file.clone())
+        .filter(|path| !live.contains(path.as_str()));
+    delete_confined(table, metadata.location(), paths).await;
 }
 
 /// Names the write-path properties this table declares outside its own location.
@@ -230,13 +298,6 @@ pub async fn purge_table_data(table: &Table) -> Result<()> {
 /// the purge. Said once, at the moment it becomes true, because "the purge left
 /// data behind" and "this table writes its data somewhere else" are the same
 /// fact and an operator reading only the first cannot get to the second.
-/// Whether a purge may delete the table's data files: the table's own
-/// `gc.enabled`, default `true`. A value that does not parse is an error rather
-/// than a guess, because either guess is wrong for somebody.
-fn deletes_data_files(metadata: &iceberg::spec::TableMetadata) -> Result<bool> {
-    metadata.table_properties().gc_enabled()
-}
-
 fn warn_about_write_paths(table: &Table) {
     let metadata = table.metadata();
     let location = metadata.location();
@@ -264,7 +325,7 @@ async fn delete_confined(
     table: &Table,
     root: &str,
     paths: impl IntoIterator<Item = String>,
-) -> Result<usize> {
+) -> usize {
     let (owned, skipped): (Vec<String>, Vec<String>) = paths
         .into_iter()
         .partition(|path| crate::location::is_within(root, path));
@@ -297,9 +358,8 @@ async fn delete_confined(
     // is a rare operation; the batched form is worth revisiting when it
     // normalises paths.
     //
-    // Per-file also makes the failure reportable. One error no longer abandons
-    // the rest of the purge — which matters because the table is already
-    // dropped by this point, so aborting leaves files nothing will ever revisit.
+    // Per-file also makes the failure reportable, and one error does not abandon
+    // the rest: the table is already dropped, so nothing would revisit the files.
     let failed = stream::iter(owned)
         .map(|path| async move {
             match table.file_io().delete(&path).await {
@@ -328,7 +388,7 @@ async fn delete_confined(
         );
     }
 
-    Ok(skipped.len())
+    skipped.len()
 }
 
 /// Every data-file path the manifests name, and how many manifests could not be
@@ -383,49 +443,4 @@ async fn read_data_file_paths(table: &Table, manifests: &HashSet<String>) -> (Ve
     }
 
     (paths, unreadable)
-}
-
-#[cfg(test)]
-mod gc_tests {
-    use std::collections::HashMap;
-
-    use iceberg::TableCreation;
-    use iceberg::spec::{NestedField, PrimitiveType, Schema, TableMetadataBuilder, Type};
-
-    use super::deletes_data_files;
-
-    fn with_gc(value: Option<&str>) -> iceberg::spec::TableMetadata {
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-            ])
-            .build()
-            .unwrap();
-        let properties: HashMap<String, String> = value
-            .map(|v| [("gc.enabled".to_string(), v.to_string())].into())
-            .unwrap_or_default();
-        let creation = TableCreation::builder()
-            .name("t".to_string())
-            .location("file:///wh/db/t".to_string())
-            .schema(schema)
-            .properties(properties)
-            .build();
-        TableMetadataBuilder::from_table_creation(creation)
-            .unwrap()
-            .build()
-            .unwrap()
-            .metadata
-    }
-
-    #[test]
-    fn data_files_are_deleted_unless_the_table_says_otherwise() {
-        assert!(deletes_data_files(&with_gc(None)).unwrap());
-        assert!(deletes_data_files(&with_gc(Some("true"))).unwrap());
-        assert!(!deletes_data_files(&with_gc(Some("false"))).unwrap());
-    }
-
-    #[test]
-    fn an_unparseable_gc_enabled_is_an_error_not_a_guess() {
-        assert!(deletes_data_files(&with_gc(Some("maybe"))).is_err());
-    }
 }

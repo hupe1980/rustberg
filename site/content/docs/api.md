@@ -1,7 +1,10 @@
 +++
 title = "API reference"
-description = "Every Iceberg REST endpoint Rustberg serves, what it returns, and what it declines with which status code."
+description = "Every Iceberg REST endpoint Rustberg serves: requests, responses, error codes, scan planning, remote signing, idempotency and the management API."
 weight = 9
+
+[extra]
+seo_title = "Iceberg REST catalog API reference"
 +++
 ## Base URL
 
@@ -137,7 +140,7 @@ GET /v1/namespaces
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `parent` | string | Parent namespace; levels joined with `\u001F`. Lists direct children only. |
+| `parent` | string | Parent namespace; levels joined with `\u001F`. Lists direct children only. Absent or empty: the top level. |
 | `pageToken` | string | See [Pagination](#pagination) |
 | `pageSize` | integer | See [Pagination](#pagination) |
 
@@ -216,6 +219,9 @@ POST /v1/namespaces/{namespace}/properties
   "removals": ["deprecated-key"]
 }
 ```
+
+Both fields are optional. A key in both is `422`, and nothing changes. The update
+is atomic: concurrent updates to different keys all survive.
 
 ### Drop Namespace
 
@@ -503,7 +509,10 @@ POST /v1/namespaces/{namespace}/tables/{table}/unregister
 ```
 
 Releases the catalog's pointer and leaves all files in place, so another catalog
-can adopt the table with `register`. Answers `204`. `DELETE` without
+can adopt the table with `register`. Answers `200` with the last
+`metadata-location` and `metadata`; a commit that lands first is included, and one
+that lands later is refused. A table written to without pause can answer `409
+CommitFailedException`: ask again, or stop the writer first. `DELETE` without
 `purgeRequested` reaches the same state, but `unregister` cannot purge, so
 prefer it for migrations.
 
@@ -583,6 +592,12 @@ Puffin statistics and metadata files — **that live under the table's own
   roots. Files a table declares outside its location survive a purge, with a
   warning at purge time.
 
+**Metadata files on commit.** With `write.metadata.delete-after-commit.enabled =
+"true"` on the table, a commit deletes the metadata files it pushes out of the
+log (`write.metadata.previous-versions-max`, 100 by default). It is off by
+default, as in Iceberg's own library. A purge also removes metadata files the
+log no longer names.
+
 Likewise, every metadata file the catalog writes for a table or view goes to
 `<location>/metadata/`, whatever `write.metadata.path` says. The property stays
 on the table, unchanged, for engines writing with their own credentials.
@@ -654,6 +669,8 @@ POST /v1/tables/rename
   }
 }
 ```
+
+**Response:** `204 No Content`
 
 ### Register Table
 
@@ -786,18 +803,11 @@ POST /v1/transactions/commit
 
 **Response:** `204 No Content` on success
 
-**Atomicity Guarantee:**
-- All requirements validated across all tables BEFORE any changes
-- All metadata files written (orphan files are safe)
-- Every pointer swapped inside one backend transaction, re-verifying each table's version
-- A conflict rolls everything back; automatic retry with exponential backoff (up to 10 retries)
-
-**On Failure:**
-
-- HTTP 409 for commit conflicts (after max retries exhausted)
-- HTTP 500 for other failures
-- The error message states the all-or-nothing semantics
-- No partial commits — either all tables are updated or none are
+- A change that carries `assert-create` for a [staged](#staged-creation-create-table-as-select)
+  table creates it, so several new tables can appear together.
+- The caller must be allowed to change every table named, or nothing changes.
+- Every pointer moves in one backend transaction. A lost race is retried
+  internally; `409` means a requirement no longer holds or the retries ran out.
 
 ---
 
@@ -991,9 +1001,7 @@ GET /health
 **Response:** `200 OK`
 
 ```json
-{
-  "status": "healthy"
-}
+{ "status": "healthy", "version": "0.8.0", "timestamp": 1704067200 }
 ```
 
 ### Readiness Check
@@ -1007,7 +1015,7 @@ GET /ready
 ```json
 {
   "status": "ready",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "timestamp": 1704067200,
   "components": {
     "catalog": { "status": "ready" },
@@ -1032,8 +1040,11 @@ GET /metrics
 ```
 # HELP rustberg_requests_total Total HTTP requests
 # TYPE rustberg_requests_total counter
-rustberg_requests_total{method="GET",status="200"} 1234
+rustberg_requests_total{method="GET",route="/v1/namespaces",status="200"} 1234
 ```
+
+`route` is the matched pattern, never the path, so table names do not become
+labels. The full list is under [Kubernetes](@/docs/kubernetes.md).
 
 ---
 
@@ -1095,11 +1106,13 @@ These are the exact `type` values the server emits.
 | 409 | CommitFailedException | Optimistic concurrency conflict — retry |
 | 409 | NamespaceNotEmptyException | Namespace still has tables or children |
 | 409 | ProtectedException | `rustberg.protected = "true"` refuses the drop or purge |
+| 413 | BadRequestException | Request body larger than the server accepts |
 | 422 | UnprocessableEntityException | Well-formed but semantically invalid |
 | 429 | TooManyRequestsException | Rate limited |
 | 500 | InternalServerError | Internal error |
 | 501 | UnsupportedOperationException | Understood, but not provided by this deployment |
 | 503 | ServiceUnavailableException | Temporarily unavailable |
+| 504 | CommitStateUnknownException | The request ran out of time. A change may still be applied: reload before retrying, or retry with the same `Idempotency-Key` |
 
 `409 CommitFailedException` is the normal result of two writers racing; retry
 with exponential backoff. On a **format version 3** table it also covers two
@@ -1185,8 +1198,8 @@ together on a mount that cannot plan.
 
 ### The filter
 
-A subset of the spec's JSON expression grammar, bound by column **name** — the
-same grammar as a Cedar
+A subset of the spec's JSON expression grammar, with columns referenced by name
+or field id — the same grammar as a Cedar
 [`@row_filter`](@/docs/authorization.md#writing-a-row-filter). A matching
 permit's filter is ANDed with yours.
 
@@ -1203,8 +1216,7 @@ Literals are typed by their column, in the spec's single-value form: a date is
 timestamp type, including `timestamp_ns` and `timestamptz_ns`, accepts that
 string or the stored integer.
 
-*Unsupported* terms — a transform, `apply`, a field-id reference, an operator
-from a newer spec — are **widened**, not refused: they stop contributing to
+*Unsupported* terms — a transform, `apply`, an operator from a newer spec — are **widened**, not refused: they stop contributing to
 pruning, so you get a *superset* of matching files, and your client still
 applies the whole predicate. Widening is polarity-aware (under a `not` it widens
 to "everything"), so a plan never returns fewer files than needed.
@@ -1246,12 +1258,8 @@ Only the named fields appear in `column-sizes`, `value-counts`,
 `null-value-counts`, `nan-value-counts`, `lower-bounds` and `upper-bounds`.
 Naming a column the table does not have is a `400`.
 
-Names resolve with the request's `case-sensitive` flag. The **mask** check then
-ignores case, so the flag cannot unlock a masked column's bounds under another
-spelling.
-
-It compares the **full dotted path**, as `@column_mask` names it: a mask on
-`user.ssn` withholds statistics for `user.ssn`, not for a top-level `ssn`.
+Names resolve with the request's `case-sensitive` flag, and the **mask** check
+then compares field ids, so no spelling unlocks a masked column's bounds.
 
 ### What is declined
 
@@ -1259,8 +1267,8 @@ It compares the **full dotted path**, as `@column_mask` names it: a mask on
 |---|---|---|
 | Incremental scans (`start-snapshot-id`, `end-snapshot-id`) | `501` | A full scan would return far more than asked for |
 | `stats-fields` naming a masked column | `403` | Statistics expose the column's minimum and maximum, which the mask hides |
+| A `filter` over a masked column | `403` | Which files survive pruning answers questions about the column's values. The policy's own `@row_filter` may use it |
 | A `@column_mask` over a column the table is **partitioned** on | `403` | Every file carries its partition tuple, and Iceberg writes partition values into the object key, so a plan would publish the column |
-| A policy row filter that cannot be applied to this table | `403` | Refused rather than returning files the filter was meant to withhold |
 | A table in a federated `rest` mount | `501` | Its manifests are in storage this server does not manage. Refused **per namespace**: native tables beside it still plan, though `/v1/config` stops advertising the endpoint once any mount cannot plan |
 | More than 25 000 files in one plan | `400` | One plan is one response; a silently short plan would read less than asked |
 
@@ -1346,7 +1354,9 @@ So the endpoint signs an **allowlist** of operations:
 | `UploadPartCopy`/`CopyObject`, when the source is inside the same table | `?tagging`, `?versioning`, `?website`, `?cors`, `?encryption`, `?select`, `?torrent` |
 
 `x-amz-acl` and `x-amz-grant-*` are refused too: a signature authorizes *this*
-request, not future grants to others.
+request, not future grants to others. So are `x-amz-object-lock-*` and
+`x-amz-bypass-governance-retention`, which set or lift retention on an upload or
+a delete.
 
 Only S3 sub-resources are filtered; ordinary SDK parameters (`x-id`,
 `versionId`, response-header overrides, list continuation tokens) pass through.
@@ -1406,8 +1416,8 @@ Unconfigured, the endpoint is absent from `/v1/config` and answers `501`.
 
 ## Idempotency
 
-Send an `Idempotency-Key` on a mutating POST, and a retry returns the original
-response instead of a `409`:
+Send an `Idempotency-Key` on a mutation, and a retry returns the original answer
+instead of executing twice:
 
 ```bash
 curl -X POST http://localhost:8000/v1/namespaces/analytics/tables \
@@ -1417,34 +1427,49 @@ curl -X POST http://localhost:8000/v1/namespaces/analytics/tables \
   -d '{"name": "events", "schema": {...}}'
 ```
 
-Supported on `createNamespace`, `createTable`, `registerTable`, `commitTable`,
-`createView`, `commitView` and `commitTransaction`. The reuse window is reported
-as `idempotency-key-lifetime` in `/v1/config` (24 hours by default).
-
-With a Postgres catalog the receipt lives in the database, so a retry on another
-replica is replayed. A replayed response carries `Idempotency-Key-Used: true`.
+Every endpoint that creates, changes or drops a namespace, table or view honours
+it, as does `commitTransaction`. The reuse window is `idempotency-key-lifetime`
+in `/v1/config` (24 hours by default). A replayed response carries
+`Idempotency-Key-Used: true`.
 
 **Use a fresh UUID per logical operation.** Keys must be 1–256 ASCII letters,
 digits, `-` and `_`; other keys are ignored and the request runs without
 idempotency.
 
-### What a key is scoped to
+### One key, one request
 
-An entry belongs to **one principal, one method and one path**; callers sharing
-a key never see each other's responses.
+A key belongs to **one principal** and names **one request**: operation, resource
+and body. Reusing it for a different request is `422`. The order of keys in a JSON
+body does not matter.
+
+| The first attempt | A retry with the same key |
+|---|---|
+| Succeeded | Gets the same result |
+| Was refused with a `4xx`, `409` included | Gets the same refusal; use a new key to try again |
+| Failed with `401`, `403`, `408`, `429` or a `5xx` | Executes |
+| Is still running | Waits for its answer. If another replica is running it, for up to 20 seconds, then `503` |
+
+A client that disconnects does not stop its mutation: it runs to the end, and the
+retry finds the result.
 
 A replay is authorized like any request: a grant revoked since the original call
 refuses the retry.
 
-### Credentials are not replayed
+### Credentials are never stored
 
-A cached `createTable` or `registerTable` response omits `storage-credentials`,
-which could have expired; call `loadTable` or the credentials endpoint instead.
+What is kept is what the operation did. Storage credentials, signer settings and
+read restrictions are worked out anew for each response, so a replayed
+`createTable` or `registerTable` vends **fresh** credentials under the caller's
+present rights.
+
+A staged create ignores the key: each one mints fresh metadata.
 
 ### Across replicas
 
-With a Postgres catalog the receipts are shared, so a retry on another replica
-is replayed. (The embedded catalog runs one replica.)
+With a Postgres catalog the receipts live in the database, so a retry on another
+replica is replayed. If a replica dies in the middle of a mutation, its key stays
+taken for up to two minutes. The embedded catalog runs one replica and keeps
+receipts in memory; a restart forgets them.
 
 ---
 
@@ -1464,10 +1489,11 @@ X-RateLimit-Reset: 1706313600
 
 ## Pagination
 
-`listNamespaces`, `listTables` and `listViews` are paged:
+`listNamespaces`, `listTables` and `listViews` page when the request carries
+`pageToken`. Start with an empty one:
 
 ```http
-GET /v1/namespaces?pageSize=50&pageToken=abc123
+GET /v1/namespaces?pageSize=50&pageToken=
 ```
 
 ```json
@@ -1477,10 +1503,16 @@ GET /v1/namespaces?pageSize=50&pageToken=abc123
 }
 ```
 
-| Parameter | Default | Maximum |
-|-----------|---------|---------|
-| `pageSize` | 100 | 1000 (values above are clamped) |
-| `pageToken` | — | Opaque; pass back verbatim |
+| `pageToken` | Answer |
+|---|---|
+| Absent | The **whole** listing, with no `next-page-token`; `pageSize` is ignored |
+| Empty | The first page |
+| A `next-page-token` | The page after it |
+
+`pageSize` defaults to 100; values above 1000 are clamped.
+
+A listing that would have to read more than 100,000 entries is refused with `400`
+unless it is paged; it is never cut short.
 
 ### Stop on the token, not on the page
 
@@ -1511,8 +1543,8 @@ and concurrent inserts cannot shift rows across pages.
 | `Authorization` | One of these | `Bearer <api-key>` or `Bearer <jwt>` |
 | `X-API-Key` | One of these | An API key, explicitly |
 | `Content-Type` | Yes (POST) | `application/json` |
-| `Idempotency-Key` | No | Makes a retried POST safe — see [Idempotency](#idempotency) |
-| `X-Request-Id` | No | Request correlation ID; echoed back |
+| `Idempotency-Key` | No | Makes a retried mutation safe — see [Idempotency](#idempotency) |
+| `X-Request-Id` | No | Your own correlation id, recorded in the audit trail as `client_request_id` |
 | `X-Iceberg-Access-Delegation` | No | `vended-credentials`, `remote-signing`, or both |
 | `Rustberg-Purpose` | When the credential attests several | Which of its [purposes](@/docs/authorization.md#purpose) this request acts for |
 
@@ -1531,7 +1563,7 @@ it, except on the credentials endpoint, where the call itself is the request.
 | `ETag` | `loadTable`, `createTable`, commit | Names this metadata version; echo it in `If-None-Match` |
 | `X-Request-Id` | All | The server's request id — the key the audit record is found by. Always minted by the server; one you send is recorded as `client_request_id` |
 | `Rustberg-Enforcement` | `loadTable`, `planTableScan` | How strongly your restrictions hold on this table: `none`, `architectural`, or `cooperative;columns="…";masked` ([grades](@/docs/authorization.md#how-strongly-it-holds-the-enforcement-grade)) |
-| `Idempotency-Key-Used` | Replayed POSTs | The response came from the idempotency cache |
+| `Idempotency-Key-Used` | Replayed mutations | An earlier attempt with this key did the work, or was refused |
 
 ---
 
@@ -1557,6 +1589,12 @@ which `GET /v1/config` describes completely.
 | `POST` | `/management/v1/namespaces/{namespace}/tables/{table}/grants/{id}/approve\|deny\|revoke` | `Manage` on the table |
 | `GET` | `/management/v1/grants` | an authenticated caller |
 
+The policy set governs every tenant, so everything that requires it is open only
+to callers of the server's default tenant (`--tenant-id`).
+
+`PUT …/policies` takes `{ "source": "…", "note": "…", "expected_sequence": 7 }`;
+the last two are optional.
+
 `impact` takes `{ "source": "<candidate Cedar text>" }` and answers who would
 gain or lose which action on which table — and on the policy set — if it were
 installed; see [authorization](@/docs/authorization.md#before-you-save-who-gains-who-loses).
@@ -1579,8 +1617,9 @@ seconds. Details in
 |---|---|
 | `200` | The revision **this replica enforces**, plus `latest_sequence` from the store |
 | `400` | The policy set does not typecheck, or would lock the author out |
-| `403` | The caller may not administer policy |
+| `403` | The caller may not administer policy, or belongs to a tenant other than the operator's |
 | `404` | Rollback named a revision that does not exist |
+| `409` | `expected_sequence` is no longer the newest revision; nothing was changed |
 | `501` | This deployment evaluates no policy (`--no-auth`) |
 
 ### Labels
@@ -1616,8 +1655,8 @@ table exists or is the caller's to see; nothing is stored for one that is not.
 Asking again for the same purpose replaces a pending request.
 
 An owner approves, denies or revokes with an optional body
-`{ "days": 7, "note": "…" }` — `days` only shortens an approval. Deciding your
-own request is `403`; a grant not in a state the verb applies to is `409`; an
+`{ "days": 7, "note": "…" }` — `days` only shortens an approval. Approving your
+own request is `403`, though an owner may deny or revoke it; a grant not in a state the verb applies to is `409`; an
 unknown id is `404` (`NoSuchGrantException`).
 
 `GET /management/v1/grants` is the caller's inbox: `review` holds pending
@@ -1647,7 +1686,7 @@ the exact endpoint list this server serves; the list below is what it contains.
 | Scan planning | `POST …/tables/{table}/plan`, plus `GET`/`DELETE` on `…/plan/{plan-id}` |
 
 Also implemented: cursor pagination on every listing, `Idempotency-Key` on
-mutating POSTs, `snapshots=all|refs`, `ETag`/`If-None-Match`, `stage-create`
+every mutation, `snapshots=all|refs`, `ETag`/`If-None-Match`, `stage-create`
 with `assert-create` commits, and table format versions 1, 2 and 3 (default v2).
 
 ### Federation and capabilities
@@ -1715,6 +1754,11 @@ A namespace holds one thing per name. `createTable`, `createView`, `renameTable`
 and `renameView` answer `409` when the identifier is taken by a table *or* a
 view, as the spec requires. (Both kinds live at `<warehouse>/<namespace>/<name>`,
 so a collision would let a table purge delete a view's files.)
+
+Storage is held to the same rule: a location equal to, inside or around that of
+another table or view is refused with `400`. A renamed table keeps its files, so a
+new table under the old name gets a location of its own, the usual one with a
+unique suffix.
 
 Staging does not claim a name; the claim happens at the commit.
 

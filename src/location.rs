@@ -17,10 +17,8 @@
 //! ```
 //!
 //! and then ask for credentials on it. The catalog's own role reaches that
-//! prefix, so the credential it mints does too — the caller has borrowed the
-//! server's authority to read a location its own policy never mentioned. So a
-//! client-supplied location is confined to the warehouse, and the check happens
-//! before the location is ever recorded.
+//! prefix, so the credential it mints does too. So a client-supplied location is
+//! confined to the warehouse, before it is ever recorded.
 //!
 //! # Why `starts_with` is not the check
 //!
@@ -202,36 +200,7 @@ fn root_segments<'a>(path: &'a str, scheme: &str) -> Vec<&'a str> {
 /// would let a location climb back out of a root it appeared to be under, and no
 /// legitimate caller needs one.
 pub fn is_within(root: &str, candidate: &str) -> bool {
-    let (root_scheme, root_path) = split(root);
-    let (candidate_scheme, candidate_path) = split(candidate);
-
-    if root_scheme != candidate_scheme {
-        return false;
-    }
-
-    // A local path must be rooted the same way as the warehouse, or two
-    // different directories compare equal — see `split`.
-    if root_scheme == "file" && is_absolute(root_path) != is_absolute(candidate_path) {
-        return false;
-    }
-
-    let root_segments = root_segments(root_path, &root_scheme);
-    let candidate_segments = segments(candidate_path, &candidate_scheme);
-
-    // Checked before the length test: a traversal segment invalidates the
-    // location regardless of how deep it appears.
-    if candidate_segments.contains(&"..") {
-        return false;
-    }
-
-    // Nested means "at least as deep, and identical as far as the root goes".
-    if candidate_segments.len() < root_segments.len() {
-        return false;
-    }
-    root_segments
-        .iter()
-        .zip(&candidate_segments)
-        .all(|(a, b)| a == b)
+    depth_below(root, candidate).is_some()
 }
 
 /// True when `candidate` is strictly *inside* `root`, never equal to it.
@@ -241,52 +210,57 @@ pub fn is_within(root: &str, candidate: &str) -> bool {
 /// table has to name something below the table's location rather than the
 /// location itself.
 pub fn is_prefix_within(root: &str, candidate: &str) -> bool {
+    // Deeper, or the same depth with a trailing slash — both name only what is
+    // under the root. For a non-`file` scheme a trailing slash *is* a segment
+    // and so already counts as deeper; the explicit check is for `file`, where
+    // empty segments are folded.
+    depth_below(root, candidate).is_some_and(|depth| depth > 0 || candidate.ends_with('/'))
+}
+
+/// How many segments `candidate` lies below `root`, or `None` when it is not
+/// inside it.
+fn depth_below(root: &str, candidate: &str) -> Option<usize> {
     let (root_scheme, root_path) = split(root);
     let (candidate_scheme, candidate_path) = split(candidate);
 
     if root_scheme != candidate_scheme {
-        return false;
+        return None;
     }
 
+    // A local path must be rooted the same way as the warehouse, or two
+    // different directories compare equal — see `split`.
     if root_scheme == "file" && is_absolute(root_path) != is_absolute(candidate_path) {
-        return false;
+        return None;
     }
 
-    let root_segments = root_segments(root_path, &root_scheme);
-    let candidate_segments = segments(candidate_path, &candidate_scheme);
+    let root = root_segments(root_path, &root_scheme);
+    let candidate = segments(candidate_path, &candidate_scheme);
 
-    if candidate_segments.contains(&"..") || candidate_segments.len() < root_segments.len() {
-        return false;
+    // Refused however deep it appears: resolving it could climb out of the root.
+    if candidate.contains(&"..") {
+        return None;
     }
-    if !root_segments
-        .iter()
-        .zip(&candidate_segments)
-        .all(|(a, b)| a == b)
-    {
-        return false;
-    }
-
-    // Deeper, or the same depth with a trailing slash — both name only what is
-    // under the root. The same depth without one names the root as a string,
-    // which matches its siblings too. For a non-`file` scheme a trailing slash
-    // *is* a trailing empty segment, so the length test already caught it; the
-    // explicit check remains for `file`, where empty segments are folded.
-    candidate_segments.len() > root_segments.len() || candidate_path.ends_with('/')
+    candidate
+        .starts_with(&root)
+        .then(|| candidate.len() - root.len())
 }
 
-/// Whether a credential provider may vend for `location`.
+/// The bucket and key an S3 location names, under any alias of the scheme, or
+/// `None` for another store or an empty bucket.
 ///
-/// # An empty list grants nothing
-///
-/// The scope a provider will sign for is exactly the prefixes it was given, and
-/// "none configured" means none — never "anywhere". Reading it the other way
-/// makes a provider built without prefixes mint credentials for any bucket its
-/// role can reach, which is the confused-deputy hole
-/// [`LocationBound`] exists to close, one layer down.
-///
-/// Failing closed costs a misconfigured deployment its credential vending,
-/// which is visible and recoverable. Failing open costs it the blast radius of
-/// the server's own storage role, silently.
+/// The one splitter, so that what may be vended for, what may be signed for and
+/// what containment compares all agree on which locations are S3.
+pub fn split_s3(location: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = split(location);
+    // `s3:/bucket/key` has a slash before its bucket; `s3:///key` has no bucket.
+    let rest = match rest.strip_prefix('/') {
+        Some(rooted) if !location.contains("://") => rooted,
+        _ => rest,
+    };
+    let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
+    (scheme == "s3" && !bucket.is_empty()).then_some((bucket, key))
+}
+
 /// The local path a `file://` location names.
 ///
 /// # Why this is not `strip_prefix("file://")`
@@ -399,6 +373,19 @@ fn starts_with_drive_letter(path: &str) -> bool {
         && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
+/// Whether a credential provider may vend for `location`.
+///
+/// # An empty list grants nothing
+///
+/// The scope a provider will sign for is exactly the prefixes it was given, and
+/// "none configured" means none — never "anywhere". Reading it the other way
+/// makes a provider built without prefixes mint credentials for any bucket its
+/// role can reach, which is the confused-deputy hole
+/// [`LocationBound`] exists to close, one layer down.
+///
+/// Failing closed costs a misconfigured deployment its credential vending,
+/// which is visible and recoverable. Failing open costs it the blast radius of
+/// the server's own storage role, silently.
 pub fn is_vendable(allowed_prefixes: &[String], location: &str) -> bool {
     allowed_prefixes
         .iter()
@@ -431,9 +418,10 @@ pub enum LocationScope {
     /// layout the registries already assign, held to as a *rule*.
     ///
     /// The storage hierarchy is then the policy hierarchy, so a location-scoped
-    /// credential is a faithful enforcement of a namespace-scoped grant. Two
-    /// resources cannot overlap, because names are unique within a namespace and
-    /// namespaces nest by segment — no lookup, no scan, nothing to race.
+    /// credential is a faithful enforcement of a namespace-scoped grant. Names
+    /// alone do not keep two resources apart — a table and a namespace may share
+    /// one, and a rename leaves files behind — so the registries also refuse a
+    /// location that overlaps another's.
     #[default]
     Table,
     /// Anywhere inside the warehouse.
@@ -731,6 +719,36 @@ impl LocationBound {
             ),
         }
     }
+}
+
+/// `location` as a sortable key: canonical scheme, canonical segments, and a
+/// trailing slash, so everything inside a location starts with its key and a
+/// sibling that merely shares spelling does not.
+pub(crate) fn claim_key(location: &str) -> String {
+    let (scheme, path) = split(location);
+    let segments = root_segments(path, &scheme);
+    let mut key = format!("{scheme}://");
+    for segment in segments {
+        key.push_str(segment);
+        key.push('/');
+    }
+    key
+}
+
+/// Exclusive end of the keys inside `key`, itself included: `0` is the byte
+/// after `/`.
+pub(crate) fn claim_end(key: &str) -> String {
+    format!("{}0", key.trim_end_matches('/'))
+}
+
+/// The keys of every location that contains `key`, without `key` itself.
+pub(crate) fn claim_ancestors(key: &str) -> Vec<String> {
+    let start = key.find("://").map_or(0, |at| at + 3);
+    key[start..]
+        .match_indices('/')
+        .map(|(at, _)| key[..start + at + 1].to_string())
+        .filter(|ancestor| ancestor.len() < key.len())
+        .collect()
 }
 
 /// `<warehouse>/<namespace…>/<name>`: where the registries put a resource's
@@ -1303,8 +1321,7 @@ mod tests {
             "s3://bucket/wh/db/events"
         );
 
-        // Nested namespaces nest in the path, which is what makes two
-        // namespaces' prefixes disjoint by construction.
+        // Nested namespaces nest in the path.
         assert_eq!(
             canonical_prefix(
                 "s3://bucket/wh",

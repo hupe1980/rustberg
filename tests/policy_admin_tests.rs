@@ -40,10 +40,9 @@ async fn app_with_policies() -> (App, String, String) {
         .with_default_tenant_id("acme")
         .with_policies(ADMIN_POLICIES)
         .with_api_keys(vec![admin_key, reader_key])
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     (app, admin_secret, reader_secret)
 }
@@ -523,6 +522,7 @@ async fn policy_administration_is_unavailable_without_authentication() {
     let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("acme")
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -626,12 +626,12 @@ async fn a_revision_is_readable_by_sequence() {
 #[tokio::test]
 async fn a_revision_is_not_readable_without_read_on_the_policy_set() {
     let (outsider_key, outsider) = key("outsider", "nobody");
-    let (app, _keys) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("acme")
         .with_policies(ADMIN_POLICIES)
         .with_api_keys(vec![outsider_key])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 
@@ -702,7 +702,7 @@ async fn an_invalid_policy_file_is_refused_before_it_is_stored() {
                 .with_default_tenant_id("acme")
                 .with_policies(policies)
                 .with_api_keys(vec![admin_key])
-                .build_with_api_keys()
+                .build()
                 .await
                 .map(|_| ())
         }
@@ -750,5 +750,117 @@ async fn a_policy_whose_action_cannot_apply_is_refused_by_the_api() {
         parse(&current)["sequence"],
         1,
         "a refused set became a revision"
+    );
+}
+
+// ── One policy set, one owner ───────────────────────────────────────────────
+
+/// One policy set governs every tenant, so only the operator's tenant
+/// administers it. An administrator of another tenant neither changes nor reads
+/// the rules it shares — even under a permit that forgot to name a tenant.
+#[tokio::test]
+async fn an_admin_of_another_tenant_cannot_touch_the_policy_set() {
+    let unscoped = r#"permit(principal in Rustberg::Group::"admin", action, resource);"#;
+    for policies in [ADMIN_POLICIES, unscoped] {
+        let (operator_key, operator) = key("admin", "admin");
+        let (tenant_key, tenant) = ApiKeyBuilder::new("tenant-admin", "globex")
+            .with_role("admin")
+            .build();
+        let app = App::builder()
+            .with_warehouse_location("memory://test")
+            .with_default_tenant_id("acme")
+            .with_policies(policies)
+            .with_api_keys(vec![operator_key, tenant_key])
+            .build()
+            .await
+            .expect("build app");
+
+        let source = json!({ "source": policies });
+        for (method, uri, body) in [
+            (Method::GET, "/management/v1/policies", None),
+            (Method::PUT, "/management/v1/policies", Some(source.clone())),
+            (Method::GET, "/management/v1/policies/history", None),
+            (Method::GET, "/management/v1/policies/revisions/1", None),
+            (
+                Method::POST,
+                "/management/v1/policies/rollback",
+                Some(json!({ "sequence": 1 })),
+            ),
+            (Method::POST, "/management/v1/policies/impact", Some(source)),
+            (
+                Method::GET,
+                "/management/v1/namespaces/a/tables/t/explain?principal=bob",
+                None,
+            ),
+            (
+                Method::GET,
+                "/management/v1/namespaces/a/tables/t/access",
+                None,
+            ),
+        ] {
+            let (status, body) = send(&app, method.clone(), uri, &tenant, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+        }
+
+        let (status, body) = send(
+            &app,
+            Method::GET,
+            "/management/v1/policies",
+            &operator,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(parse(&body)["latest_sequence"], 1, "nothing was written");
+    }
+}
+
+// ── Two administrators at once ──────────────────────────────────────────────
+
+async fn put_expecting(app: &App, secret: &str, expected: u64) -> (StatusCode, String) {
+    send(
+        app,
+        Method::PUT,
+        "/management/v1/policies",
+        secret,
+        Some(json!({ "source": ADMIN_POLICIES, "expected_sequence": expected })),
+    )
+    .await
+}
+
+/// An edit made against rules somebody has since replaced is refused, not
+/// silently installed over them.
+#[tokio::test]
+async fn a_change_based_on_a_replaced_revision_is_refused() {
+    let (app, admin, _) = app_with_policies().await;
+
+    let (status, body) = put_expecting(&app, &admin, 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = put_expecting(&app, &admin, 1).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (_, body) = send(&app, Method::GET, "/management/v1/policies", &admin, None).await;
+    assert_eq!(parse(&body)["latest_sequence"], 2, "nothing was written");
+}
+
+/// Of any number of administrators editing one revision at once, one wins.
+#[tokio::test]
+async fn concurrent_changes_to_one_revision_install_exactly_once() {
+    let (app, admin, _) = app_with_policies().await;
+    let answers = futures::future::join_all((0..8).map(|_| put_expecting(&app, &admin, 1))).await;
+    let statuses: Vec<StatusCode> = answers.iter().map(|(status, _)| *status).collect();
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        7,
+        "{statuses:?}"
     );
 }

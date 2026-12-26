@@ -1,7 +1,10 @@
 +++
 title = "Console"
-description = "The built-in web console: browse the catalog as yourself, see what is restricted for you and how strongly it holds, preview anyone else's view, ask for and approve access, and edit, review and restore the policy set."
+description = "The built-in web console: browse the Iceberg catalog as yourself, preview what anyone else may see, approve access, and review policy changes."
 weight = 13
+
+[extra]
+seo_title = "Web console for an Iceberg catalog: browse, preview access, review policy"
 +++
 
 The web console is built into the binary. Open **`/ui/`** on your server
@@ -70,7 +73,8 @@ format version and the table's labels.
   same consequences first, then the diff.
   **Restore** asks no question: it creates a new revision, and **Undo** in the
   confirmation brings the previous rules back.
-- Reading policy takes `Read` on the policy set; changing it takes `Manage`.
+- Reading policy takes `Read` on the policy set; changing it takes `Manage`; both
+  take a credential of the server's default tenant.
   Without `Manage` the console turns read-only after the first refused attempt.
 
 {{ <shot name="review" alt="The Review changes sheet: a one-line diff of the policy set and a note, before Save." caption="Review: the diff and a note, before anything is installed." /> }}

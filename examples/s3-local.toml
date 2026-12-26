@@ -1,6 +1,6 @@
 # Rustberg against a local S3 — RustFS here; MinIO, Ceph or Garage the same way.
 #
-# Used by `docker compose --profile storage up`. Two things are load-bearing and
+# Used by `docker compose up rustberg-storage`. Two things are load-bearing and
 # neither has a sensible default:
 #
 #   - `s3.endpoint`, because the store is not AWS and nothing can infer where it

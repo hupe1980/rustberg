@@ -192,7 +192,9 @@ impl RemoteIp {
     /// The caller's address.
     ///
     /// `forwarded` is every `X-Forwarded-For` value on the request, in the order
-    /// they arrived; each may itself be a comma-separated list. `real_ip` is the
+    /// they arrived; each may itself be a comma-separated list. Raw bytes,
+    /// because a header need not be text: one the caller dropped for that would
+    /// take the hop a proxy appended to it along. `real_ip` is the
     /// `X-Real-IP` header, used only when the peer is a trusted proxy and no
     /// forwarding chain was sent. `peer` is the TCP source address, which is the
     /// only entry nobody can forge.
@@ -202,12 +204,16 @@ impl RemoteIp {
     /// *is* the client cannot be read: a proxy is free to obfuscate one, and
     /// inventing an address for it would put a fiction in the audit trail and
     /// hand an attacker a way to be attributed to somebody else.
-    pub fn resolve(
+    pub fn resolve<V: AsRef<[u8]>>(
         &self,
         peer: Option<IpAddr>,
-        forwarded: &[&str],
+        forwarded: &[V],
         real_ip: Option<&str>,
     ) -> Option<IpAddr> {
+        // A listener on `[::]` reports an IPv4 peer as `::ffff:a.b.c.d`, which
+        // no reader of this answer — Cedar, the limiter, the trail — means.
+        let peer = peer.map(normalize);
+
         // Without a trusted proxy the peer is the whole story, and a header is
         // just something a stranger wrote.
         if self.trusted.is_empty() {
@@ -230,8 +236,8 @@ impl RemoteIp {
         // claimed to be".
         let mut chain: Vec<Option<IpAddr>> = forwarded
             .iter()
-            .flat_map(|value| value.split(','))
-            .map(|entry| parse_forwarded_entry(entry.trim()))
+            .flat_map(|value| value.as_ref().split(|byte| *byte == b','))
+            .map(|entry| parse_forwarded_entry(std::str::from_utf8(entry).ok()?.trim()))
             .collect();
 
         if chain.is_empty()
@@ -456,11 +462,11 @@ mod tests {
     fn x_real_ip_is_believed_only_from_a_trusted_peer() {
         let resolver = behind(&["10.0.0.0/8"]);
         assert_eq!(
-            resolver.resolve(Some(ip("10.0.0.7")), &[], Some("203.0.113.9")),
+            resolver.resolve::<&str>(Some(ip("10.0.0.7")), &[], Some("203.0.113.9")),
             Some(ip("203.0.113.9"))
         );
         assert_eq!(
-            resolver.resolve(Some(ip("198.51.100.4")), &[], Some("203.0.113.9")),
+            resolver.resolve::<&str>(Some(ip("198.51.100.4")), &[], Some("203.0.113.9")),
             Some(ip("198.51.100.4")),
             "an untrusted peer does not get to rename itself"
         );
@@ -477,7 +483,7 @@ mod tests {
 
     #[test]
     fn an_in_process_call_has_no_address() {
-        assert_eq!(RemoteIp::direct().resolve(None, &[], None), None);
+        assert_eq!(RemoteIp::direct().resolve::<&str>(None, &[], None), None);
         assert_eq!(
             behind(&["10.0.0.0/8"]).resolve(None, &["203.0.113.9"], None),
             None
@@ -547,6 +553,35 @@ mod tests {
         assert_eq!(
             resolver.resolve(Some(ip("10.0.0.7")), &["203.0.113.9, unknown"], None),
             None
+        );
+    }
+
+    /// A listener on `[::]` reports an IPv4 peer as `::ffff:a.b.c.d`, which
+    /// Cedar's `ipaddr` does not accept: it has to leave here as IPv4.
+    #[test]
+    fn a_mapped_peer_is_reported_as_the_ipv4_address_it_is() {
+        let peer = Some(ip("::ffff:203.0.113.9"));
+        for resolver in [RemoteIp::direct(), behind(&["10.0.0.0/8"])] {
+            assert_eq!(
+                resolver.resolve::<&str>(peer, &[], None),
+                Some(ip("203.0.113.9"))
+            );
+        }
+    }
+
+    /// The proxy appends the real hop to whatever the client sent, bytes that
+    /// are not text included.
+    #[test]
+    fn bytes_that_are_not_text_do_not_hide_the_hop_after_them() {
+        let resolver = behind(&["10.0.0.0/8"]);
+        assert_eq!(
+            resolver.resolve(Some(ip("10.0.0.7")), &[b"\xff\xfe, 203.0.113.9"], None),
+            Some(ip("203.0.113.9"))
+        );
+        assert_eq!(
+            resolver.resolve(Some(ip("10.0.0.7")), &[b"198.51.100.1, \xff"], None),
+            None,
+            "an unreadable hop stops the walk; it is not skipped"
         );
     }
 }

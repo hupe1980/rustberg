@@ -1,6 +1,6 @@
 +++
 title = "Rustberg — a policy-first Apache Iceberg REST catalog"
-description = "An Apache Iceberg REST catalog with Cedar policy on every request: row filters and column masks enforced through server-side planning, masks driven by field labels, read grants a data owner approves for a purpose and a term, storage access scoped to what policy allows, and an audit trail with a published schema. Embedded redb or Postgres, in one Rust binary or an embeddable crate."
+description = "A policy-first Apache Iceberg REST catalog in Rust: Cedar policy on every request, enforced row filters and column masks, scoped credentials, full audit."
 template = "index.html"
 
 [extra]

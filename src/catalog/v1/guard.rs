@@ -44,7 +44,9 @@ use iceberg::{NamespaceIdent, TableIdent};
 
 use super::ownership::owner_of;
 use crate::app::AppState;
-use crate::auth::{Action, AuthzContext, AuthzDecision, Obligations, Principal, RequestContext};
+use crate::auth::{
+    Action, AuthzContext, AuthzDecision, AuthzOutcome, Obligations, Principal, RequestContext,
+};
 use crate::auth::{Resource, ResourceType};
 use crate::error::{AppError, Result};
 use crate::governance::Governance;
@@ -87,7 +89,7 @@ impl<'a> Target<'a> {
 }
 
 /// An authorized request, and what the grant is qualified by.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Authorized {
     /// Tenant that owns the namespace, as recorded in its properties.
     pub owner: String,
@@ -123,7 +125,7 @@ impl Authorized {
     ///
     /// Not recorded: the subject asked nothing. What *is* recorded is the
     /// caller's own authorization, which is what made asking legitimate.
-    pub async fn what_if(&self, state: &AppState, subject: Principal) -> crate::auth::AuthzOutcome {
+    pub async fn what_if(&self, state: &AppState, subject: Principal) -> AuthzOutcome {
         let context = AuthzContext::new(
             subject,
             self.context.resource.clone(),
@@ -319,7 +321,7 @@ pub async fn authorize(
 pub(super) fn record_decision(
     state: &AppState,
     context: &AuthzContext,
-    outcome: &crate::auth::AuthzOutcome,
+    outcome: &AuthzOutcome,
 ) -> Result<()> {
     // Read off the context rather than passed alongside it: separate parameters
     // make it possible to record one context's provenance against another's
@@ -427,6 +429,40 @@ pub async fn authorize_new(
     authorize_context(state, context).await
 }
 
+/// Authorizes `action` on the policy set.
+///
+/// One policy set governs every tenant, so it belongs to one of them: the
+/// operator's, which is the deployment's default tenant. A caller of any other
+/// tenant is refused before policy is asked — whoever may change the rules may
+/// change everybody's, and a permit that merely forgot to compare tenants must
+/// not grant that.
+///
+/// # Errors
+///
+/// [`AppError::Forbidden`] for a caller of another tenant or without a permit;
+/// [`AppError::ServiceUnavailable`] when the decision could not be recorded.
+pub async fn authorize_policy_set(
+    state: &AppState,
+    principal: &Principal,
+    request: &RequestContext,
+    action: Action,
+) -> Result<()> {
+    let operator = state.default_tenant_id();
+    let context = AuthzContext::new(principal.clone(), Resource::policy_set(operator), action)
+        .with_request(request.clone());
+
+    // An authorizer that evaluates no policy has no rules to protect.
+    let evaluates_policy = state.authorizer.policy_set_version().is_some();
+    if evaluates_policy && principal.tenant_id() != operator {
+        let reason = "The policy set governs every tenant, so only the operator's tenant may \
+                      read or change it.";
+        record_decision(state, &context, &AuthzOutcome::deny(reason))?;
+        return Err(AppError::Forbidden(reason.to_string()));
+    }
+
+    authorize_context(state, context).await.map(|_| ())
+}
+
 /// Decides a prepared context, records it, and reports a denial as `403`.
 ///
 /// Used where there is no resource to hide: the caller named its own tenant, so
@@ -492,6 +528,9 @@ pub(crate) async fn resolve_owner(
 /// Listing asks this once per candidate. It is a plain `Read` decision with no
 /// audit record: a row omitted from a page is not a denied request, and auditing
 /// every filtered row would bury real denials under listing noise.
+///
+/// A table's labels are read when policy can depend on them, so a listing agrees
+/// with a load. A table whose labels cannot be read is hidden and logged.
 pub async fn can_see(
     state: &AppState,
     principal: &Principal,
@@ -500,12 +539,21 @@ pub async fn can_see(
     namespace: &NamespaceIdent,
     target: Target<'_>,
 ) -> bool {
-    let context = AuthzContext::new(
-        principal.clone(),
-        target.resource(owner, namespace),
-        Action::Read,
-    )
-    .with_request(request.clone());
+    let mut resource = target.resource(owner, namespace);
+    if let Target::Table(name) = target
+        && state.authorizer.reads_tags()
+    {
+        let table = TableIdent::new(namespace.clone(), name.to_string());
+        match state.catalog.table_governance(&table).await {
+            Ok(governance) => resource = resource.with_tags(governance.labels.object_labels),
+            Err(e) => {
+                tracing::warn!(%table, error = %e, "Could not read a table's labels; not listing it");
+                return false;
+            }
+        }
+    }
+    let context =
+        AuthzContext::new(principal.clone(), resource, Action::Read).with_request(request.clone());
 
     state.authorizer.permits(&context).await
 }

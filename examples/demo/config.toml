@@ -4,7 +4,6 @@ host = "0.0.0.0"
 port = 8000
 
 [server.auth]
-api_key_enabled = true
 policy_file = "/etc/rustberg/policies.cedar"
 
 [[server.auth.api_keys]]

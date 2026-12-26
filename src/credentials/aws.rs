@@ -6,7 +6,6 @@
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_sts::Client as StsClient;
-use std::collections::HashMap;
 
 use super::provider::{
     StorageCredential, StorageCredentialProvider, StorageCredentialRequest,
@@ -15,6 +14,9 @@ use super::provider::{
 
 /// Default credential duration (1 hour).
 const DEFAULT_DURATION_SECONDS: i32 = 3600;
+
+/// The session lifetimes `AssumeRole` accepts.
+const DURATION_SECONDS: std::ops::RangeInclusive<i64> = 900..=43_200;
 
 /// AWS STS credential provider configuration.
 #[derive(Debug, Clone)]
@@ -29,11 +31,12 @@ pub struct AwsStsConfig {
     /// External ID for the assume role call (optional, for cross-account access).
     pub external_id: Option<String>,
 
-    /// Duration of the vended credentials in seconds (default: 3600).
+    /// Duration of the vended credentials in seconds: 900 to 43200 (default:
+    /// 3600). Past an hour the role's own maximum session duration must allow it.
     pub duration_seconds: i32,
 
     /// S3 bucket prefixes that this provider can grant access to.
-    /// If empty, the provider will attempt to grant access to any S3 location.
+    /// If empty, it vends for nothing.
     pub allowed_prefixes: Vec<String>,
 }
 
@@ -103,6 +106,8 @@ impl AwsStsCredentialProvider {
     /// # }
     /// ```
     pub async fn new(config: AwsStsConfig) -> Result<Self, StorageCredentialVendingError> {
+        super::provider::require_lifetime(config.duration_seconds.into(), &DURATION_SECONDS)?;
+
         let aws_config = aws_config::defaults(BehaviorVersion::latest())
             .region(aws_config::Region::new(config.region.clone()))
             .load()
@@ -111,11 +116,6 @@ impl AwsStsCredentialProvider {
         let sts_client = StsClient::new(&aws_config);
 
         Ok(Self { config, sts_client })
-    }
-
-    /// Creates a new provider with a custom STS client.
-    pub fn with_client(config: AwsStsConfig, sts_client: StsClient) -> Self {
-        Self { config, sts_client }
     }
 
     /// Whether `location` falls under one of the configured prefixes.
@@ -140,15 +140,8 @@ impl AwsStsCredentialProvider {
 
     /// Splits an `s3://bucket/key/prefix` location into `(bucket, key_prefix)`.
     fn split_location(location: &str) -> Option<(&str, &str)> {
-        let rest = location
-            .strip_prefix("s3://")
-            .or_else(|| location.strip_prefix("s3a://"))
-            .or_else(|| location.strip_prefix("s3n://"))?;
-        match rest.split_once('/') {
-            Some((bucket, key)) => Some((bucket, key.trim_end_matches('/'))),
-            // A bare bucket with no key prefix.
-            None => Some((rest, "")),
-        }
+        let (bucket, key) = crate::location::split_s3(location)?;
+        Some((bucket, key.trim_end_matches('/')))
     }
 
     /// Builds an inline STS session policy scoped to one table's prefix.
@@ -334,127 +327,7 @@ impl StorageCredentialProvider for AwsStsCredentialProvider {
     }
 
     fn supports_location(&self, location: &str) -> bool {
-        // Every alias `split_location` accepts. Listing fewer here meant a
-        // legitimate `s3n://` table was reported as unsupported rather than
-        // vended for, which reaches the client as a `200` with no credentials.
-        ["s3://", "s3a://", "s3n://"]
-            .iter()
-            .any(|scheme| location.starts_with(scheme))
-    }
-}
-
-/// Builder for AWS STS credential providers with tenant-specific role mapping.
-///
-/// This builder allows configuring role ARNs per tenant or using a pattern
-/// to derive role ARNs from tenant IDs.
-///
-/// # Example
-///
-/// ```no_run
-/// use rustberg::credentials::aws::AwsStsCredentialProviderBuilder;
-///
-/// let builder = AwsStsCredentialProviderBuilder::new("us-east-1")
-///     .with_role_pattern("arn:aws:iam::123456789012:role/iceberg-{tenant_id}")
-///     .with_external_id("my-external-id")
-///     .with_duration_seconds(3600);
-/// ```
-#[derive(Debug, Clone)]
-pub struct AwsStsCredentialProviderBuilder {
-    region: String,
-    /// Maps tenant IDs to role ARNs
-    tenant_roles: HashMap<String, String>,
-    /// Pattern for deriving role ARN from tenant ID (uses {tenant_id} placeholder)
-    role_pattern: Option<String>,
-    external_id: Option<String>,
-    duration_seconds: i32,
-    allowed_prefixes: Vec<String>,
-}
-
-impl AwsStsCredentialProviderBuilder {
-    /// Creates a new builder with the specified AWS region.
-    pub fn new(region: impl Into<String>) -> Self {
-        Self {
-            region: region.into(),
-            tenant_roles: HashMap::new(),
-            role_pattern: None,
-            external_id: None,
-            duration_seconds: DEFAULT_DURATION_SECONDS,
-            allowed_prefixes: vec![],
-        }
-    }
-
-    /// Maps a tenant ID to a specific role ARN.
-    pub fn with_tenant_role(
-        mut self,
-        tenant_id: impl Into<String>,
-        role_arn: impl Into<String>,
-    ) -> Self {
-        self.tenant_roles.insert(tenant_id.into(), role_arn.into());
-        self
-    }
-
-    /// Sets a role ARN pattern. Use `{tenant_id}` as a placeholder.
-    ///
-    /// Example: `"arn:aws:iam::123456789012:role/iceberg-{tenant_id}"`
-    pub fn with_role_pattern(mut self, pattern: impl Into<String>) -> Self {
-        self.role_pattern = Some(pattern.into());
-        self
-    }
-
-    /// Sets the external ID for cross-account access.
-    pub fn with_external_id(mut self, external_id: impl Into<String>) -> Self {
-        self.external_id = Some(external_id.into());
-        self
-    }
-
-    /// Sets the credential duration in seconds.
-    pub fn with_duration_seconds(mut self, seconds: i32) -> Self {
-        self.duration_seconds = seconds;
-        self
-    }
-
-    /// Adds an allowed S3 prefix.
-    pub fn with_allowed_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.allowed_prefixes.push(prefix.into());
-        self
-    }
-
-    /// Returns the role ARN for the given tenant ID.
-    pub fn get_role_arn(&self, tenant_id: &str) -> Option<String> {
-        // First check explicit mapping
-        if let Some(role) = self.tenant_roles.get(tenant_id) {
-            return Some(role.clone());
-        }
-
-        // Then try pattern
-        if let Some(ref pattern) = self.role_pattern {
-            return Some(pattern.replace("{tenant_id}", tenant_id));
-        }
-
-        None
-    }
-
-    /// Builds the configuration for a specific tenant.
-    pub fn build_config(
-        &self,
-        tenant_id: &str,
-    ) -> Result<AwsStsConfig, StorageCredentialVendingError> {
-        let role_arn = self.get_role_arn(tenant_id).ok_or_else(|| {
-            StorageCredentialVendingError::ConfigurationError(format!(
-                "No role ARN configured for tenant: {}",
-                tenant_id
-            ))
-        })?;
-
-        let mut config = AwsStsConfig::new(self.region.clone(), role_arn)
-            .with_duration_seconds(self.duration_seconds)
-            .with_allowed_prefixes(self.allowed_prefixes.clone());
-
-        if let Some(ref external_id) = self.external_id {
-            config = config.with_external_id(external_id.clone());
-        }
-
-        Ok(config)
+        Self::split_location(location).is_some()
     }
 }
 
@@ -475,53 +348,6 @@ mod tests {
         assert_eq!(config.external_id, Some("ext-123".to_string()));
         assert_eq!(config.duration_seconds, 1800);
         assert_eq!(config.allowed_prefixes.len(), 2);
-    }
-
-    #[test]
-    fn test_provider_builder_explicit_mapping() {
-        let builder = AwsStsCredentialProviderBuilder::new("us-east-1")
-            .with_tenant_role("tenant-a", "arn:aws:iam::111:role/TenantA")
-            .with_tenant_role("tenant-b", "arn:aws:iam::222:role/TenantB");
-
-        assert_eq!(
-            builder.get_role_arn("tenant-a"),
-            Some("arn:aws:iam::111:role/TenantA".to_string())
-        );
-        assert_eq!(
-            builder.get_role_arn("tenant-b"),
-            Some("arn:aws:iam::222:role/TenantB".to_string())
-        );
-        assert_eq!(builder.get_role_arn("tenant-c"), None);
-    }
-
-    #[test]
-    fn test_provider_builder_pattern() {
-        let builder = AwsStsCredentialProviderBuilder::new("us-east-1")
-            .with_role_pattern("arn:aws:iam::123456789012:role/iceberg-{tenant_id}-access");
-
-        assert_eq!(
-            builder.get_role_arn("tenant-123"),
-            Some("arn:aws:iam::123456789012:role/iceberg-tenant-123-access".to_string())
-        );
-    }
-
-    #[test]
-    fn test_provider_builder_explicit_over_pattern() {
-        let builder = AwsStsCredentialProviderBuilder::new("us-east-1")
-            .with_tenant_role("special-tenant", "arn:aws:iam::999:role/SpecialRole")
-            .with_role_pattern("arn:aws:iam::123:role/{tenant_id}");
-
-        // Explicit mapping takes precedence
-        assert_eq!(
-            builder.get_role_arn("special-tenant"),
-            Some("arn:aws:iam::999:role/SpecialRole".to_string())
-        );
-
-        // Pattern used for others
-        assert_eq!(
-            builder.get_role_arn("other-tenant"),
-            Some("arn:aws:iam::123:role/other-tenant".to_string())
-        );
     }
 
     #[test]
@@ -648,9 +474,7 @@ mod tests {
         );
     }
 
-    /// A read-only request must not yield write permissions. Previously
-    /// `AssumeRole` was called with no policy at all, so `write_access` was
-    /// discarded and every caller received the role's full rights.
+    /// A read-only request must not yield write permissions.
     #[test]
     fn read_only_request_grants_no_writes() {
         let actions = policy("s3://bucket/wh/db/t", false)["Statement"][0]["Action"].clone();
@@ -704,5 +528,26 @@ mod tests {
         let deep = format!("s3://bucket/{}", vec!["level"; 20].join("/"));
         let raw = AwsStsCredentialProvider::session_policy(&deep, true).expect("scopable");
         assert!(raw.len() <= 2048, "policy was {} characters", raw.len());
+    }
+
+    /// STS accepts 900 to 43 200 seconds. Outside that every vend would fail at
+    /// request time with an error only the server's log explains.
+    #[tokio::test]
+    async fn a_lifetime_sts_would_reject_is_refused_at_startup() {
+        for (seconds, accepted) in [
+            (0, false),
+            (899, false),
+            (43_201, false),
+            (900, true),
+            (43_200, true),
+        ] {
+            let config = AwsStsConfig::new("us-east-1", "arn:aws:iam::123:role/Test")
+                .with_duration_seconds(seconds);
+            assert_eq!(
+                AwsStsCredentialProvider::new(config).await.is_ok(),
+                accepted,
+                "{seconds}"
+            );
+        }
     }
 }

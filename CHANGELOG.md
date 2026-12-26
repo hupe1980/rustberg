@@ -6,6 +6,130 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, a minor bump may carry breaking changes.
 
+## [0.8.0] - 2026-12-26
+
+A security and correctness release, with a smaller library and configuration
+surface. Databases, configuration files and Helm values need the changes under
+*Breaking*.
+
+### Security
+
+- **A bearer token naming a published signing key could crash the server.** The
+  JWT library had no cryptography backend compiled in, so OIDC login did not
+  work and the first real verification panicked. RSA, EC and Ed25519 tokens are
+  now verified, and accepted by default.
+- **Policy administration** belongs to the operator's tenant (`--tenant-id`). An
+  `admin` of any other tenant can no longer read or change the policy set.
+- **Column masks** cover every field that ever carried the masked name. A client
+  filter on a masked column is `403`: which files matched would reveal its
+  values.
+- **Pre-signed plans** cover only storage that the namespace's warehouse
+  governs. A malformed binary literal in a filter cannot crash the server.
+- **Remote signing** reads `x-amz-copy-source` exactly as S3 does, and does not
+  sign object-lock or governance-bypass headers.
+- **One table's storage cannot overlap another's.** A location equal to, inside
+  or around another table's or view's is `400`, checked in the transaction that
+  records it. Before, a table and a namespace sharing a name shared a prefix.
+- Withdrawn signing keys stop working when the JWKS cache expires. Unreadable
+  bytes in `X-Forwarded-For` no longer hide the client address.
+- In-process, creating a nested namespace is decided by its parent's owner, as
+  over HTTP.
+- Plain HTTP is never a silent default, and generated key files are readable by
+  their owner only.
+- `parquet` 58.4.2, for RUSTSEC-2026-0595.
+- **Releases:** the publishing job runs no npm and compiles nothing, Actions are
+  pinned by commit, and nothing is released before the tests pass.
+
+### Added
+
+- **Transactions create tables.** `POST /v1/transactions/commit` accepts staged
+  tables, so several new tables appear together with their data.
+- **`App::shutdown()`** finishes changes in progress, delivers queued events,
+  flushes the audit trail and closes the catalog. The server does this on
+  `SIGTERM`.
+- **`Session`** gains `stage_table`, `commit_transaction`, `register_table` and
+  `unregister_table`.
+- `PUT /management/v1/policies` accepts `expected_sequence` and answers `409` if
+  the policy set has moved. The console uses it and keeps your draft.
+- `rustberg_request_duration_seconds`, a histogram; `rustberg_requests_total`
+  gains `route` and `status`.
+- **Helm:** `rustberg.policy`. Unknown values are refused.
+
+### Changed
+
+- **Breaking (listings):** a listing without `pageToken` returns everything, as
+  the REST spec requires, or `400` above 100,000 entries. Send `pageToken=` to
+  start paging.
+- **Breaking (API):** `unregister` answers `200` with the metadata location and
+  metadata. `renameTable` answers `204`. Naming a key in both `removals` and
+  `updates`, or reusing an `Idempotency-Key` for another request, is `422`. A
+  request that runs out of time is `504` `CommitStateUnknownException`.
+- **`Idempotency-Key`** works on every mutation, `DELETE` included, and executes
+  once across replicas.
+- **Breaking (configuration):** `api_key_enabled`, `jwt_enabled` and
+  `tls.enabled` are gone: configuring a mechanism enables it. Outside `--dev`
+  the server needs a certificate or `insecure_http = true`. `[tls]` is honoured.
+  `duration_seconds` (900–43200) and `presign_ttl_seconds` (1–604800) are checked
+  at startup.
+- **Breaking (storage):** a catalog created by an earlier version is refused.
+  Create a fresh database or file.
+- **Breaking (metrics):** removed `rustberg_auth_attempts_total`,
+  `rustberg_rate_limit_exceeded_total`, `rustberg_errors_total`,
+  `rustberg_build_timestamp_seconds` and the `operation="any"` series of
+  `rustberg_catalog_operations_total`.
+- **Breaking (container):** the image reads `/etc/rustberg/config.toml` and sets
+  no other defaults, so it starts only once you choose TLS or
+  `RUSTBERG_INSECURE_HTTP=true`. The Compose volume is `/var/lib/rustberg`.
+- **Breaking (Helm):** `replicaCount` defaults to 1; more needs configured
+  credentials. A warehouse is required. The bucket, container and GCS storage
+  values are gone.
+- **Breaking (library), building:** one `build()`, with Cedar always deciding.
+  An app with nothing configured denies everything; `with_open_access()` is the
+  opt-out. Removed `build_with_api_keys`, `with_auth_enabled`,
+  `with_rate_limiting` and `with_strict_rate_limiting`. By default only repeated
+  failed logins are limited.
+- **Breaking (library), types:** `ApiKeyStore` is `get_by_prefix`. Rate limits
+  are `Quota` and `Lockout`. `parse_predicate` and `parse_policy_predicate` are
+  `Filter` and `ColumnHistory`. `ReloadableAuthorizer::swap` returns `bool`.
+  `CatalogStore` has new listing, property and unregister signatures. Removed
+  `DenyAllAuthorizer`, `StartupDiagnostics`, `Principal::system`,
+  `PrincipalType::{Service, System}`, `AuthMethod::Internal` and unused
+  `AuthError` variants.
+- A mask on a renamed or dropped column follows the field. A row filter whose
+  column name is ambiguous selects no rows.
+- A `rest` mount whose remote does not list its `endpoints` serves no views. The
+  mount key `warehouse` selects one of the remote's.
+
+### Fixed
+
+- **Commits:** a client that disconnects no longer cuts a change short.
+  Concurrent namespace property updates all survive. Metadata files from refused
+  attempts are deleted, as are expired ones when the table asks for it.
+- **Purge and unregister** cannot miss a commit that succeeded alongside them,
+  and purge removes metadata files the log no longer names. Unregister honours
+  `rustberg.protected`.
+- **Planning:** deletion vectors that share a Puffin file stay distinct. Filters
+  follow field ids into the snapshot's schema. Out-of-range temporal values are
+  an error. `snapshots=refs` changes only the snapshot list.
+- **Credentials:** GCS vending exchanges the service-account key for a token
+  that can be downscoped. An Azure SAS cannot outlive its delegation key.
+  `s3a://` and `s3n://` tables can be pre-signed.
+- **Identity:** one unusable key no longer fails a whole JWKS. A provider outage
+  is not reported as a bad credential. IPv4-mapped peers are normalized.
+- **Policy:** listings agree with loads under tag-based policies. Impact review
+  takes labels into account. A slow policy install cannot replace a newer one.
+- **Federation:** a `rest` mount uses the remote's `prefix`, reports a missing
+  root, and loses nothing when the remote ignores `pageSize`.
+- **Server:** the 10 MB body limit applies and answers `413`. The health check
+  works over HTTPS. `/metrics` counts requests.
+- **Console:** listings load every page, and a slow answer no longer replaces a
+  newer one.
+- **Benchmarks:** `rustberg bench` and the CI gate run the same scenarios, and
+  report a `304` separately.
+- **Packaging:** image defaults no longer override a mounted configuration. Helm
+  `tls.enabled` passes the certificate and probes over HTTPS, and
+  `networkPolicy.egress.to` renders valid rules. The Compose dev server starts.
+
 ## [0.7.0] - 2026-12-07
 
 Access a data owner approves: for one table, one purpose and a fixed term.

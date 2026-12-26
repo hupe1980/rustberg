@@ -152,6 +152,7 @@ async fn a_staged_create_works_inside_a_mount() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -251,6 +252,7 @@ async fn a_read_only_mount_refuses_staging() {
             owner: TENANT.to_string(),
             warehouse: Some(legacy_warehouse),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -346,6 +348,7 @@ async fn a_mounted_table_gets_credentials_vended() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse.clone()),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -464,6 +467,7 @@ async fn a_mount_cannot_be_credentialed_for_the_servers_own_warehouse() {
             owner: TENANT.to_string(),
             warehouse: Some(rogue_warehouse.clone()),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -527,6 +531,7 @@ async fn a_catalog_that_cannot_vend_does_not_advertise_credentials() {
         .with_catalog(native)
         .with_warehouse_location(warehouse)
         .with_default_tenant_id(TENANT)
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -584,10 +589,9 @@ async fn a_mounts_owner_decides_who_can_see_it() {
             owner: "acme".to_string(),
             warehouse: Some(prod_warehouse),
         }])
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     // The owning tenant can use it.
     let (status, body) = send_as(
@@ -668,10 +672,9 @@ async fn a_policy_change_reaches_mounted_tables() {
             owner: "acme".to_string(),
             warehouse: Some(prod_warehouse),
         }])
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     send_as(
         &app,
@@ -743,6 +746,7 @@ async fn a_mounted_table_can_be_unregistered_and_registered_again() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -776,7 +780,7 @@ async fn a_mounted_table_can_be_unregistered_and_registered_again() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
 
     let (status, _) = send(
         &app,
@@ -825,6 +829,7 @@ async fn a_mounted_table_supports_conditional_loading() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -936,6 +941,7 @@ async fn a_staged_table_can_be_committed_in_a_transaction_within_a_mount() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");
@@ -1028,10 +1034,9 @@ async fn a_supplied_catalog_without_a_policy_store_has_no_policy_administration(
         .with_default_tenant_id("acme")
         .with_policies(POLICIES)
         .with_api_keys(vec![admin_key])
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     let (status, body) = send_as(
         &app,
@@ -1063,10 +1068,9 @@ async fn supplying_a_policy_store_enables_policy_administration() {
         .with_default_tenant_id("acme")
         .with_policies(POLICIES)
         .with_api_keys(vec![admin_key])
-        .build_with_api_keys()
+        .build()
         .await
-        .expect("build app")
-        .0;
+        .expect("build app");
 
     let (status, body) = send_as(
         &app,
@@ -1121,6 +1125,7 @@ async fn a_view_created_in_a_mount_defaults_into_that_mounts_warehouse() {
             owner: TENANT.to_string(),
             warehouse: Some(prod_warehouse.clone()),
         }])
+        .with_open_access()
         .build()
         .await
         .expect("build app");

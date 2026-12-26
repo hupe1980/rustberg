@@ -40,7 +40,7 @@
 
 <section class="strip" aria-label="At a glance">
   <div class="strip__inner">
-    <div class="stat"><span class="stat__n">33&thinsp;µs</span><span class="stat__l">authorization, p99</span></div>
+    <div class="stat"><span class="stat__n">55&thinsp;µs</span><span class="stat__l">authorization, p99</span></div>
     <div class="stat"><span class="stat__n">&lt;&thinsp;1&thinsp;ms</span><span class="stat__l">loadTable, p99</span></div>
     <div class="stat"><span class="stat__n">~15&thinsp;MB</span><span class="stat__l">idle memory</span></div>
     <div class="stat"><span class="stat__n">0</span><span class="stat__l">required services</span></div>
@@ -53,19 +53,17 @@
     <p class="section__lede">
       Every Iceberg catalog can tell an engine where a table's metadata lives. The
       hard part is deciding <em>who</em> may read it, <em>who</em> may write it, and
-      who gets handed a credential — across catalogs an organisation did not choose
-      to have in the same place. That is what Rustberg is.
+      who gets handed a credential. That is what Rustberg is.
     </p>
 
     <div class="pillars">
       <article class="pillar">
         <h3>Policy is the product</h3>
         <p>
-          Every operation is decided by <a href="https://www.cedarpolicy.com/" rel="noopener">Cedar</a>,
-          a formally verified policy engine that is a library rather than a service.
-          Resources form a hierarchy, so one policy covers a whole namespace subtree —
-          including tables that do not exist yet. Deny by default, including on
-          evaluation error.
+          <a href="https://www.cedarpolicy.com/" rel="noopener">Cedar</a> decides every
+          operation, in-process. Resources form a hierarchy, so one policy covers a
+          whole namespace subtree, including tables that do not exist yet. Deny by
+          default, including on evaluation error.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/authorization.md') }}">How authorization works →</a>
       </article>
@@ -73,10 +71,9 @@
       <article class="pillar">
         <h3>Federation, under one identity</h3>
         <p>
-          Mount several catalogs — your own redb or Postgres, or somebody else's
-          Iceberg REST catalog — under one endpoint, routed by top-level namespace.
-          The mount is invisible on the wire, so a cross-catalog join is ordinary SQL.
-          Capabilities are negotiated per mount and published as an intersection.
+          Mount other Iceberg REST catalogs, read-only, beside your own under one
+          endpoint and one policy, routed by top-level namespace. A cross-catalog
+          join is ordinary SQL.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/federation.md') }}">How federation works →</a>
       </article>
@@ -96,12 +93,11 @@
         <h3>Row and column policy, enforced</h3>
         <p>
           A row filter or column mask travels to the engine as the Iceberg spec's
-          <code>read-restrictions</code> — and is not merely advertised. Such a
-          table is refused a broad credential, pinned to server-side planning, and
-          handed pre-signed URLs for exactly the files the filter selected — and
-          every response says whether that is <em>architectural</em> or
-          <em>cooperative</em>. Mask by label, <code>classification=pii</code>,
-          and the mask follows the field through any rename.
+          <code>read-restrictions</code>. The table gets no broad credential: it is
+          planned server-side, with pre-signed URLs for exactly the files the filter
+          selects, and every response says whether that is <em>architectural</em> or
+          <em>cooperative</em>. Mask by label, <code>classification=pii</code>, and
+          the mask follows the field through any rename.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/authorization.md') }}#row-filters-and-column-masks">How restrictions work →</a>
       </article>
@@ -109,10 +105,8 @@
       <article class="pillar">
         <h3>An audit trail, not a log line</h3>
         <p>
-          Every decision — permit and deny alike — names the policy that made it and
-          the version of the policy set it came from. An empty rule list on a denial
-          is itself the answer: nothing forbade the request and nothing permitted it.
-          Each record carries the caller's attested purpose, against a published
+          Every decision, permit or deny, names the policy that made it, the version
+          of the policy set and the caller's attested purpose, against a published
           JSON Schema. When the sink fails, mutations fail with it.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/security.md') }}#audit">What is recorded →</a>
@@ -122,9 +116,8 @@
         <h3>A binary, or a crate</h3>
         <p>
           The same operations are reachable in-process, through the same
-          authorization guard and against the same catalog — no router, no socket,
-          no second implementation to keep honest. The equivalence is tested as
-          equivalence.
+          authorization guard and against the same catalog, with no router and no
+          socket.
         </p>
         <a class="pillar__link" href="{{ get_url(path='@/docs/library.md') }}">Use it as a library →</a>
       </article>
@@ -216,7 +209,7 @@ forbid(
     <div class="shapes">
       <article class="shape">
         <h3>Single binary</h3>
-        <p>One process, an embedded redb catalog, a local or object-store warehouse, no external services. The default, and the shape that stays effortless.</p>
+        <p>One process, an embedded redb catalog, a local or object-store warehouse, no external services. The default.</p>
 <pre><code class="language-bash">rustberg \
   --catalog-url file:///var/lib/rustberg \
   --warehouse   s3://acme/warehouse</code></pre>

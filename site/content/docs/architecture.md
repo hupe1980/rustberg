@@ -1,339 +1,117 @@
 +++
 title = "Architecture"
-description = "How a request flows through Rustberg: identity, routing, policy, the catalog, credentials, audit."
+description = "How Rustberg handles an Iceberg request: identity, Cedar policy, routing, a compare-and-swap commit in redb or Postgres, scoped storage access, audit."
 weight = 2
+
+[extra]
+seo_title = "Architecture: how the Iceberg REST catalog decides and commits a request"
 +++
-## System Overview
-
-Rustberg is a modular, layered server.
-
-```mermaid
-graph TB
-    subgraph Clients["Data Processing Clients"]
-        Spark[Apache Spark]
-        Trino[Trino/Presto]
-        Flink[Apache Flink]
-        PyIceberg[PyIceberg]
-        DuckDB[DuckDB]
-    end
-
-    subgraph Rustberg["Rustberg Catalog Server"]
-        subgraph API["API Layer"]
-            REST[REST API<br/>Iceberg REST Spec]
-            Auth[Authentication<br/>OIDC/JWT · API key]
-        end
-        
-        subgraph Core["Core Services"]
-            Catalog[Catalog Service]
-            Policy[Cedar Policy Engine]
-            Vend[Storage access<br/>vending · signing]
-            Audit[Audit Sink]
-        end
-        
-        subgraph Storage["Storage Layer"]
-            redb[(redb<br/>Metadata Store)]
-            Postgres[(PostgreSQL<br/>clustered)]
-            FileIO[FileIO Abstraction]
-        end
-    end
-
-    subgraph External["External Services"]
-        subgraph ObjectStorage["Object Storage"]
-            S3[(AWS S3)]
-            GCS[(Google GCS)]
-            ADLS[(Azure ADLS)]
-        end
-        
-        
-        subgraph Identity["Identity Provider"]
-            OIDC[OIDC / JWKS]
-        end
-    end
-
-    Clients --> REST
-    REST --> Auth
-    Auth --> Policy
-    Policy --> Catalog
-    Policy --> Vend
-    Policy --> Audit
-    Catalog --> redb
-    Catalog --> Postgres
-    Catalog --> FileIO
-    FileIO --> ObjectStorage
-    Vend --> ObjectStorage
-    Auth --> Identity
-    
-    classDef clientNode fill:#e1f5fe,stroke:#01579b
-    classDef apiNode fill:#fff3e0,stroke:#e65100
-    classDef coreNode fill:#f3e5f5,stroke:#7b1fa2
-    classDef storageNode fill:#e8f5e9,stroke:#2e7d32
-    classDef externalNode fill:#fce4ec,stroke:#c2185b
-    
-    class Spark,Trino,Flink,PyIceberg,DuckDB clientNode
-    class REST,Auth apiNode
-    class Catalog,Policy,Vend,Audit coreNode
-    class redb,Postgres,FileIO storageNode
-    class S3,GCS,ADLS,OIDC externalNode
-```
-
----
-
-## Request Flow
-
-Every request passes the security pipeline before reaching catalog logic.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Client
-    participant TLS as TLS Termination
-    participant RateLimit as Rate Limiter
-    participant Auth as Authenticator
-    participant Cedar as Policy Engine
-    participant Catalog as Catalog Service
-    participant Storage as Storage Backend
-
-    Client->>TLS: HTTPS Request
-    TLS->>RateLimit: Decrypted Request
-    
-    alt Rate Limit Exceeded
-        RateLimit-->>Client: 429 Too Many Requests
-    end
-    
-    RateLimit->>Auth: Check Credentials
-    
-    alt Invalid Token/Key
-        Auth-->>Client: 401 Unauthorized
-    end
-    
-    Auth->>Cedar: Evaluate Policy
-    Note over Cedar: Principal + Action + Resource
-    
-    alt Policy Denied
-        Cedar-->>Client: 403 Forbidden
-    end
-    
-    Cedar->>Catalog: Authorized Request
-    Catalog->>Storage: Read/Write Data
-    Storage-->>Catalog: Data/Acknowledgment
-    Catalog-->>Client: Response
-```
-
----
-
-## Authentication Flow
-
-### JWT/OIDC Authentication
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Client
-    participant Rustberg
-    participant OIDC as OIDC Provider
-
-    Note over Client: User logs in via OIDC
-    Client->>OIDC: Authentication Request
-    OIDC-->>Client: ID Token + Access Token
-    
-    Client->>Rustberg: API Request + Bearer Token
-    Rustberg->>Rustberg: Validate Token Signature
-    Rustberg->>Rustberg: Check Token Expiration
-    Rustberg->>Rustberg: Extract Claims (sub, groups)
-    Rustberg->>Rustberg: Map to Principal
-    Rustberg-->>Client: Authorized Response
-```
-
-### API Key Authentication
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Operator
-    participant Rustberg
-    participant Client
-
-    Operator->>Operator: rustberg generate-key (secret shown once)
-    Operator->>Rustberg: [[server.auth.api_keys]] entry + secret in env, restart
-    Note over Rustberg: Hash at startup, keep no plaintext
-    Client->>Rustberg: Request + Authorization: Bearer rb_…
-    Rustberg->>Rustberg: Look up by prefix, verify hash (constant-time)
-    Rustberg-->>Client: Response, as ApiKey::"<name>"
-```
-
----
-
-## Authorization Model
-
-### Cedar Policy Evaluation
-
-```mermaid
-flowchart TD
-    Request[Incoming Request] --> Extract[Extract Context]
-    Extract --> Principal[Build Principal<br/>User/Role/Groups]
-    Extract --> Action[Map Action<br/>read/write/manage]
-    Extract --> Resource[Build Resource<br/>Namespace/Table]
-    
-    Principal --> Evaluate{Cedar<br/>Evaluate}
-    Action --> Evaluate
-    Resource --> Evaluate
-    
-    Evaluate -->|permit| Allow[✓ Allow Request]
-    Evaluate -->|forbid| Deny[✗ Deny Request]
-    Evaluate -->|no decision| Default[Default Deny]
-    
-    Default --> Deny
-    
-    style Allow fill:#c8e6c9,stroke:#2e7d32
-    style Deny fill:#ffcdd2,stroke:#c62828
-```
-
-### Policy Structure
+Rustberg is one process: an Iceberg REST API over a small registry, with every
+operation decided by Cedar first. The registry holds one metadata *pointer* per
+table. Metadata, manifests and data files live in your warehouse, and engines
+read them there directly.
 
 ```mermaid
 graph LR
-    subgraph Policy["Cedar Policy Set"]
-        P1[Admin Policy<br/>permit all]
-        P2[Reader Policy<br/>permit read]
-        P3[Writer Policy<br/>permit write]
-        P4[Deny Policy<br/>forbid sensitive]
+    Engine[Spark · Trino · DuckDB<br/>PyIceberg · Flink] -->|REST| Auth
+    subgraph Rustberg
+        Auth[Identity<br/>OIDC · API key] --> Policy[Cedar policy]
+        Policy --> Route[Router<br/>by top-level namespace]
+        Policy --> Access[Storage access<br/>vending · signing · planning]
+        Policy --> Audit[Audit trail]
     end
-    
-    subgraph Evaluation["Evaluation Order"]
-        E1[1. Check forbid] --> E2[2. Check permit]
-        E2 --> E3[3. Default deny]
-    end
-    
-    P1 --> Evaluation
-    P2 --> Evaluation
-    P3 --> Evaluation
-    P4 --> Evaluation
+    Route --> Own[(redb or Postgres)]
+    Route --> Mount[(Mounted catalogs)]
+    Access --> Warehouse[(Warehouse<br/>S3 · GCS · ADLS · files)]
+    Engine -->|reads data files| Warehouse
 ```
 
 ---
 
-## Storage Architecture
+## A request, step by step
 
-### Catalog backends
+1. **TLS** ends here, or at a proxy you name with `insecure_http`.
+2. **Rate limit** by client address. Too many: `429`.
+3. **Identity.** A JWT or an API key becomes a principal with a tenant and roles.
+   Not valid: `401`.
+4. **Policy.** Cedar decides principal, action and resource; the namespace's
+   recorded owner says which tenant the resource belongs to. Refused: `403` if
+   the caller may see the resource, `404` if not
+   ([why](@/docs/authorization.md#visibility-and-error-codes)).
+5. **Routing.** The top-level namespace selects the catalog underneath, or a
+   [mount](@/docs/federation.md).
+6. **The operation**, and storage access if the client asked for it. A row filter
+   or column mask replaces credentials with a server-side plan.
+7. **Audit.** The decision is recorded with the rule that made it. A mutation that
+   cannot be recorded is refused.
 
-The catalog is a *registry*: one metadata-file pointer per table. Everything an
-engine reads lives in the warehouse and is fetched directly.
+An in-process [`Session`](@/docs/library.md) enters at step 4.
 
-```mermaid
-graph TB
-    subgraph Rustberg["Rustberg"]
-        API[REST API]
-        Registry[Catalog registry]
-    end
+---
 
-    subgraph Backends["Registry backends — pick one"]
-        Redb[(redb<br/>one local file<br/>one process)]
-        Postgres[(PostgreSQL<br/>shared<br/>many replicas)]
-    end
+## How a commit works
 
-    subgraph Warehouse["Warehouse — object storage"]
-        Meta[metadata JSON]
-        Manifests[manifests]
-        Data[data files]
-    end
-
-    API --> Registry
-    Registry --> Redb
-    Registry --> Postgres
-    Registry -->|writes pointer targets| Meta
-    Engine[Query engine] -->|loadTable| API
-    Engine -->|reads directly| Manifests
-    Engine -->|reads directly| Data
-```
-
-Both backends implement the same commit protocol:
+Both backends implement one protocol:
 
 1. Read the current pointer and metadata; check the request's requirements.
-2. Write a **new** metadata file with the updates under a fresh name; never
-   overwrite the old one.
-3. Swap the pointer, conditional on it still holding the value read in step 1.
+2. Write a **new** metadata file under a fresh name. Existing files are never
+   overwritten.
+3. Swap the pointer, on condition that it still holds the value read in step 1.
 
-Step 3 is a compare-and-swap (redb: serializable write transaction; Postgres:
-conditional `UPDATE` in a SQL transaction), so lost updates are impossible. A
-swap that matches nothing means another writer won; the commit retries with
-backoff.
+Step 3 is a compare-and-swap: a write transaction in redb, a conditional `UPDATE`
+in Postgres. Lost updates are therefore impossible. A commit that loses the race
+re-reads and tries again with backoff. The client sees `409` only when its
+requirements no longer hold or the retries run out, and should then retry with
+backoff itself.
 
----
-
-## High Availability
-
-### Replicated deployment
-
-```mermaid
-graph TB
-    LB[Load Balancer] --> R1[Rustberg pod]
-    LB --> R2[Rustberg pod]
-    LB --> R3[Rustberg pod]
-    R1 --> PG[(Postgres catalog)]
-    R2 --> PG
-    R3 --> PG
-    R1 -.-> WH[(Warehouse: S3 / GCS / ADLS)]
-    R2 -.-> WH
-    R3 -.-> WH
-```
-
-Pods are stateless and equal; Postgres holds the catalog and policy revisions.
-The embedded redb catalog runs exactly one pod.
+| Operation | Atomic |
+|---|---|
+| Commit to one table or view | Yes |
+| Commit to several tables, new ones included | Yes: every pointer moves in one backend transaction, or none does |
+| Rename | Yes |
+| Rename or transaction across two mounts | Refused with `501`; two catalogs share no transaction |
 
 ---
 
-## Performance Characteristics
+## State
 
-Measured figures — authorization overhead, `loadTable`, cold start, memory — and
-how they are gated in CI are on [Performance](@/docs/benchmarks.md).
+| What | Where | After a restart |
+|---|---|---|
+| Namespaces, tables, views, policy revisions, labels, grants | The catalog (redb or Postgres) | Kept |
+| Table and view metadata | The warehouse | Kept |
+| Idempotency receipts | Postgres, or memory with redb | Kept with Postgres |
+| API keys | Configuration, hashed in memory | Read again |
 
----
-
-## Component Dependencies
-
-```mermaid
-graph LR
-    subgraph Core["Core Dependencies"]
-        Axum[axum<br/>HTTP Framework]
-        Tower[tower<br/>Middleware]
-        Tokio[tokio<br/>Async Runtime]
-    end
-    
-    subgraph Security["Security"]
-        Rustls[rustls<br/>TLS]
-        Sha2[sha2<br/>API key hashing]
-        Cedar[cedar-policy<br/>Authorization]
-    end
-    
-    subgraph Storage["Storage"]
-        redb[redb<br/>Embedded catalog]
-        sqlx[sqlx<br/>Postgres catalog]
-        Opendal[iceberg-storage-opendal<br/>S3/GCS/ADLS]
-    end
-    
-    subgraph Format["Data Format"]
-        Iceberg[iceberg-rust<br/>Table Format]
-        Arrow[arrow<br/>Columnar Data]
-    end
-    
-    Axum --> Tower
-    Tower --> Tokio
-    Axum --> Rustls
-    Iceberg --> Arrow
-```
+API keys are configuration, so there is no key store to protect. Revoking one
+takes a restart; for revocation at runtime use OIDC, where your identity provider
+owns token lifetime.
 
 ---
 
-## Design Decisions
+## Topology
+
+The catalog backend decides it.
+
+**Postgres: any number of replicas.** Pods are stateless and equal, with no
+leader. Two replicas that commit to one table at once both succeed, one after a
+retry.
+
+**redb: exactly one process.** It locks its file, so a second process fails to
+start with *Database already open* instead of corrupting anything. On Kubernetes
+that means `replicas: 1` and `strategy: Recreate`; a rolling update would start
+the new pod while the old one holds the lock. Reads cannot be scaled out either.
+
+See [catalog and warehouse](@/docs/storage.md) for choosing one.
+
+---
+
+## Design decisions
 
 ### Why two catalog backends?
 
-- **redb** (embedded): ACID, multi-key, single-file, no C dependencies, so the
-  binary cross-compiles statically to musl. No database to run; a commit is a
-  local transaction.
-- **Postgres** (clustered): redb's exclusive file lock limits it to one process.
-  Postgres lets replicas share one registry without leader election or a
-  consensus protocol.
+redb makes a useful deployment one binary and one file: no database to run, and a
+commit is a local transaction. Its lock limits it to one process. Postgres is for
+several replicas, without leader election or a consensus protocol.
 
 ### Why a `CatalogStore` trait instead of `iceberg::Catalog`?
 
@@ -359,133 +137,15 @@ the registry is written here.
 Lakekeeper, the closest comparable project, defines its own catalog trait for the
 same reasons.
 
-A federated `rest` mount is a read-only `CatalogStore` whose view support is
-negotiated from the remote; see [Federation](@/docs/federation.md).
-
 ### Why Cedar?
 
-1. **Expressiveness**: Supports complex ABAC policies
-2. **Performance**: Microsecond-level evaluation
-3. **Safety**: Formal verification available
-4. **Auditability**: Policies are human-readable
+It is a library, not a service, so a decision takes microseconds and cannot be
+unreachable. Policies are checked against a schema before they load, and the
+engine reports which rule decided, which is what the audit trail records.
 
-## Known Limitations
+---
 
-### Concurrency & Atomicity
+## Next steps
 
-| Operation | Status | Notes |
-|-----------|--------|-------|
-| Table Commit | ✅ CAS with version numbers | Returns 409 Conflict on concurrent modification |
-| Table Rename | Atomic | One write transaction inserts the destination and removes the source |
-| Multi-table Transaction | Atomic | All pointers swap in one write transaction, each version re-verified inside it |
-
-**Optimistic concurrency control:** every commit swaps the metadata pointer
-conditionally on the value it read.
-
-- A lost swap is retried internally with jittered backoff.
-- A commit whose *requirements* no longer hold returns `409 Conflict` without
-  retry.
-- Same behaviour on redb and Postgres — see
-  [deployment topology](#concurrency-and-deployment-topology).
-
-**Multi-table atomicity:** `commit_tables_atomic` is all-or-nothing across tables
-— one redb write transaction, or one SQL transaction with a conditional `UPDATE`
-per table. If any pointer moved, the whole transaction rolls back and retries; no
-client sees a half-applied transaction.
-
-### Persistence
-
-| Component | Where it lives | Survives a restart? |
-|-----------|----------------|---------------------|
-| Namespaces | Catalog registry (redb or Postgres) | Yes |
-| Tables | Catalog registry + metadata files | Yes |
-| Views | Catalog registry + metadata files | Yes |
-| Idempotency receipts | Postgres, when the catalog is Postgres; otherwise in memory | With Postgres |
-| API keys | Configuration, hashed in memory | **No** — reloaded from config or the environment on every start |
-
-All *catalog metadata* persists.
-
-- **API keys are configuration, not state**: read from a config file or
-  mounted secret and hashed at startup; no key store to encrypt, back up, or
-  protect. Rotation is a config change; revocation needs a restart. For runtime
-  revocation use OIDC, where the identity provider owns token lifetime.
-- **Idempotency receipts follow the catalog**: on Postgres, a retry on another
-  replica is replayed, not executed twice; redb has only one process.
-
-### Concurrency and deployment topology
-
-Topology follows from the catalog backend.
-
-#### Postgres: many replicas
-
-Replicas are ordinary stateless pods: any number, rolling updates, autoscaling.
-There is no leader; correctness comes from the conditional `UPDATE` in step 3 of
-the commit protocol. Two replicas committing to one table concurrently both
-succeed, one after retrying.
-
-#### redb: exactly one process
-
-redb locks the catalog file exclusively. A second process fails to open it rather
-than contending or corrupting:
-
-```text
-Failed to open redb catalog: Database already open. Cannot acquire lock.
-```
-
-So: `replicas: 1` with `strategy: Recreate`. A rolling update starts the new pod
-before the old one exits, and the new pod cannot open the file.
-
-```
-        ┌─────────────┐            ┌─────────────┐
-        │  Rustberg   │            │  Rustberg   │  ✗ cannot start
-        │ (replicas:1)│            │             │
-        └──────┬──────┘            └──────┬──────┘
-               │                          │
-          ┌────▼──────────────────────────▼────┐
-          │        catalog.redb (locked)       │
-          └────────────────────────────────────┘
-```
-
-For more than one replica, use Postgres.
-
-#### Concurrent commits
-
-Within the process, a redb serializable-snapshot transaction reads and swaps
-the registry entry, so a concurrent commit to the same table aborts instead of
-overwriting:
-
-- Two requests read version 5 and each build new metadata.
-- The first commits; the entry becomes version 6.
-- The second loses the swap, re-reads version 6 and re-applies its changes. It
-  gets `409 Conflict` only if its requirements no longer hold, or retries run out.
-
-Clients retry `409` with exponential backoff (standard Iceberg contract).
-
-#### Scaling reads
-
-Not on redb: the lock is on the *file*, so a second process cannot open it
-read-only either. Scale out with Postgres.
-
-## Security Layers
-
-```mermaid
-graph TB
-    subgraph Layers["Defense in Depth"]
-        L1[Network Security<br/>TLS 1.2/1.3]
-        L2[Authentication<br/>OIDC/JWT, API keys]
-        L3[Authorization<br/>Cedar ABAC]
-        L4[Audit logging<br/>Structured events]
-        L5[Audit<br/>Structured Logging]
-    end
-    
-    L1 --> L2
-    L2 --> L3
-    L3 --> L4
-    L4 --> L5
-    
-    style L1 fill:#e3f2fd,stroke:#1565c0
-    style L2 fill:#e8f5e9,stroke:#2e7d32
-    style L3 fill:#fff3e0,stroke:#ef6c00
-    style L4 fill:#fce4ec,stroke:#c2185b
-    style L5 fill:#f3e5f5,stroke:#7b1fa2
-```
+- [Security](@/docs/security.md): what is enforced, and where enforcement stops
+- [Performance](@/docs/benchmarks.md): measured figures

@@ -1,7 +1,10 @@
 +++
 title = "Security"
-description = "Rustberg's threat model, what it enforces, where enforcement stops, the audit record and its JSON Schema, and what a deployment must guarantee itself."
+description = "What Rustberg enforces and where enforcement stops: credential vending, remote signing, storage boundaries, rate limits and the audit record."
 weight = 5
+
+[extra]
+seo_title = "Security: threat model, enforcement and audit of an Iceberg catalog"
 +++
 ## Security Model
 
@@ -34,9 +37,7 @@ TLS 1.2/1.3 ──► Rate Limiting ──► Authentication ──► Authoriza
 | Threat | Reason |
 |--------|--------|
 | Physical access | Rely on infrastructure security |
-| Supply chain attacks | Use audited dependencies |
-| Side-channel attacks | Not applicable (no shared state) |
-| Quantum attacks | TLS is the only cryptography on the data path; use a PQ-capable terminator |
+| A compromised dependency | `cargo deny` gates known advisories; nothing detects an unknown one |
 
 ---
 
@@ -235,9 +236,11 @@ warehouse bound:
 3. It loads its table with `vended-credentials` and receives a credential for
    the other namespace's data.
 
-Names are unique per namespace and namespaces nest by segment, so these prefixes
-are disjoint by construction, with no lookup. A resource lays out its files
-freely *under* its prefix.
+A name alone does not keep two prefixes apart: a table `web` and a namespace
+`web` beside it share one, and a renamed table keeps its files under the old
+name. So the catalog also records who holds which location, and refuses one that
+equals, contains or sits inside another's in the transaction that would record
+it. A resource lays out its files freely *under* its own prefix.
 
 `storage.location_scope = "warehouse"` widens the bound back and reopens the
 sequence above — see
@@ -304,8 +307,8 @@ locations not in the path:
 
 **The operation is allowlisted:** object access, multipart upload,
 `DeleteObjects`, `ListObjectsV2`. Sub-resources that change who may reach an
-object (e.g. `PUT …/f.parquet?acl`) and the headers `x-amz-acl` and
-`x-amz-grant-*` are refused.
+object (e.g. `PUT …/f.parquet?acl`) and the headers `x-amz-acl`,
+`x-amz-grant-*` and `x-amz-object-lock-*` are refused.
 
 **The signature covers the URI that was checked.** URL parsers resolve `.`/`..`
 and treat `\` as a separator while S3 takes keys literally, so the endpoint
@@ -341,8 +344,8 @@ not refused: the scan plan returns pre-signed URLs for exactly the selected file
 
 - Vended credentials are short-lived (`duration_seconds`, default one hour) and
   scoped to the request that minted them.
-- They are **never** stored in the 24-hour idempotency cache; a replayed create
-  must request credentials again.
+- They are **never** stored in an idempotency receipt; a replayed create vends
+  fresh ones, under the caller's present rights.
 - With no provider configured, the credentials endpoint answers `501` — correct
   for the common deployment where engines carry their own credentials.
 
@@ -496,9 +499,8 @@ See [encryption](@/docs/encryption.md).
 
 | Protection | Implementation |
 |------------|----------------|
-| Zeroize | Secrets cleared on drop |
-| Redacted Debug | Custom Debug traits redact sensitive fields |
-| No Clone | Controlled copies |
+| Hashing | An API key's plaintext is wiped once it is hashed at startup |
+| Redacted `Debug` | Secrets do not reach a log line |
 
 Structs with custom Debug implementations that redact secrets:
 - `ApiKey` — redacts `key_hash`

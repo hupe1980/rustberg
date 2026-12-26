@@ -19,7 +19,7 @@ use super::authn::Authenticator;
 use super::authz::RequestContext;
 use super::error::AuthError;
 use super::principal::Principal;
-use super::rate_limit::{RateLimitConfig, RateLimitInfo, RateLimiter};
+use super::rate_limit::{RateLimitConfig, RateLimiter};
 use crate::remote_ip::{RemoteIp, X_FORWARDED_FOR, X_REAL_IP};
 
 // ============================================================================
@@ -52,7 +52,7 @@ impl AuthState {
     pub fn new(authenticator: Arc<dyn Authenticator>) -> Self {
         Self {
             authenticator,
-            rate_limiter: Arc::new(RateLimiter::new(RateLimitConfig::disabled())),
+            rate_limiter: Arc::new(RateLimiter::new(RateLimitConfig::unlimited())),
             remote_ip: RemoteIp::direct(),
             auditor: Arc::new(Auditor::disabled()),
         }
@@ -133,23 +133,41 @@ pub async fn auth_middleware(
         .get::<ClientRequestId>()
         .map(|id| id.0.clone());
 
-    // Check rate limit before authentication
-    if let Some(ip) = client_ip
-        && let Err(exceeded) = auth_state.rate_limiter.check_ip_limit(&ip)
-    {
-        auth_state.auditor.record_lossy(
-            &AuditEvent::rate_limit("ip")
-                .with_client_ip(ip)
-                .with_optional_request_id(request_id.as_deref())
-                .with_optional_client_request_id(client_request_id.as_deref()),
-        );
-        return exceeded.into_response();
-    }
+    // Before authentication, which is the expensive part. What is left of the
+    // allowance is reported on the response, so it is kept rather than asked
+    // for twice.
+    let checked = client_ip.map_or(Ok(None), |ip| auth_state.rate_limiter.check_ip_limit(&ip));
+    let allowance = match checked {
+        Ok(allowance) => allowance,
+        Err(exceeded) => {
+            auth_state.auditor.record_lossy(
+                &AuditEvent::rate_limit("ip")
+                    .with_optional_client_ip(client_ip)
+                    .with_optional_request_id(request_id.as_deref())
+                    .with_optional_client_request_id(client_request_id.as_deref()),
+            );
+            return exceeded.into_response();
+        }
+    };
 
     // Extract headers for authentication
     let headers = request.headers().clone();
 
-    match auth_state.authenticator.authenticate(&headers).await {
+    // A step answers `Unauthenticated` for a credential that is not its kind. If
+    // every step did, one was still presented and refused, so it is counted and
+    // recorded as such.
+    let authenticated = match auth_state.authenticator.authenticate(&headers).await {
+        Err(AuthError::Unauthenticated)
+            if headers.contains_key(axum::http::header::AUTHORIZATION) =>
+        {
+            Err(AuthError::InvalidCredentials(
+                "no configured mechanism accepts this kind of credential".into(),
+            ))
+        }
+        result => result,
+    };
+
+    match authenticated {
         Ok(principal) => {
             // Record successful auth (clears failure counter)
             if let Some(ip) = client_ip {
@@ -166,7 +184,6 @@ pub async fn auth_middleware(
                 super::principal::AuthMethod::Bearer => "jwt",
                 super::principal::AuthMethod::None => "anonymous",
                 super::principal::AuthMethod::External => "host",
-                _ => "other",
             };
 
             if principal.is_expired() {
@@ -204,7 +221,7 @@ pub async fn auth_middleware(
                         .with_optional_request_id(request_id.as_deref())
                         .with_optional_client_request_id(client_request_id.as_deref()),
                 );
-                return add_rate_limit_headers(exceeded.into_response(), None);
+                return exceeded.into_response();
             }
 
             // Insert the principal and the request facts policies may read.
@@ -236,13 +253,8 @@ pub async fn auth_middleware(
             // Continue to the next handler
             let mut response = next.run(request).await;
 
-            // Add rate limit headers to successful response.
-            // SECURITY: Use peek_ip_limit (read-only) instead of check_ip_limit
-            // to avoid consuming a second token from the bucket per request.
-            if let Some(ip) = client_ip
-                && let Some(info) = auth_state.rate_limiter.peek_ip_limit(&ip)
-            {
-                response = add_rate_limit_headers(response, Some(info));
+            if let Some(info) = allowance {
+                response.headers_mut().extend(info.headers());
             }
 
             response
@@ -297,14 +309,14 @@ fn extract_client_ip(request: &Request<Body>, resolver: &RemoteIp) -> Option<IpA
     // Skipped entirely when no proxy is trusted: the headers cannot change the
     // answer, and cloning them per request to prove that would be waste.
     if !resolver.trusts_any_proxy() {
-        return resolver.resolve(peer, &[], None);
+        return resolver.resolve::<&str>(peer, &[], None);
     }
 
-    let forwarded: Vec<&str> = request
+    let forwarded: Vec<&[u8]> = request
         .headers()
         .get_all(X_FORWARDED_FOR)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .map(|value| value.as_bytes())
         .collect();
     let real_ip = request
         .headers()
@@ -398,16 +410,6 @@ pub fn is_usable_request_id(id: &str) -> bool {
 
 fn sanitize_request_id(id: &str) -> Option<String> {
     is_usable_request_id(id).then(|| id.trim().to_string())
-}
-
-/// Adds rate limit headers to a response.
-fn add_rate_limit_headers(mut response: Response, info: Option<RateLimitInfo>) -> Response {
-    if let Some(info) = info {
-        for (name, value) in info.headers() {
-            response.headers_mut().insert(name, value);
-        }
-    }
-    response
 }
 
 // ============================================================================
@@ -728,5 +730,24 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A client that puts non-text bytes in its own `X-Forwarded-For` does not
+    /// erase the hop the proxy appended to the same line.
+    #[test]
+    fn a_client_cannot_hide_its_address_behind_unreadable_bytes() {
+        let resolver = RemoteIp::behind(["10.0.0.0/8"]).unwrap();
+        let mut request = Request::builder().body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 7], 443))));
+        request.headers_mut().insert(
+            X_FORWARDED_FOR,
+            axum::http::HeaderValue::from_bytes(b"\xff, 203.0.113.9").unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip(&request, &resolver),
+            Some("203.0.113.9".parse().unwrap())
+        );
     }
 }

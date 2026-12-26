@@ -469,7 +469,11 @@ pub async fn listing_returns_direct_children_only(catalog: &dyn CatalogStore) {
         .await
         .expect("listing succeeds");
 
-    let names: Vec<String> = page.entries.iter().map(|e| e.item.join(".")).collect();
+    let names: Vec<String> = page
+        .entries
+        .iter()
+        .map(|e| e.item.name().join("."))
+        .collect();
 
     assert_eq!(
         names,
@@ -944,7 +948,7 @@ pub async fn a_failed_multi_table_commit_applies_to_neither(catalog: &dyn Catalo
 
     let result = catalog
         .commit_tables_atomic(vec![
-            (
+            rustberg::catalog::TableCommit::new(
                 first.clone(),
                 vec![],
                 vec![TableUpdate::SetProperties {
@@ -952,7 +956,7 @@ pub async fn a_failed_multi_table_commit_applies_to_neither(catalog: &dyn Catalo
                 }],
             ),
             // This one cannot succeed: the UUID is deliberately not its own.
-            (
+            rustberg::catalog::TableCommit::new(
                 second.clone(),
                 vec![TableRequirement::UuidMatch {
                     uuid: uuid::Uuid::nil(),
@@ -1256,8 +1260,8 @@ pub async fn a_lost_commit_leaves_no_metadata_file(catalog: &dyn CatalogStore, w
 
     let result = catalog
         .commit_tables_atomic(vec![
-            (table.clone(), vec![], vec![update()]),
-            (table.clone(), vec![], vec![update()]),
+            rustberg::catalog::TableCommit::new(table.clone(), vec![], vec![update()]),
+            rustberg::catalog::TableCommit::new(table.clone(), vec![], vec![update()]),
         ])
         .await;
 
@@ -1393,6 +1397,389 @@ pub async fn governance_follows_the_table_and_not_its_name(catalog: &dyn Catalog
     );
 }
 
+/// Every file under a local location, for asserting what was left behind.
+fn files_under(location: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![std::path::PathBuf::from(rustberg::location::path_from_url(
+        location,
+    ))];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                pending.push(entry.path());
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+fn set(key: &str, value: &str) -> iceberg::TableUpdate {
+    iceberg::TableUpdate::SetProperties {
+        updates: HashMap::from([(key.to_string(), value.to_string())]),
+    }
+}
+
+async fn given_history(catalog: &dyn CatalogStore, ns: &[&str], clean: &str) -> TableIdent {
+    let ns = given_namespace(catalog, ns).await;
+    let table = given_table(catalog, &ns, "events").await;
+    let keep = [
+        set("write.metadata.previous-versions-max", "2"),
+        set("write.metadata.delete-after-commit.enabled", clean),
+    ];
+    catalog
+        .commit_table(&table, vec![], keep.to_vec())
+        .await
+        .expect("setup commit");
+    for round in 0..8 {
+        catalog
+            .commit_table(&table, vec![], vec![set("round", &round.to_string())])
+            .await
+            .expect("commit succeeds");
+    }
+    table
+}
+
+/// A table that asks for clean-up keeps only the metadata files its log names.
+pub async fn a_commit_deletes_expired_metadata_when_asked(
+    catalog: &dyn CatalogStore,
+    warehouse: &str,
+) {
+    let table = given_history(catalog, &["expiring"], "true").await;
+    // Deletion follows the commit; closing waits for it.
+    catalog.close().await;
+    assert_kind(
+        catalog.load_table(&table).await,
+        ErrorKind::Unexpected,
+        "a closed catalog",
+    );
+    assert_eq!(
+        files_under(&format!("{warehouse}/expiring/events")).len(),
+        3,
+        "the current metadata file and the two its log keeps"
+    );
+}
+
+/// A log is whatever its author wrote. An entry naming another table's file is
+/// forgotten when it expires, not deleted.
+pub async fn an_expired_entry_outside_the_table_is_not_deleted(
+    catalog: &dyn CatalogStore,
+    warehouse: &str,
+) {
+    let ns = given_namespace(catalog, &["foreign_log"]).await;
+    let victim = given_table(catalog, &ns, "victim").await;
+    let victim = catalog.load_table(&victim).await.expect("load victim");
+    let victims_file = victim.metadata_location().unwrap().to_string();
+
+    let io = victim.file_io();
+    let bytes = io.new_input(&victims_file).unwrap().read().await.unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let home = format!("{warehouse}/foreign_log/mine");
+    document["location"] = home.clone().into();
+    document["table-uuid"] = uuid::Uuid::new_v4().to_string().into();
+    document["metadata-log"] = serde_json::json!([{
+        "timestamp-ms": document["last-updated-ms"],
+        "metadata-file": victims_file,
+    }]);
+    document["properties"] = serde_json::json!({
+        "write.metadata.previous-versions-max": "1",
+        "write.metadata.delete-after-commit.enabled": "true",
+    });
+    let adopted = format!("{home}/metadata/v1.metadata.json");
+    io.new_output(&adopted)
+        .unwrap()
+        .write(serde_json::to_vec(&document).unwrap().into())
+        .await
+        .unwrap();
+    let mine = TableIdent::new(ns, "mine".to_string());
+    catalog
+        .register_table(&mine, adopted)
+        .await
+        .expect("register");
+
+    for round in 0..3 {
+        catalog
+            .commit_table(&mine, vec![], vec![set("round", &round.to_string())])
+            .await
+            .expect("the commit succeeds");
+    }
+    catalog.close().await;
+    assert_eq!(files_under(&home).len(), 2, "its own files did expire");
+    assert!(std::path::PathBuf::from(rustberg::location::path_from_url(&victims_file)).exists());
+}
+
+/// Writers racing over a table that cleans up never delete a file the table
+/// still names: clean-up belongs to the commit that landed.
+pub async fn racing_commits_leave_every_named_metadata_file(
+    catalog: &dyn CatalogStore,
+    _warehouse: &str,
+) {
+    let table = given_history(catalog, &["racing"], "true").await;
+    let commits = (0..12).map(|round| {
+        let table = table.clone();
+        async move {
+            catalog
+                .commit_table(&table, vec![], vec![set("racer", &round.to_string())])
+                .await
+        }
+    });
+    futures::future::join_all(commits).await;
+    let loaded = catalog.load_table(&table).await.expect("still loads");
+    catalog.close().await;
+    for file in loaded
+        .metadata()
+        .metadata_log()
+        .iter()
+        .map(|entry| entry.metadata_file.as_str())
+        .chain(loaded.metadata_location())
+    {
+        assert!(
+            std::path::PathBuf::from(rustberg::location::path_from_url(file)).exists(),
+            "{file}"
+        );
+    }
+}
+
+/// Without clean-up the log is trimmed and the files stay, so a purge has to
+/// follow the chain of logs to find them.
+pub async fn a_purge_removes_metadata_the_log_no_longer_names(
+    catalog: &dyn CatalogStore,
+    warehouse: &str,
+) {
+    let table = given_history(catalog, &["trimmed"], "false").await;
+    let dir = format!("{warehouse}/trimmed/events");
+    assert_eq!(files_under(&dir).len(), 10);
+
+    catalog.purge_table(&table).await.expect("purge succeeds");
+    assert_eq!(files_under(&dir), Vec::<std::path::PathBuf>::new());
+}
+
+/// What `unregister` hands over is the table's last state. A commit that
+/// succeeded is in it, or a migration would leave that commit behind.
+pub async fn an_unregistered_table_includes_every_commit_that_succeeded(
+    catalog: &dyn CatalogStore,
+) {
+    let ns = given_namespace(catalog, &["handover"]).await;
+    let table = given_table(catalog, &ns, "events").await;
+
+    let writing = async {
+        let mut landed = 0;
+        for round in 1.. {
+            match catalog
+                .commit_table(&table, vec![], vec![set("round", &round.to_string())])
+                .await
+            {
+                Ok(_) => landed = round,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::TableNotFound, "{e}");
+                    break;
+                }
+            }
+        }
+        landed
+    };
+    let releasing = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // This writer never pauses, so it can win every race for a while. That is
+        // answered as a conflict, and asking again is what a client does.
+        loop {
+            match catalog.unregister_table(&table).await {
+                Err(e) if e.kind() == ErrorKind::CatalogCommitConflicts => {}
+                outcome => break outcome.expect("released"),
+            }
+        }
+    };
+    let (landed, released) = tokio::join!(writing, releasing);
+
+    assert!(landed > 0, "the writer has to have been writing");
+    assert_eq!(
+        released.metadata().properties().get("round"),
+        Some(&landed.to_string())
+    );
+}
+
+/// A purge that cannot tell whether data files may go is refused while there is
+/// still a table to correct.
+pub async fn an_unreadable_gc_setting_refuses_the_purge_and_keeps_the_table(
+    catalog: &dyn CatalogStore,
+) {
+    let ns = given_namespace(catalog, &["gc_unclear"]).await;
+    let table = given_table(catalog, &ns, "events").await;
+    catalog
+        .commit_table(&table, vec![], vec![set("gc.enabled", "maybe")])
+        .await
+        .expect("commit succeeds");
+
+    assert!(catalog.purge_table(&table).await.is_err());
+    assert!(catalog.table_exists(&table).await.expect("exists succeeds"));
+}
+
+/// One transaction creates several staged tables, and leaves neither staged
+/// metadata nor a half-applied result.
+pub async fn one_transaction_creates_several_tables(catalog: &dyn CatalogStore, warehouse: &str) {
+    use rustberg::catalog::TableCommit;
+
+    let ns = given_namespace(catalog, &["several"]).await;
+    let mut commits = Vec::new();
+    for name in ["orders", "lines"] {
+        let creation = TableCreation::builder()
+            .name(name.to_string())
+            .schema(simple_schema())
+            .build();
+        catalog
+            .stage_create_table(&ns, creation)
+            .await
+            .expect("staging succeeds");
+        let table = TableIdent::new(ns.clone(), name.to_string());
+        commits.push(TableCommit::create(table, vec![set("by", "tx")]));
+    }
+
+    // One entry that cannot hold: nothing may exist afterwards, and no file but
+    // the two staged ones.
+    let mut doomed = commits.clone();
+    doomed.push(TableCommit::new(
+        TableIdent::new(ns.clone(), "absent".to_string()),
+        vec![],
+        vec![set("by", "tx")],
+    ));
+    assert_kind(
+        catalog.commit_tables_atomic(doomed).await,
+        ErrorKind::TableNotFound,
+        "a transaction naming a missing table",
+    );
+    assert_eq!(files_under(&format!("{warehouse}/several")).len(), 2);
+
+    let created = catalog
+        .commit_tables_atomic(commits)
+        .await
+        .expect("the transaction lands");
+    assert_eq!(created.len(), 2);
+    catalog.close().await;
+    assert_eq!(
+        files_under(&format!("{warehouse}/several")).len(),
+        2,
+        "each table's one metadata file; the staged documents are gone"
+    );
+}
+
+/// A rename leaves files where they are, so the old name's default location is
+/// still in use. A table created there would be credentialed for the other's
+/// files.
+pub async fn a_reused_name_does_not_reuse_storage_still_in_use(catalog: &dyn CatalogStore) {
+    let ns = given_namespace(catalog, &["reused"]).await;
+    let first = given_table(catalog, &ns, "events").await;
+    let archived = TableIdent::new(ns.clone(), "archive".to_string());
+    catalog
+        .rename_table(&first, &archived)
+        .await
+        .expect("rename succeeds");
+    let old_location = |table: &iceberg::table::Table| table.metadata().location().to_string();
+    let kept = old_location(&catalog.load_table(&archived).await.expect("loads"));
+
+    let second = given_table(catalog, &ns, "events").await;
+    let fresh = old_location(&catalog.load_table(&second).await.expect("loads"));
+    assert!(!rustberg::location::is_within(&kept, &fresh), "{fresh}");
+    assert!(!rustberg::location::is_within(&fresh, &kept), "{fresh}");
+
+    // Nor may it be moved there afterwards.
+    let update = iceberg::TableUpdate::SetLocation {
+        location: kept.clone(),
+    };
+    assert_kind(
+        catalog.commit_table(&second, vec![], vec![update]).await,
+        ErrorKind::DataInvalid,
+        "moving onto another table's storage",
+    );
+
+    // Dropping the holder releases it.
+    catalog.drop_table(&archived).await.expect("drop succeeds");
+    catalog.drop_table(&second).await.expect("drop succeeds");
+    let third = given_table(catalog, &ns, "events").await;
+    let reused = old_location(&catalog.load_table(&third).await.expect("loads"));
+    assert_eq!(reused, kept);
+}
+
+/// The same for views, whose files a table's write credential could rewrite.
+pub async fn a_table_does_not_take_a_renamed_views_storage(
+    catalog: &dyn CatalogStore,
+    warehouse: &str,
+) {
+    let ns = given_namespace(catalog, &["view_storage"]).await;
+    let view = given_view(catalog, warehouse, &ns, "report").await;
+    let moved = TableIdent::new(ns.clone(), "summary".to_string());
+    catalog
+        .rename_view(&view, &moved)
+        .await
+        .expect("rename succeeds");
+    let (_, metadata) = catalog.load_view(&moved).await.expect("loads");
+
+    let table = given_table(catalog, &ns, "report").await;
+    let table = catalog.load_table(&table).await.expect("loads");
+    assert!(!rustberg::location::is_within(
+        table.metadata().location(),
+        metadata.location()
+    ));
+}
+
+/// A namespace `a`/`b` and a table `b` in `a` spell the same path.
+pub async fn a_table_cannot_be_created_around_another_tables_storage(catalog: &dyn CatalogStore) {
+    let outer = given_namespace(catalog, &["nested_paths"]).await;
+    let inner = given_namespace(catalog, &["nested_paths", "events"]).await;
+    let held = given_table(catalog, &inner, "raw").await;
+    let table = given_table(catalog, &outer, "events").await;
+
+    let held = catalog.load_table(&held).await.expect("loads");
+    let table = catalog.load_table(&table).await.expect("loads");
+    assert!(
+        !rustberg::location::is_within(table.metadata().location(), held.metadata().location()),
+        "a credential for {} would reach {}",
+        table.metadata().location(),
+        held.metadata().location()
+    );
+}
+
+/// A mask that names a column's old name finds it through the schema that
+/// recorded it, so that schema cannot be removed.
+pub async fn a_schema_recording_an_old_column_name_cannot_be_removed(catalog: &dyn CatalogStore) {
+    use iceberg::TableUpdate;
+
+    let ns = given_namespace(catalog, &["renamed_column"]).await;
+    let table = given_table(catalog, &ns, "people").await;
+    let schema = |name: &str, id: i32| {
+        Schema::builder()
+            .with_schema_id(id)
+            .with_fields(vec![
+                NestedField::required(1, name, Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("schema builds")
+    };
+    let evolve = |name: &str, id: i32| {
+        vec![
+            TableUpdate::AddSchema {
+                schema: schema(name, id),
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ]
+    };
+    catalog
+        .commit_table(&table, vec![], evolve("subject", 1))
+        .await
+        .expect("rename commits");
+
+    let remove = |id: i32| {
+        vec![TableUpdate::RemoveSchemas {
+            schema_ids: vec![id],
+        }]
+    };
+    assert_kind(
+        catalog.commit_table(&table, vec![], remove(0)).await,
+        ErrorKind::DataInvalid,
+        "removing the only record of a column's earlier name",
+    );
+}
+
 /// Every contract test, in one call.
 ///
 /// The fixture hands back a catalog handle per case. Cases never share a
@@ -1459,6 +1846,12 @@ where
         committing_a_stage_over_an_existing_table_conflicts,
         staging_over_an_existing_table_is_already_exists,
         a_staged_table_does_not_block_or_outlive_its_namespace,
+        // Storage
+        an_unreadable_gc_setting_refuses_the_purge_and_keeps_the_table,
+        a_reused_name_does_not_reuse_storage_still_in_use,
+        an_unregistered_table_includes_every_commit_that_succeeded,
+        a_table_cannot_be_created_around_another_tables_storage,
+        a_schema_recording_an_old_column_name_cannot_be_removed,
         // Labels
         governance_follows_the_table_and_not_its_name,
     );
@@ -1472,6 +1865,12 @@ where
         a_view_and_a_table_cannot_share_a_name,
         a_rename_cannot_land_on_the_other_kinds_name,
         a_lost_commit_leaves_no_metadata_file,
+        an_expired_entry_outside_the_table_is_not_deleted,
+        racing_commits_leave_every_named_metadata_file,
+        a_commit_deletes_expired_metadata_when_asked,
+        a_purge_removes_metadata_the_log_no_longer_names,
+        one_transaction_creates_several_tables,
+        a_table_does_not_take_a_renamed_views_storage,
         registering_metadata_that_points_outside_the_warehouse_is_refused,
     );
 }

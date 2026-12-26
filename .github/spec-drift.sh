@@ -103,11 +103,12 @@ This is the control for the hazard that conformance claims rot silently: the
 REST OpenAPI document carries no version and produces no release event, so
 nothing else would have told you.
 
-  1. Read what changed. The retrieved copy is in concepts/references/:
-       curl -sL <url> | git diff --no-index concepts/references/<name> -
+  1. Read what changed, against the copy you last retrieved (or the history of
+     the document in its own repository):
+       curl -sL <url> | git diff --no-index <your copy> -
   2. Decide whether it touches anything Rustberg implements or advertises, and
-     open a roadmap item if it does.
-  3. Re-retrieve the corpus, then re-stamp:
+     open an issue if it does.
+  3. Re-stamp:
        just spec-pins
 EOF
     exit 1

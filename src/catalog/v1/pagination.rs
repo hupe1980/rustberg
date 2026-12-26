@@ -1,69 +1,36 @@
 //! Paging at the HTTP boundary: opaque page tokens, and filtered pages.
 //!
-//! # The two halves
-//!
-//! The backend pages over its own sorted index ([`PageRequest`], [`Page`]).
-//! This module converts between that and the wire: a `pageToken` is the
-//! backend's cursor, base64url-encoded so clients treat it as opaque and do not
-//! build one by hand.
+//! The backend pages over its own sorted index ([`PageRequest`], [`Page`]). A
+//! `pageToken` is the backend's cursor, base64url-encoded so clients treat it as
+//! opaque.
 //!
 //! # Why filtering needs a loop
 //!
-//! Rustberg filters listings by policy, so a backend page of 100 rows can yield
-//! anywhere from 0 to 100 visible ones. Two obvious approaches are both wrong:
+//! Listings are filtered by policy, so a backend page of 100 rows yields anywhere
+//! from 0 to 100 visible ones. Filtering after slicing returns empty pages, which
+//! many clients read as the end of the list. So [`collect_page`] pulls from the
+//! backend until the page is full or the source is exhausted, and returns the
+//! cursor of the last row *kept*.
 //!
-//! - **Slice first, filter after** returns short pages, and returns an *empty*
-//!   page whenever a whole backend page is unpermitted — which many clients read
-//!   as the end of the list, silently truncating results.
-//! - **Read everything, then filter and slice** is correct but costs the whole
-//!   listing on every request, which is what this replaces.
+//! # Two ceilings
 //!
-//! So [`collect_page`] pulls from the backend and evaluates until the page is
-//! full or the source is exhausted, and the token it returns is the backend
-//! cursor of the last row *kept*. The honest cost is one policy evaluation per
-//! row **scanned**, not per row returned: a principal permitted to see very
-//! little pays for the rows skipped on its behalf.
+//! - [`MAX_SCAN`] caps the rows one request may examine: the cost is one policy
+//!   evaluation per row **scanned**, not per row returned.
+//! - [`MAX_FETCHES`] caps the round trips. A `rest` mount forwards whatever the
+//!   remote answered, including empty pages with an ever-advancing cursor, and a
+//!   row budget cannot bound a loop that consumes no rows.
 //!
-//! That cost is bounded. [`MAX_SCAN`] caps how many rows one request may examine,
-//! so a restrictive policy degrades into more pages rather than one unbounded
-//! scan. Hitting the cap returns a short page *with* a cursor, which is exactly
-//! the "keep going" signal — no result is lost.
+//! Reaching either returns a short page *with* a cursor, so no result is lost.
 //!
-//! # A batch must advance the cursor, or the loop is infinite
+//! An empty page resumes from [`Page::next`]. If that does not move the cursor
+//! either, the source cannot make progress and the listing is an error.
 //!
-//! The loop's only exits are "page full", "source exhausted" and "scan cap
-//! reached", and all three are driven by rows *arriving*. A backend that answers
-//! with **no entries and a next cursor** satisfies none of them: nothing is
-//! scanned, so the cap never trips, and the cursor never moves, so the next
-//! fetch is byte-identical to the last. The request then spins forever, holding
-//! a worker and burning CPU.
+//! # A client that does not page gets everything
 //!
-//! That page shape is not hypothetical. [`Page::from_probe`] cannot produce it,
-//! but two sources build pages by hand and both can: a `rest` mount forwards
-//! whatever the remote catalog answered, and a remote is free to send an empty
-//! `identifiers` list with a `next-page-token`; and the federated root listing
-//! drops namespaces a mount shadows, which can empty a page that still reports
-//! more to come. The first is *remote-controlled*, which makes it a denial of
-//! service by a catalog somebody else operates.
-//!
-//! So the loop reads [`Page::next`] — the cursor for the page *after* this one —
-//! whenever a batch yields nothing to advance past. That is the correct resume
-//! point for an empty page and costs nothing on the ordinary path. If even that
-//! fails to move the cursor, the source cannot make progress and the listing
-//! ends: repetition a client can see is bad, and a hang is worse.
-//!
-//! That closes the *non-advancing* empty page and not the advancing one. A
-//! remote answering `{[], "1"}`, `{[], "2"}`, `{[], "3"}`, … forever advances
-//! its cursor every time, so the check above never fires, no row is ever
-//! scanned, and [`MAX_SCAN`] — which counts rows — never trips either. One
-//! `listTables` then runs until the request times out, at the remote's
-//! discretion rather than this server's.
-//!
-//! A row budget cannot bound a loop that consumes no rows, so [`MAX_FETCHES`]
-//! bounds the round trips instead. Both ceilings end the same way: a short page
-//! *with* a cursor, which is the "keep going" signal — no result is lost, and
-//! the cost of an uncooperative source is paid one request at a time by the
-//! client that asked.
+//! A request with no `pageToken` does not page, and the spec has the server
+//! answer it in one response. [`collect_listing`] walks to the end for it, under
+//! higher ceilings, and past those it refuses the request instead of cutting the
+//! answer. An *empty* `pageToken` is how a client asks for its first page.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
@@ -86,6 +53,13 @@ pub const MAX_SCAN: usize = MAX_PAGE_SIZE * 10;
 /// an unfiltered listing fills its page on the first fetch, and even a policy
 /// hiding nineteen rows in twenty finishes inside it.
 pub const MAX_FETCHES: usize = 20;
+
+/// Most rows, and most round trips, a request that does not page may cost.
+///
+/// Reached, the request is refused with the way to page: a partial answer with
+/// no sign of it is the one thing this must not give.
+const MAX_UNPAGED_SCAN: usize = 100_000;
+const MAX_UNPAGED_FETCHES: usize = 1_000;
 
 /// Pagination query parameters, as the Iceberg REST spec spells them.
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -137,7 +111,7 @@ impl PaginationQuery {
 
     /// Decodes the page token into a backend cursor.
     fn decode_cursor(&self) -> Result<Option<String>> {
-        let Some(token) = self.page_token.as_ref() else {
+        let Some(token) = self.page_token.as_ref().filter(|t| !t.is_empty()) else {
             return Ok(None);
         };
 
@@ -168,6 +142,44 @@ pub struct FilteredPage<T> {
     pub next_page_token: Option<String>,
 }
 
+/// Answers a listing request: one page if it carries a `pageToken`, everything
+/// if it does not.
+///
+/// # Errors
+///
+/// Whatever `fetch` returns, an undecodable token, or an unpaged listing too
+/// large to answer at once.
+pub async fn collect_listing<T, F, Fut, V, VFut>(
+    query: &PaginationQuery,
+    fetch: F,
+    visible: V,
+) -> Result<FilteredPage<T>>
+where
+    F: FnMut(PageRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Page<T>>>,
+    V: FnMut(T) -> VFut,
+    VFut: std::future::Future<Output = (bool, T)>,
+{
+    if query.page_token.is_some() {
+        return collect_page(query.to_request()?, fetch, visible).await;
+    }
+
+    let bounds = Bounds {
+        keep: usize::MAX,
+        scan: MAX_UNPAGED_SCAN,
+        fetches: MAX_UNPAGED_FETCHES,
+    };
+    let listing = collect(PageRequest::first(MAX_PAGE_SIZE), bounds, fetch, visible).await?;
+    if listing.next_page_token.is_some() {
+        return Err(AppError::BadRequest(
+            "This listing is too large for one response. Request it in pages: start with an \
+             empty `pageToken=`, then follow `next-page-token`."
+                .to_string(),
+        ));
+    }
+    Ok(listing)
+}
+
 /// Fills a page from `fetch`, keeping only rows `visible` accepts.
 ///
 /// `fetch` is called repeatedly with an advancing cursor. Iteration stops when
@@ -179,6 +191,33 @@ pub struct FilteredPage<T> {
 /// Propagates whatever `fetch` returns.
 pub async fn collect_page<T, F, Fut, V, VFut>(
     request: PageRequest,
+    fetch: F,
+    visible: V,
+) -> Result<FilteredPage<T>>
+where
+    F: FnMut(PageRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Page<T>>>,
+    V: FnMut(T) -> VFut,
+    VFut: std::future::Future<Output = (bool, T)>,
+{
+    let bounds = Bounds {
+        keep: request.effective_limit(),
+        scan: MAX_SCAN,
+        fetches: MAX_FETCHES,
+    };
+    collect(request, bounds, fetch, visible).await
+}
+
+/// Where [`collect`] stops: rows kept, rows examined, round trips made.
+struct Bounds {
+    keep: usize,
+    scan: usize,
+    fetches: usize,
+}
+
+async fn collect<T, F, Fut, V, VFut>(
+    request: PageRequest,
+    bounds: Bounds,
     mut fetch: F,
     mut visible: V,
 ) -> Result<FilteredPage<T>>
@@ -215,7 +254,7 @@ where
 
             if keep {
                 kept.push(item);
-                if kept.len() >= limit {
+                if kept.len() >= bounds.keep {
                     // Filling the page does not by itself mean more exists. If
                     // this was the last row of a batch the backend already
                     // declared exhausted, the list ends here — emitting a token
@@ -245,21 +284,19 @@ where
             // this the next fetch is identical to the last one, forever.
             match page_next {
                 Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+                // Neither the end nor a way on. Ending the listing here would
+                // report a partial answer as a complete one.
                 _ => {
-                    tracing::warn!(
+                    return Err(AppError::Internal(
                         "A listing returned no rows and no cursor that advances, while \
-                         reporting more to come. Ending the listing here rather than \
-                         re-asking the same question forever."
-                    );
-                    return Ok(FilteredPage {
-                        items: kept,
-                        next_page_token: None,
-                    });
+                         reporting more to come"
+                            .to_string(),
+                    ));
                 }
             }
         }
 
-        if scanned >= MAX_SCAN || fetches >= MAX_FETCHES {
+        if scanned >= bounds.scan || fetches >= bounds.fetches {
             // Short page, but a cursor: the caller must keep going. Without the
             // cursor this would look like the end of the list.
             //
@@ -522,14 +559,14 @@ mod tests {
     }
 
     /// A source that reports more to come but can neither yield a row nor move
-    /// its cursor cannot make progress. Ending the listing is the only
-    /// terminating answer; hanging the request is not one.
+    /// its cursor cannot make progress. That is an error, neither a hang nor a
+    /// listing that looks complete.
     ///
     /// Driven by a source that *never* stops answering, and bounded by a
     /// timeout, so removing the guard fails this test rather than hanging the
-    /// suite — which is the difference between a regression test and a trap.
+    /// suite.
     #[tokio::test]
-    async fn a_source_that_cannot_advance_ends_the_listing() {
+    async fn a_source_that_cannot_advance_is_an_error() {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             collect_page(
@@ -545,14 +582,43 @@ mod tests {
             ),
         )
         .await
-        .expect("must terminate rather than spin on a source that cannot advance")
-        .unwrap();
+        .expect("must terminate rather than spin on a source that cannot advance");
 
-        assert!(out.items.is_empty());
-        assert!(
-            out.next_page_token.is_none(),
-            "a cursor here would make the client loop instead of the server"
-        );
+        assert!(matches!(out, Err(AppError::Internal(_))), "{out:?}");
+    }
+
+    /// Without a token everything comes back, or nothing does: an unpaged
+    /// listing past the ceiling is refused, never cut.
+    #[tokio::test]
+    async fn an_unpaged_listing_is_complete_or_refused() {
+        async fn list(total: usize) -> Result<FilteredPage<usize>> {
+            collect_listing(
+                &PaginationQuery::default(),
+                move |request: PageRequest| async move {
+                    let start = request.after.map_or(0, |a| a.parse::<usize>().unwrap() + 1);
+                    let end = (start + request.limit).min(total);
+                    Ok(Page {
+                        entries: (start..end)
+                            .map(|i| Entry {
+                                cursor: i.to_string(),
+                                item: i,
+                            })
+                            .collect(),
+                        next: (end < total).then(|| (end - 1).to_string()),
+                    })
+                },
+                |item| async move { (true, item) },
+            )
+            .await
+        }
+
+        let whole = list(MAX_UNPAGED_SCAN).await.unwrap();
+        assert_eq!(whole.items.len(), MAX_UNPAGED_SCAN);
+        assert!(whole.next_page_token.is_none());
+
+        let err = list(MAX_UNPAGED_SCAN + 1).await.unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.to_string().contains("pageToken="), "{err}");
     }
 
     #[test]

@@ -39,7 +39,7 @@ use crate::utils::temp_path;
 /// are not come from *underneath* the handlers, where nothing knows about
 /// Iceberg: the router answering `404` for an unrouted path or `405` for the
 /// wrong method, the body-limit layer answering `413`, the timeout layer
-/// answering `408`. Each of those sends a bare status with an empty body.
+/// answering `504`. Each of those sends a bare status with an empty body.
 ///
 /// A client reads `error.message` out of JSON. Given an empty body it reports a
 /// parse failure, so "you sent a `PUT` where this endpoint takes `POST`" arrives
@@ -94,9 +94,13 @@ async fn iceberg_error_envelope(
             "BadRequestException",
             "The request body is larger than this catalog accepts.",
         ),
-        StatusCode::REQUEST_TIMEOUT => (
-            "ServiceUnavailableException",
-            "The request took longer than this catalog allows. Retrying is reasonable.",
+        // Not `408`, which blames the client and promises nothing happened. A
+        // commit cut off here may have landed, and `504` is what makes an
+        // Iceberg client go and look instead of deleting the files it wrote.
+        StatusCode::GATEWAY_TIMEOUT => (
+            crate::error::COMMIT_STATE_UNKNOWN_TYPE,
+            "The request took longer than this catalog allows. If it was a change, it may \
+             still have been made: check before trying again.",
         ),
         _ => ("InternalServerError", "The request could not be served."),
     };
@@ -174,10 +178,7 @@ pub struct PolicyAdmin {
     /// Keeps the replica in step with the store; stops when the last clone of
     /// this state is dropped.
     ///
-    /// Never read, and that is the whole mechanism: the field exists so the
-    /// poller's lifetime is tied to the application's. Removing it because
-    /// nothing reads it would restore the leak it was added to close.
-    #[allow(dead_code, reason = "held for its Drop; see above")]
+    /// [`App::shutdown`] stops it sooner, and waits for it.
     poller: Arc<crate::auth::reloadable::PolicyPoller>,
 }
 
@@ -274,6 +275,25 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Announces a table change, when `[events]` is configured.
+    pub(crate) fn table_changed(
+        &self,
+        kind: &'static str,
+        owner: &str,
+        table: &iceberg::TableIdent,
+        metadata_location: Option<&str>,
+    ) {
+        if let Some(events) = &self.events {
+            events.table_changed(crate::events::TableChange {
+                kind,
+                tenant: owner,
+                namespace: table.namespace().as_ref(),
+                name: table.name(),
+                metadata_location,
+            });
+        }
+    }
+
     /// The warehouse governing `namespace`.
     ///
     /// The answer differs per namespace once mounts exist, so this asks the
@@ -378,6 +398,10 @@ pub struct App {
     /// Whether `/ui` is served. Only meaningful with the `ui` feature.
     #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     console: bool,
+    /// No authenticator was configured.
+    anonymous: bool,
+    /// Asked for with [`AppBuilder::with_open_access`].
+    open_access: bool,
 }
 
 impl App {
@@ -408,6 +432,36 @@ impl App {
         crate::catalog::Session::new(self.app_state.clone(), principal)
     }
 
+    /// Finishes background work and lets go of what the catalog holds.
+    ///
+    /// Waits for changes whose clients have gone, stops following the policy
+    /// store, closes the catalog — deletions still running, the database file or
+    /// its connections — delivers queued events and flushes the audit trail.
+    /// Each step is bounded, so this ends within half a minute whatever the
+    /// storage does. When it returns, an embedded
+    /// catalog's file can be opened again.
+    ///
+    /// Call it once nothing is being served. It covers every clone of this app:
+    /// a catalog call made afterwards fails with
+    /// [`CatalogClosed`](crate::catalog::CatalogClosed). Calling it twice is not
+    /// an error.
+    pub async fn shutdown(&self) {
+        const CHANGES: Duration = Duration::from_secs(10);
+        if !self.app_state.idempotency_cache.settled(CHANGES).await {
+            tracing::warn!("Changes were still in progress at shutdown and are cut off");
+        }
+        if let Some(admin) = &self.app_state.policy_admin {
+            admin.poller.stop().await;
+        }
+        self.app_state.catalog.close().await;
+        if let Some(events) = &self.app_state.events {
+            events.close().await;
+        }
+        if let Err(e) = self.app_state.auditor.flush() {
+            tracing::error!(error = %e, "The audit trail could not be flushed");
+        }
+    }
+
     /// Converts the App into an Axum Router ready for serving.
     pub fn into_router(self) -> Router {
         use crate::auth::{AuthState, auth_middleware, routes as auth_routes};
@@ -420,6 +474,18 @@ impl App {
         // The middleware writes through the *same* auditor the catalog guard
         // does. One trail: a deployment must not have to read two files to
         // learn who authenticated and what they were then allowed to do.
+        let metrics = self.app_state.metrics.clone();
+        if self.anonymous && !self.open_access {
+            // Said where it matters: a host that only calls `as_principal`
+            // authenticates its own callers and never gets here.
+            tracing::warn!(
+                "No authentication is configured, so every request is anonymous, and the \
+                 default policies grant an anonymous caller nothing. Configure OIDC \
+                 (`with_jwt_config`), API keys (`with_api_keys`) or your own \
+                 `with_authenticator`."
+            );
+        }
+
         let auth_state = AuthState::with_rate_limiter(
             self.app_state.authenticator.clone(),
             self.app_state.rate_limiter.clone(),
@@ -526,9 +592,12 @@ impl App {
         Router::new()
             .merge(public)
             .merge(protected)
+            // The one limit: axum's own 2 MB default on extractors would
+            // otherwise refuse a commit this server says it accepts.
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_SIZE))
             .layer(TimeoutLayer::with_status_code(
-                axum::http::StatusCode::REQUEST_TIMEOUT,
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
                 REQUEST_TIMEOUT,
             ))
             // Outside the auth layer, so a CORS preflight — which carries no
@@ -555,8 +624,13 @@ impl App {
                     .make_span_with(trace::DefaultMakeSpan::new().level(Level::INFO))
                     .on_response(trace::DefaultOnResponse::new().level(Level::INFO)),
             )
-            // Outermost, so it sees what every layer beneath it produced.
+            // Outside every layer that can answer, so it sees what each produced.
             .layer(middleware::from_fn(iceberg_error_envelope))
+            // Outermost, so refusals and timeouts are counted with the rest.
+            .layer(middleware::from_fn_with_state(
+                metrics,
+                observability::track_requests,
+            ))
     }
 
     /// Builds the CORS layer from the configuration.
@@ -689,7 +763,8 @@ pub struct AppBuilder {
     trusted_proxies: Vec<String>,
     idempotency_ttl: Option<Duration>,
     default_tenant_id: Option<String>,
-    enable_auth: bool,
+    /// Everyone may do everything; see [`Self::with_open_access`].
+    open_access: bool,
     jwt_config: Option<JwtConfig>,
     cors_config: Option<CorsConfig>,
     catalog_url: Option<String>,
@@ -830,20 +905,10 @@ impl AppBuilder {
         self
     }
 
+    /// Limits what one client may spend. The default is to shut out an address
+    /// that keeps presenting bad credentials and to limit nothing else.
     pub fn with_rate_limit_config(mut self, config: RateLimitConfig) -> Self {
         self.rate_limit_config = Some(config);
-        self
-    }
-
-    /// Enables rate limiting with default configuration.
-    pub fn with_rate_limiting(mut self) -> Self {
-        self.rate_limit_config = Some(RateLimitConfig::default());
-        self
-    }
-
-    /// Enables strict rate limiting (for production).
-    pub fn with_strict_rate_limiting(mut self) -> Self {
-        self.rate_limit_config = Some(RateLimitConfig::strict());
         self
     }
 
@@ -862,12 +927,13 @@ impl AppBuilder {
         self
     }
 
-    /// Enables authentication and authorization.
+    /// Lets every caller do everything, with no authentication and no policy.
     ///
-    /// When enabled, uses API key authentication with RBAC authorization
-    /// and tenant isolation by default.
-    pub fn with_auth_enabled(mut self) -> Self {
-        self.enable_auth = true;
+    /// For development and tests; the server's `--no-auth` is this. Building
+    /// fails if anything that identifies a caller or decides what one may do is
+    /// configured beside it, because one of the two was not meant.
+    pub fn with_open_access(mut self) -> Self {
+        self.open_access = true;
         self
     }
 
@@ -940,8 +1006,8 @@ impl AppBuilder {
     /// Sets CORS configuration.
     ///
     /// Use this to configure Cross-Origin Resource Sharing (CORS) policy.
-    /// By default, CORS allows all origins (development mode).
-    /// For production, specify allowed origins, methods, and headers.
+    /// By default no origin is allowed, so a browser on another site cannot
+    /// read a response. A client that is not a browser is unaffected.
     ///
     /// # Example
     ///
@@ -1080,10 +1146,8 @@ impl AppBuilder {
 
     /// Builds a mount's backend from its configuration.
     ///
-    /// Only `native` exists today: another Rustberg catalog — a redb file or a
-    /// Postgres database — with its own warehouse. That is genuinely useful on
-    /// its own (per-team files, per-tenant databases, warehouses in different
-    /// regions) and it is the same routing every future adapter will use.
+    /// `native` is another Rustberg catalog, a redb file or a Postgres database
+    /// with its own warehouse. `rest` is somebody else's catalog, read-only.
     ///
     /// # Errors
     ///
@@ -1141,13 +1205,17 @@ impl AppBuilder {
                         None => None,
                     };
 
-                    let remote = crate::catalog::RestCatalog::connect(&config.catalog_url, token)
-                        .await
-                        .map_err(|e| {
-                            crate::error::AppError::Internal(format!(
-                                "Mount '{name}' could not connect: {e}"
-                            ))
-                        })?;
+                    let remote = crate::catalog::RestCatalog::connect(
+                        &config.catalog_url,
+                        config.warehouse.as_deref(),
+                        token,
+                    )
+                    .await
+                    .map_err(|e| {
+                        crate::error::AppError::Internal(format!(
+                            "Mount '{name}' could not connect: {e}"
+                        ))
+                    })?;
 
                     // Negotiated from the remote's own config response rather than
                     // assumed: a remote serving no views produces a mount reporting
@@ -1295,42 +1363,37 @@ impl AppBuilder {
         })
     }
 
-    /// Builds the App with the configured options (async version).
+    /// Builds the app: opens the catalog, compiles the policies and attaches
+    /// whatever authentication was configured.
     ///
-    /// Builds the App with the configured options.
+    /// Cedar decides every request, with the built-in policies unless
+    /// [`with_policies`](Self::with_policies) or a stored policy set replaces
+    /// them. Only [`with_authorizer`](Self::with_authorizer) and
+    /// [`with_open_access`](Self::with_open_access) change that.
     ///
-    /// Builds the app.
+    /// Async because opening the catalog is; there is no blocking variant.
     ///
-    /// Async because opening the catalog is async. There is deliberately no
-    /// blocking variant: one would need a temporary Tokio runtime, which panics
-    /// when called from an async context and leaves the catalog holding a handle
-    /// to a runtime that is about to be dropped.
+    /// # Errors
+    ///
+    /// When the catalog cannot be opened, or a setting does not hold up. Nothing
+    /// that was asked for is left out quietly.
     pub async fn build(self) -> Result<App, crate::error::AppError> {
-        self.assemble(None).await
-    }
+        if self.open_access {
+            let beside = [
+                ("with_authenticator", self.authenticator.is_some()),
+                ("with_authorizer", self.authorizer.is_some()),
+                ("with_jwt_config", self.jwt_config.is_some()),
+                ("with_api_keys", !self.api_keys.is_empty()),
+                ("with_policies", self.policies.is_some()),
+            ];
+            if let Some((name, _)) = beside.iter().find(|(_, set)| *set) {
+                return Err(crate::error::AppError::Internal(format!(
+                    "`with_open_access` lets everybody do everything, so `{name}` would have \
+                     no effect. Remove one of the two."
+                )));
+            }
+        }
 
-    /// Builds the app with API-key authentication.
-    ///
-    /// Keys come from configuration ([`Self::with_api_keys`]); there is no
-    /// key store to manage, encrypt, or back up.
-    pub async fn build_with_api_keys(
-        self,
-    ) -> Result<(App, Arc<InMemoryApiKeyStore>), crate::error::AppError> {
-        let keys = Arc::new(InMemoryApiKeyStore::with_keys(self.api_keys.clone()));
-        let store = keys.clone();
-        Ok((self.assemble(Some(keys)).await?, store))
-    }
-
-    /// The single assembly path.
-    ///
-    /// The public builders differ only in how API keys are stored, so that is
-    /// the only thing parameterised here. Catalog construction, authenticator
-    /// wiring, rate-limit defaults and state assembly happen once, so they
-    /// cannot drift between entry points.
-    async fn assemble(
-        self,
-        api_keys: Option<Arc<InMemoryApiKeyStore>>,
-    ) -> Result<App, crate::error::AppError> {
         let warehouse_location = crate::location::canonical_warehouse(
             &self.warehouse_location.unwrap_or_else(temp_path),
         );
@@ -1410,21 +1473,16 @@ impl AppBuilder {
                 ))
             })?));
         }
-        if let Some(store) = api_keys.clone() {
-            mechanisms.push(Arc::new(ApiKeyAuthenticator::new(store)));
+        if !self.api_keys.is_empty() {
+            mechanisms.push(Arc::new(ApiKeyAuthenticator::new(Arc::new(
+                InMemoryApiKeyStore::with_keys(self.api_keys),
+            ))));
         }
 
-        let authenticated = !mechanisms.is_empty();
+        let anonymous = mechanisms.is_empty();
         let authenticator: Arc<dyn Authenticator> = if mechanisms.is_empty() {
-            // Nothing was configured, so there is nothing to check. Said out
-            // loud, because the difference between "no authentication" and
-            // "authentication that silently did not attach" is the whole finding
-            // above, and a log line is what makes the two distinguishable.
-            tracing::warn!(
-                "No authenticator configured: every request is the anonymous principal. \
-                 Policy still decides what it may do, and by default that is nothing. \
-                 Configure OIDC (`with_jwt_config`) or API keys (`build_with_api_keys`)."
-            );
+            // Nothing to check, so everybody is anonymous, and policy decides
+            // what that may do. `into_router` says so in the log.
             Arc::new(AllowAllAuthenticator)
         } else if mechanisms.len() == 1 {
             mechanisms.remove(0)
@@ -1438,7 +1496,8 @@ impl AppBuilder {
             // An explicitly supplied authorizer always wins, and is not
             // administrable: Rustberg does not know how to rebuild it.
             Some(authorizer) => (authorizer, None),
-            None if authenticated => match policy_store {
+            None if self.open_access => (Arc::new(AllowAllAuthorizer), None),
+            None => match policy_store {
                 Some(store) => {
                     let admin = Self::load_policy_admin(store, self.policies.as_deref()).await?;
                     let authorizer = admin.authorizer.clone() as Arc<dyn Authorizer>;
@@ -1451,8 +1510,6 @@ impl AppBuilder {
                     None,
                 ),
             },
-            // Unauthenticated development mode.
-            None => (Arc::new(AllowAllAuthorizer), None),
         };
 
         // Parsed here rather than at first use: a range nobody can read is a
@@ -1460,15 +1517,7 @@ impl AppBuilder {
         // to the proxy's own address and looking like working software.
         let remote_ip = crate::remote_ip::RemoteIp::behind(&self.trusted_proxies)?;
 
-        let rate_limiter = Arc::new(RateLimiter::new(self.rate_limit_config.unwrap_or_else(
-            || {
-                if authenticated {
-                    RateLimitConfig::default()
-                } else {
-                    RateLimitConfig::disabled()
-                }
-            },
-        )));
+        let rate_limiter = Arc::new(RateLimiter::new(self.rate_limit_config.unwrap_or_default()));
 
         // An explicitly supplied provider wins; otherwise the `[credentials]`
         // section decides. It is resolved here rather than at the call site
@@ -1569,6 +1618,8 @@ impl AppBuilder {
             app_state,
             cors_config: self.cors_config.unwrap_or_default(),
             console: self.console.unwrap_or(true),
+            anonymous,
+            open_access: self.open_access,
         })
     }
 }
@@ -1685,41 +1736,68 @@ mod tests {
         );
     }
 
-    /// Keys are configuration: the store is built from what the caller supplied,
-    /// with nothing persisted.
-    #[tokio::test]
-    async fn api_keys_come_from_configuration() {
-        use crate::auth::{ApiKeyBuilder, ApiKeyStore};
-
-        let (key, _plaintext) = ApiKeyBuilder::new("ci", "acme").with_role("reader").build();
-        let id = key.id;
-
-        let (_app, store) = App::builder()
-            .with_warehouse_location(crate::utils::temp_path())
-            .with_api_keys([key])
-            .build_with_api_keys()
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.get_by_id(&id).await.expect("configured key").name,
-            "ci"
+    async fn may_read(app: &App) -> bool {
+        let anonymous = crate::auth::AuthzContext::new(
+            crate::auth::Principal::anonymous(),
+            crate::auth::Resource::table("default", ["ns".to_string()], "t"),
+            crate::auth::Action::Read,
         );
+        app.state().authorizer.permits(&anonymous).await
     }
 
-    /// Without configured keys there is nothing to authenticate against, so the
-    /// server must not silently accept unauthenticated callers as privileged.
+    /// Forgetting to configure authentication must not open the catalog. It
+    /// did: a build with nothing configured allowed everybody everything.
     #[tokio::test]
-    async fn no_keys_means_an_empty_store() {
-        use crate::auth::ApiKeyStore;
+    async fn nothing_configured_permits_nothing() {
+        let app = App::builder().build().await.unwrap();
+        assert!(!may_read(&app).await);
+    }
 
-        let (_app, store) = App::builder()
-            .with_warehouse_location(crate::utils::temp_path())
-            .build_with_api_keys()
+    #[tokio::test]
+    async fn open_access_permits_everything_and_has_to_be_asked_for() {
+        let app = App::builder().with_open_access().build().await.unwrap();
+        assert!(may_read(&app).await);
+    }
+
+    /// Either the policies or the open door was not meant.
+    #[tokio::test]
+    async fn open_access_is_refused_beside_anything_it_would_ignore() {
+        let (key, _) = crate::auth::ApiKeyBuilder::new("ci", "acme").build();
+        for (builder, named) in [
+            (App::builder().with_policies(""), "with_policies"),
+            (App::builder().with_api_keys([key]), "with_api_keys"),
+            (
+                App::builder().with_jwt_config(jwt_config()),
+                "with_jwt_config",
+            ),
+        ] {
+            let refused = builder.with_open_access().build().await.err().unwrap();
+            assert!(refused.to_string().contains(named), "{refused}");
+        }
+    }
+
+    /// Configuring keys is all it takes for one to be accepted.
+    #[tokio::test]
+    async fn a_configured_api_key_is_accepted() {
+        let (key, secret) = crate::auth::ApiKeyBuilder::new("ci", "acme").build();
+        let app = App::builder().with_api_keys([key]).build().await.unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-api-key", secret.parse().unwrap());
+        let principal = app
+            .state()
+            .authenticator
+            .authenticate(&headers)
             .await
             .unwrap();
-
-        assert!(store.list_for_tenant("acme").await.is_empty());
+        assert_eq!(principal.tenant_id(), "acme");
+        assert!(
+            app.state()
+                .authenticator
+                .authenticate(&axum::http::HeaderMap::new())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

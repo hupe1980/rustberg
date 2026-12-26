@@ -2,11 +2,8 @@
 //!
 //! # Why this module exists
 //!
-//! The AWS and GCS providers were reachable only through the library's builder,
-//! so the shipped server always ran with [`NoopCredentialProvider`] — the
-//! feature was implemented, tested and documented, and no deployment could
-//! switch it on. This is the missing half: it turns a `[credentials]` section
-//! into a live provider.
+//! It turns a `[credentials]` section into a live provider, so the shipped
+//! server can switch on what the library's builder accepts.
 //!
 //! # Prefixes default to the warehouse
 //!
@@ -18,7 +15,7 @@
 //!
 //! # Features
 //!
-//! `aws-credentials` and `gcp-credentials` are optional. Configuring a provider
+//! `aws-credentials`, `azure-credentials` and `gcp-credentials` are optional. Configuring a provider
 //! that was not compiled in is a startup failure naming the feature, rather than
 //! a server that silently vends nothing while its configuration says otherwise.
 
@@ -74,6 +71,9 @@ fn effective_prefixes(config: &CredentialsConfig, managed_warehouses: &[String])
     }
 }
 
+/// The lifetimes SigV4 allows a pre-signed URL: up to seven days.
+const PRESIGN_TTL_SECONDS: std::ops::RangeInclusive<u64> = 1..=604_800;
+
 /// Builds the request signer described by `config.signing`.
 ///
 /// Signing is independent of vending: either, both or neither may be on.
@@ -81,7 +81,8 @@ fn effective_prefixes(config: &CredentialsConfig, managed_warehouses: &[String])
 /// # Errors
 ///
 /// [`AppError::Internal`] when signing is enabled but the `remote-signing`
-/// feature was not compiled in — a startup failure rather than a server that
+/// feature was not compiled in, or when S3 would refuse every URL pre-signed for
+/// `presign_ttl_seconds` — a startup failure rather than a server that
 /// advertises the endpoint and refuses every request.
 pub async fn build_request_signer(
     config: &CredentialsConfig,
@@ -90,6 +91,14 @@ pub async fn build_request_signer(
     let Some(signing) = config.signing.as_ref().filter(|s| s.enabled) else {
         return Ok(Arc::new(super::NoopRequestSigner));
     };
+    if !PRESIGN_TTL_SECONDS.contains(&signing.presign_ttl_seconds) {
+        return Err(AppError::Internal(format!(
+            "credentials.signing.presign_ttl_seconds is {}, and must be between {} and {}.",
+            signing.presign_ttl_seconds,
+            PRESIGN_TTL_SECONDS.start(),
+            PRESIGN_TTL_SECONDS.end()
+        )));
+    }
 
     build_signer(
         config,
@@ -445,5 +454,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("service_account_key_path"));
+    }
+
+    /// SigV4 caps a pre-signed URL at seven days; past it S3 refuses every URL a
+    /// plan hands out, and at zero they are expired on arrival.
+    #[tokio::test]
+    #[cfg(feature = "remote-signing")]
+    async fn a_presign_lifetime_s3_would_reject_is_refused_at_startup() {
+        for (seconds, accepted) in [(0, false), (604_801, false), (1, true), (604_800, true)] {
+            let config = CredentialsConfig {
+                signing: Some(crate::config::server_config::SigningConfig {
+                    enabled: true,
+                    presign_ttl_seconds: seconds,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_request_signer(&config, &["s3://b/wh".to_string()])
+                    .await
+                    .is_ok(),
+                accepted,
+                "{seconds}"
+            );
+        }
     }
 }

@@ -1,0 +1,17 @@
+# The container image's configuration, read from /etc/rustberg/config.toml.
+# Mount your own file over it: the image sets no other variable, so nothing
+# outranks what you write.
+#
+# There is no certificate here and no leave to serve without one, so the server
+# refuses to start until you choose: a [tls] section naming a certificate, or
+# RUSTBERG_INSECURE_HTTP=true where something in front terminates TLS.
+# Every setting: https://hupe1980.github.io/rustberg/docs/configuration/
+
+[server]
+host = "0.0.0.0"
+port = 8000
+
+# Both on the declared volume.
+[storage]
+catalog_url        = "file:///var/lib/rustberg/data"
+warehouse_location = "file:///var/lib/rustberg/warehouse"

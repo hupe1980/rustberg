@@ -1,92 +1,42 @@
-# =============================================================================
-# Docker Compose for Rustberg Iceberg Catalog
-# =============================================================================
+# Rustberg in Docker Compose. Run one server at a time — each takes port 8000:
 #
-# Production (default - authentication enabled):
-#   docker-compose up -d
+#   docker compose up -d                                 authentication on, files on a volume
+#   docker compose up -d rustberg-storage                the same, over a local S3 (RustFS)
+#   docker compose up rustberg-dev                       no authentication: local testing only
+#   docker compose --profile demo run --build --rm demo  two people, one table, every claim checked
 #
-# Development (no auth, for local testing only):
-#   docker-compose --profile dev up -d
+# The image reads /etc/rustberg/config.toml and checks its own health. With no
+# API key configured it mints an admin key at startup and keeps it in memory:
 #
-# With S3 storage (brings up a local S3 — RustFS — creates the bucket, and
-# starts a catalog configured against it — see examples/s3-local.toml):
-#   docker-compose --profile storage up -d
+#   docker compose logs rustberg | grep X-API-Key
 #
-# =============================================================================
+# RUSTBERG_INSECURE_HTTP is set because nothing here has a certificate. Do not
+# carry it to a machine others can reach without terminating TLS in front.
 
 services:
-  # ---------------------------------------------------------------------------
-  # Rustberg Catalog Server (Production Mode - Auth Enabled)
-  # ---------------------------------------------------------------------------
   rustberg:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     ports:
       - "8000:8000"
     environment:
-      RUSTBERG_HOST: "0.0.0.0"
-      RUSTBERG_PORT: "8000"
       RUSTBERG_INSECURE_HTTP: "true"
-      # Production mode requires an explicit catalog location, so metadata is
-      # never written to a temp directory that disappears on restart. This points
-      # at the persistent volume mounted below.
-      RUSTBERG_CATALOG_URL: "file:///var/lib/rustberg/data"
-      RUSTBERG_WAREHOUSE: "/var/lib/rustberg/warehouse"
-      # Authentication is enabled by default (no RUSTBERG_NO_AUTH). With no keys
-      # configured, Rustberg mints an admin key at startup and prints it:
-      #   docker compose logs rustberg | grep X-API-Key
-      # It is held in memory, so restarting the container mints a new one.
-      RUST_LOG: "info"
     volumes:
-      - rustberg-data:/var/lib/rustberg/data
-      - rustberg-warehouse:/var/lib/rustberg/warehouse
-    # The image is distroless — no shell, no curl — so the binary probes itself.
-    # `healthcheck` reads /ready, which reports whether the catalog store and the
-    # policy set are usable rather than merely that the process is alive.
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/rustberg", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
+      - rustberg-data:/var/lib/rustberg
     restart: unless-stopped
 
-  # ---------------------------------------------------------------------------
-  # Rustberg Development Mode (No Auth - FOR LOCAL TESTING ONLY)
-  # ---------------------------------------------------------------------------
   rustberg-dev:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    profiles:
-      - dev
+    build: .
+    profiles: [dev]
     ports:
       - "8000:8000"
     environment:
-      RUSTBERG_HOST: "0.0.0.0"
-      RUSTBERG_PORT: "8000"
       RUSTBERG_INSECURE_HTTP: "true"
-      RUSTBERG_NO_AUTH: "true"  # Explicitly disable auth for development
-      RUSTBERG_CATALOG_URL: "file:///var/lib/rustberg/data"
-      RUSTBERG_WAREHOUSE: "/var/lib/rustberg/warehouse"
-      RUST_LOG: "debug"
+      # Switching authentication off is refused outside development mode.
+      RUSTBERG_DEV: "true"
+      RUSTBERG_NO_AUTH: "true"
     volumes:
-      - rustberg-dev-data:/var/lib/rustberg/data
-      - rustberg-dev-warehouse:/var/lib/rustberg/warehouse
-    # The image is distroless — no shell, no curl — so the binary probes itself.
-    # `healthcheck` reads /ready, which reports whether the catalog store and the
-    # policy set are usable rather than merely that the process is alive.
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/rustberg", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
+      - rustberg-dev-data:/var/lib/rustberg
 
-  # ---------------------------------------------------------------------------
-  # A local S3 for object storage
-  # ---------------------------------------------------------------------------
   # A self-hosted S3 (RustFS). MinIO's community images are no longer on
   # Docker Hub; any S3-compatible store works the same way.
   s3:
@@ -123,39 +73,22 @@ services:
         exit 1
 
   rustberg-storage:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    profiles:
-      - storage
+    build: .
+    profiles: [storage]
     ports:
       - "8000:8000"
     depends_on:
       s3-init:
         condition: service_completed_successfully
     environment:
-      RUSTBERG_HOST: "0.0.0.0"
-      RUSTBERG_PORT: "8000"
       RUSTBERG_INSECURE_HTTP: "true"
-      RUSTBERG_CATALOG_URL: "file:///var/lib/rustberg/data"
-      RUSTBERG_WAREHOUSE: "s3://warehouse/"
-      RUSTBERG_CONFIG: "/etc/rustberg/config.toml"
       # The config file names these rather than holding them, so the same file
       # is committable. A named variable that is unset is a startup failure.
       S3_ACCESS_KEY: rustberg-local
       S3_SECRET_KEY: rustberg-local-secret
     volumes:
       - ./examples/s3-local.toml:/etc/rustberg/config.toml:ro
-      - rustberg-storage-data:/var/lib/rustberg/data
-    # The image is distroless — no shell, no curl — so the binary probes itself.
-    # `healthcheck` reads /ready, which reports whether the catalog store and the
-    # policy set are usable rather than merely that the process is alive.
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/rustberg", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
+      - rustberg-storage-data:/var/lib/rustberg
 
   # ── The five-minute proof ────────────────────────────────────────────────
   #   docker compose --profile demo run --build --rm demo
@@ -191,9 +124,7 @@ services:
         exit 1
 
   demo-rustberg:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     profiles: [demo]
     ports:
       - "8000:8000"
@@ -201,10 +132,7 @@ services:
       demo-s3-init:
         condition: service_completed_successfully
     environment:
-      RUSTBERG_CONFIG: "/etc/rustberg/config.toml"
       RUSTBERG_INSECURE_HTTP: "true"
-      RUSTBERG_CATALOG_URL: "file:///var/lib/rustberg/data"
-      RUSTBERG_WAREHOUSE: "s3://warehouse/"
       # The signer uses the AWS credential chain; storage.properties configure FileIO.
       AWS_ACCESS_KEY_ID: rustberg-demo
       AWS_SECRET_ACCESS_KEY: rustberg-demo-secret
@@ -247,53 +175,20 @@ services:
 
 volumes:
   rustberg-data:
-  demo-state:
   rustberg-dev-data:
-  rustberg-warehouse:
-  rustberg-dev-warehouse:
   rustberg-storage-data:
   s3-data:
+  demo-state:
 
-# =============================================================================
-# Usage Examples:
+# The image is distroless: no shell and no curl, only the binary.
 #
-# 1. Start production server (with authentication):
-#    docker-compose up -d
+#   docker compose exec rustberg rustberg generate-key --name admin --roles admin
+#   docker compose ps                    # healthy: catalog and policy set are usable
+#   curl http://localhost:8000/ready     # the same, from outside
 #
-# 2. Start development server (no authentication):
-#    docker-compose --profile dev up -d
+# Back up the catalog by copying its one file while nothing writes to it:
 #
-# 3. Start with S3 storage (RustFS on :9000, rustberg-local / rustberg-local-secret):
-#    docker-compose --profile storage up -d
-#
-# 4. See enforcement in five minutes — two people, one table, every claim checked:
-#    docker compose --profile demo run --build --rm demo
-#
-# 5. Generate an API key (production). The image is distroless, so there is no
-#    shell — `exec` runs the binary directly:
-#    docker compose exec rustberg rustberg generate-key --name admin --roles admin
-#
-# 6. Back up the catalog. There is no backup subcommand: the redb file is one
-#    file, so a copy taken while nothing is writing to it is the backup. Stop
-#    the container first — redb holds an exclusive lock and a copy taken during
-#    a commit is a copy of a half-written file:
-#    docker compose stop rustberg && docker run --rm \
-#      -v rustberg_rustberg-data:/data -v "$PWD:/out" busybox \
-#      cp /data/catalog.redb /out/catalog.redb && docker compose start rustberg
-#    A Postgres-backed deployment uses `pg_dump`, which needs no downtime.
-#
-# 7. View logs:
-#    docker compose logs -f rustberg
-#
-# 8. Check health. The container checks itself every ten seconds
-#    (`docker compose ps` shows the result); from outside:
-#    curl http://localhost:8000/health   # the process is up
-#    curl http://localhost:8000/ready    # the catalog and policy set are usable
-#
-# Security Notes:
-# - Production mode (default) requires API key authentication
-# - Development mode (--profile dev) disables auth - NEVER use in production
-# - Configure [[server.auth.api_keys]] rather than relying on the minted key
-# - Consider enabling TLS for production deployments
-#
-# =============================================================================
+#   docker compose stop rustberg
+#   docker run --rm -v rustberg_rustberg-data:/state -v "$PWD:/out" busybox \
+#     cp /state/data/catalog.redb /out/catalog.redb
+#   docker compose start rustberg

@@ -21,12 +21,14 @@ use super::delegation::AccessDelegation;
 use super::extract::{Json, NamespacePath, TablePath};
 use super::freshness;
 use super::guard::{self, Authorized, Target};
-use super::idempotency::{CachedResponse, IdempotencyKey};
+use super::idempotency::{Idempotency, Keyed, Outcome, mark_replayed};
 use super::ownership;
-use super::pagination::{PaginationQuery, collect_page};
+use super::pagination::{PaginationQuery, collect_listing};
 use super::snapshots::{self, SnapshotScope, SnapshotsQuery};
+use super::transaction;
 use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, Obligations, RequestFacts};
+use crate::catalog::TableCommit;
 use crate::credentials::{StorageCredential, StorageCredentialRequest};
 use crate::error::{AppError, Result};
 use crate::labels::Labels;
@@ -527,7 +529,7 @@ pub struct LoadTableResponse {
     pub metadata_location: Option<String>,
     /// Table metadata.
     #[serde(serialize_with = "super::ordered_metadata")]
-    pub metadata: TableMetadata,
+    pub metadata: snapshots::ScopedMetadata,
     /// Table configuration.
     pub config: HashMap<String, String>,
     /// Storage credentials for accessing table data files.
@@ -553,24 +555,17 @@ pub struct LoadTableResponse {
     pub read_restrictions: Option<super::restrictions::ReadRestrictions>,
 }
 
-impl LoadTableResponse {
-    /// The same response with any vended credentials removed.
-    ///
-    /// Used for the idempotency cache: credentials are short-lived and scoped to
-    /// the request that minted them, so storing one for the cache's 24-hour
-    /// lifetime keeps a live secret around long after it was needed and replays
-    /// an expired one afterwards.
-    fn without_credentials(&self) -> Self {
-        Self {
-            metadata_location: self.metadata_location.clone(),
-            metadata: self.metadata.clone(),
-            config: self.config.clone(),
-            storage_credentials: None,
-            remote_signing_config: self.remote_signing_config.clone(),
-            labels: self.labels.clone(),
-            read_restrictions: self.read_restrictions.clone(),
-        }
-    }
+/// What creating or registering a table did: the part of the response that does
+/// not depend on who asks, or when.
+///
+/// This is what an idempotency receipt keeps. Credentials, signer settings and
+/// read restrictions are worked out for each request, replayed or not.
+#[derive(Serialize, Deserialize)]
+struct CreatedTable {
+    metadata_location: Option<String>,
+    #[serde(serialize_with = "super::ordered_metadata")]
+    metadata: TableMetadata,
+    labels: Labels,
 }
 
 /// The signer settings and `config` keys a `LoadTableResult` should carry.
@@ -588,7 +583,7 @@ fn signing_response(
     HashMap<String, String>,
     Option<super::sign::RemoteSigningConfig>,
 ) {
-    // # `scan-planning-mode`, and why it is the lever this design was missing
+    // # `scan-planning-mode` makes the filter enforcement
     //
     // The spec defines `server` as *"Clients MUST use server-side scan planning
     // via the `planTableScan` endpoint"*. For a restricted table that turns the
@@ -649,11 +644,12 @@ pub async fn unregister_table(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     TablePath(table_ident): TablePath,
-) -> Result<StatusCode> {
+    idempotency: Idempotency,
+) -> Result<axum::response::Response> {
     let namespace = table_ident.namespace().clone();
     let table_name = table_ident.name().to_string();
 
-    guard::authorize(
+    let authorized = guard::authorize(
         &state,
         &principal,
         &request,
@@ -663,15 +659,29 @@ pub async fn unregister_table(
     )
     .await?;
 
-    state.metrics.catalog_delete_table.inc();
-    state.catalog.drop_table(&table_ident).await?;
+    let resource = table_ident.clone();
+    let work = {
+        let (state, owner) = (state.clone(), authorized.owner);
+        async move {
+            drop_guard(&state, &table_ident, true).await?;
+            state.metrics.catalog_delete_table.inc();
+            let released = state.catalog.unregister_table(&table_ident).await?;
+            state.table_changed("dropTable", &owner, &table_ident, None);
 
-    tracing::info!(
-        table = %table_ident,
-        "Unregistered table (metadata and data left in place)"
-    );
-
-    Ok(StatusCode::NO_CONTENT)
+            tracing::info!(
+                table = %table_ident,
+                "Unregistered table (metadata and data left in place)"
+            );
+            Ok(CommitTableResponse {
+                metadata_location: released.metadata_location().unwrap_or_default().to_string(),
+                metadata: released.metadata().clone(),
+            })
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "unregisterTable", &resource, work)
+        .await?;
+    Ok(outcome.into_json())
 }
 
 /// Request for reporting scan/commit metrics.
@@ -750,13 +760,13 @@ pub struct CommitTableRequest {
     pub updates: Vec<TableUpdate>,
 }
 
-/// Response for table commit operations.
-#[derive(Debug, Serialize)]
+/// Response for table commits, and for `unregister`: the table as it was left.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct CommitTableResponse {
-    /// Metadata file location after the commit.
+    /// The current metadata file.
     pub metadata_location: String,
-    /// Updated table metadata.
+    /// What it says.
     #[serde(serialize_with = "super::ordered_metadata")]
     pub metadata: TableMetadata,
 }
@@ -868,30 +878,21 @@ pub async fn list_tables(
 
     state.metrics.catalog_list_tables.inc();
 
-    let page = collect_page(
-        PaginationQuery::new(query.page_token, query.page_size).to_request()?,
-        |page_request| {
-            let state = state.clone();
-            let namespace = namespace.0.clone();
-            async move {
-                state
-                    .catalog
-                    .list_tables(&namespace, &page_request)
-                    .await
-                    .map_err(AppError::from)
-            }
+    let page = collect_listing(
+        &PaginationQuery::new(query.page_token, query.page_size),
+        |page| {
+            let (state, namespace) = (&state, &namespace);
+            async move { Ok(state.catalog.list_tables(namespace, &page).await?) }
         },
         |ident: TableIdent| {
-            let state = state.clone();
-            let principal = principal.clone();
-            let facts = request.clone();
-            let owner = authorized.owner.clone();
+            let (state, principal, facts) = (&state, &principal, &request);
+            let owner = &authorized.owner;
             async move {
                 let visible = guard::can_see(
-                    &state,
-                    &principal,
-                    &facts,
-                    &owner,
+                    state,
+                    principal,
+                    facts,
+                    owner,
                     ident.namespace(),
                     Target::Table(ident.name()),
                 )
@@ -924,7 +925,7 @@ pub async fn create_table(
     RequestFacts(request): RequestFacts,
     namespace: NamespacePath,
     headers: HeaderMap,
-    Json(payload): Json<CreateTablePayload>,
+    Keyed(payload, idempotency): Keyed<CreateTablePayload>,
 ) -> Result<axum::response::Response> {
     use axum::http::header::CONTENT_TYPE;
     use axum::response::IntoResponse;
@@ -949,15 +950,14 @@ pub async fn create_table(
 
     let staged = payload.stage_create == Some(true);
 
-    // Build the endpoint path for idempotency scoping
-    let endpoint_path = format!(
-        "/v1/namespaces/{}/tables",
-        namespace.clone().inner().join("/")
-    );
-
-    // Check for idempotency key
-    let idempotency_key =
-        IdempotencyKey::from_headers(&headers, "POST", &endpoint_path, &principal);
+    // A staged create keeps no receipt. Each one mints fresh metadata and
+    // supersedes the last, so replaying one would hand a client a base the
+    // catalog has already replaced.
+    let idempotency = if staged {
+        Idempotency::none()
+    } else {
+        idempotency
+    };
 
     let table_name = payload.name.clone();
     let authorized = guard::authorize(
@@ -969,16 +969,6 @@ pub async fn create_table(
         Action::Create,
     )
     .await?;
-    // Consulted only after authorization: a cache hit answers without touching
-    // the catalog, so checking it first would serve a request that was never
-    // authorized — and would keep serving it after the grant was revoked.
-    if let Some(ref key) = idempotency_key
-        && let Some(cached) = state.idempotency_cache.get(key).await
-    {
-        return Ok(cached.into_axum_response());
-    }
-
-    state.metrics.catalog_create_table.inc();
 
     let delegation = AccessDelegation::from_headers(&headers);
 
@@ -1056,30 +1046,48 @@ pub async fn create_table(
             .validated(assigned.current_schema())?
     };
 
-    let created = if staged {
-        state
-            .catalog
-            .stage_create_table(&namespace, table_creation)
-            .await
-    } else {
-        state
-            .catalog
-            .create_labelled_table(&namespace, table_creation, labels.clone())
-            .await
+    let work = {
+        let (state, namespace) = (state.clone(), namespace.0.clone());
+        let owner = authorized.owner.clone();
+        async move {
+            state.metrics.catalog_create_table.inc();
+            let created = if staged {
+                state
+                    .catalog
+                    .stage_create_table(&namespace, table_creation)
+                    .await
+            } else {
+                state
+                    .catalog
+                    .create_labelled_table(&namespace, table_creation, labels.clone())
+                    .await
+            };
+            let table = match created {
+                Ok(table) => table,
+                Err(e) => return Err(name_conflict(&state, &created_ident, e.into()).await),
+            };
+            if !staged {
+                state.table_changed(
+                    "createTable",
+                    &owner,
+                    &created_ident,
+                    table.metadata_location(),
+                );
+            }
+            Ok(CreatedTable {
+                metadata_location: table.metadata_location().map(str::to_string),
+                metadata: table.metadata().clone(),
+                labels,
+            })
+        }
     };
-    let table = match created {
-        Ok(table) => table,
-        Err(e) => return Err(name_conflict(&state, &created_ident, e.into()).await),
+    let (table, replayed) = match idempotency
+        .run(&state, &principal, "createTable", &namespace.0, work)
+        .await?
+    {
+        Outcome::Done { value, replayed } => (value, replayed),
+        Outcome::Refused(refusal) => return Ok(refusal),
     };
-    if !staged {
-        notify(
-            &state,
-            "createTable",
-            &authorized.owner,
-            &created_ident,
-            table.metadata_location(),
-        );
-    }
 
     // A caller that just created a table is writing to it, so the credential
     // carries write access without needing a second decision.
@@ -1089,7 +1097,7 @@ pub async fn create_table(
         CredentialTarget {
             namespace: namespace.as_ref(),
             table_name: &table_name,
-            location: table.metadata().location(),
+            location: table.metadata.location(),
             access: AccessLevel::Write,
         },
         delegation,
@@ -1108,7 +1116,7 @@ pub async fn create_table(
     // Authorized before the table existed, so before it had labels: the masks
     // its own classification selects are resolved now.
     let mut obligations = authorized.obligations.clone();
-    obligations.settle_labels(&labels);
+    obligations.settle_labels(&table.labels);
 
     let response_body = LoadTableResponse {
         // A staged table has no committed metadata location, and the spec says
@@ -1119,14 +1127,14 @@ pub async fn create_table(
         metadata_location: if staged {
             None
         } else {
-            table.metadata_location().map(|s| s.to_string())
+            table.metadata_location.clone()
         },
-        metadata: table.metadata().clone(),
         config: signing_config,
         storage_credentials,
         remote_signing_config,
-        labels: (!labels.is_empty()).then(|| labels.clone()),
-        read_restrictions: super::restrictions::for_table(table.metadata(), &obligations)?,
+        labels: (!table.labels.is_empty()).then(|| table.labels.clone()),
+        read_restrictions: super::restrictions::for_table(&table.metadata, &obligations)?,
+        metadata: table.metadata.into(),
     };
 
     // Build response
@@ -1147,31 +1155,18 @@ pub async fn create_table(
     // `etag_for` answers `None` rather than naming one.
     if !staged
         && let Some(tag) = freshness::etag_for(
-            table.metadata_location(),
+            table.metadata_location.as_deref(),
             SnapshotScope::All,
             delegation,
             &obligations,
-            &labels,
+            &table.labels,
         )
     {
         insert_etag(&mut response, &tag);
     }
 
-    // Cache a credential-free copy. A vended credential is short-lived and
-    // request-scoped, so replaying one from a 24-hour cache would hand back a
-    // credential that has almost certainly expired — and would keep a live secret
-    // in memory long after the request that minted it. A client replaying a
-    // create asks for credentials again if it wants them.
-    //
-    // A staged create is never cached. Staging is not idempotent by nature — each
-    // call mints fresh metadata and supersedes the last — and replaying an old
-    // staged response would hand a client a metadata location the catalog has
-    // already replaced, so its commit would assert against the wrong base.
-    if let Some(key) = idempotency_key.filter(|_| !staged)
-        && let Some(cached) =
-            CachedResponse::from_json(StatusCode::OK, &response_body.without_credentials())
-    {
-        state.idempotency_cache.set(key, cached).await;
+    if replayed {
+        mark_replayed(&mut response);
     }
 
     Ok(response)
@@ -1288,8 +1283,6 @@ pub async fn load_table(
     .await?
     .into_response_credentials()?;
 
-    let metadata = snapshots::apply_scope(table.metadata().clone(), scope)?;
-
     let (signing_config, remote_signing_config) = signing_response(
         &state,
         delegation,
@@ -1298,14 +1291,15 @@ pub async fn load_table(
         &authorized.obligations,
     );
 
-    // Resolved against the metadata actually being returned, so a snapshot-scoped
-    // load and a full one cannot disagree about which columns exist.
-    let read_restrictions = super::restrictions::for_table(&metadata, &authorized.obligations)?;
-    let labels = authorized.labels.for_schema(metadata.current_schema());
+    let read_restrictions =
+        super::restrictions::for_table(table.metadata(), &authorized.obligations)?;
+    let labels = authorized
+        .labels
+        .for_schema(table.metadata().current_schema());
 
     let body = LoadTableResponse {
         metadata_location: table.metadata_location().map(|s| s.to_string()),
-        metadata,
+        metadata: snapshots::ScopedMetadata::new(table.metadata().clone(), scope),
         config: signing_config,
         storage_credentials,
         remote_signing_config,
@@ -1486,7 +1480,8 @@ pub async fn drop_table(
     RequestFacts(request): RequestFacts,
     TablePath(table_ident): TablePath,
     axum::extract::Query(query): axum::extract::Query<DropTableQuery>,
-) -> Result<StatusCode> {
+    idempotency: Idempotency,
+) -> Result<axum::response::Response> {
     let namespace = table_ident.namespace().clone();
     let table_name = table_ident.name().to_string();
 
@@ -1500,45 +1495,32 @@ pub async fn drop_table(
     )
     .await?;
 
-    // Read after authorizing, so an unauthorized caller learns nothing about
-    // whether the table exists or how it is configured.
-    //
-    // The protection flag lives in the table's metadata. A table whose metadata
-    // cannot be read has nothing left to protect, so a plain drop removes the
-    // pointer anyway; a purge still needs the metadata to find the files.
-    match state.catalog.load_table(&table_ident).await {
-        Ok(table) => ownership::reject_if_protected(
-            table.metadata().properties(),
-            &format!("Table '{table_ident}'"),
-        )?,
-        Err(e) => match AppError::from(e) {
-            missing @ AppError::NoSuchTable(_) => return Err(missing),
-            unreadable if query.purge_requested => return Err(unreadable),
-            unreadable => tracing::warn!(
-                table = %table_ident,
-                error = %unreadable,
-                "Table metadata is unreadable; dropping the pointer without a protection check"
-            ),
-        },
-    }
+    let resource = (table_ident.clone(), query.purge_requested);
+    let work = {
+        let (state, owner) = (state.clone(), authorized.owner);
+        async move {
+            drop_guard(&state, &table_ident, query.purge_requested).await?;
+            state.metrics.catalog_delete_table.inc();
 
-    // Record metric
-    state.metrics.catalog_delete_table.inc();
-
-    if query.purge_requested {
-        // Purge drops the table and deletes the files it owns, in one catalog
-        // operation. The catalog walks the table's manifests and removes exactly
-        // the referenced files; it does not recursively delete the table location,
-        // which could destroy unrelated tables sharing the same prefix.
-        state.catalog.purge_table(&table_ident).await?;
-        tracing::info!(table = %table_ident, "Dropped table and purged its data");
-    } else {
-        state.catalog.drop_table(&table_ident).await?;
-        tracing::info!(table = %table_ident, "Dropped table (data left in place)");
-    }
-    notify(&state, "dropTable", &authorized.owner, &table_ident, None);
-
-    Ok(StatusCode::NO_CONTENT)
+            if query.purge_requested {
+                // Purge drops the table and deletes the files it owns, in one catalog
+                // operation. The catalog walks the table's manifests and removes exactly
+                // the referenced files; it does not recursively delete the table location,
+                // which could destroy unrelated tables sharing the same prefix.
+                state.catalog.purge_table(&table_ident).await?;
+                tracing::info!(table = %table_ident, "Dropped table and purged its data");
+            } else {
+                state.catalog.drop_table(&table_ident).await?;
+                tracing::info!(table = %table_ident, "Dropped table (data left in place)");
+            }
+            state.table_changed("dropTable", &owner, &table_ident, None);
+            Ok(())
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "dropTable", &resource, work)
+        .await?;
+    Ok(outcome.into_no_content())
 }
 
 /// Renames a table.
@@ -1556,8 +1538,8 @@ pub async fn rename_table(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
-    Json(payload): Json<RenameTablePayload>,
-) -> Result<StatusCode> {
+    Keyed(payload, idempotency): Keyed<RenameTablePayload>,
+) -> Result<axum::response::Response> {
     // Validate destination table name and namespaces
     validate_table_name(&payload.destination.name)?;
     validate_namespace(&payload.source.namespace)?;
@@ -1596,42 +1578,45 @@ pub async fn rename_table(
         ));
     }
 
-    // Record metric
-    state.metrics.catalog_rename_table.inc();
+    let work = {
+        let (state, owner) = (state.clone(), dst.owner);
+        async move {
+            // Record metric
+            state.metrics.catalog_rename_table.inc();
 
-    let src_ident = TableIdent::new(src_namespace, payload.source.name);
-    let dst_ident = TableIdent::new(dst_namespace, payload.destination.name);
+            let src_ident = TableIdent::new(src_namespace, payload.source.name);
+            let dst_ident = TableIdent::new(dst_namespace, payload.destination.name);
 
-    if let Err(e) = state.catalog.rename_table(&src_ident, &dst_ident).await {
-        return Err(match AppError::from(e) {
-            AppError::TableAlreadyExists(_) | AppError::ViewAlreadyExists(_) => {
-                let taken = if state.catalog.view_exists(&dst_ident).await.unwrap_or(false) {
-                    "View"
-                } else {
-                    "Table"
-                };
-                AppError::AlreadyExists(format!(
-                    "Cannot rename {src_ident} to {dst_ident}. {taken} already exists"
-                ))
+            if let Err(e) = state.catalog.rename_table(&src_ident, &dst_ident).await {
+                return Err(match AppError::from(e) {
+                    AppError::TableAlreadyExists(_) | AppError::ViewAlreadyExists(_) => {
+                        let taken = if state.catalog.view_exists(&dst_ident).await.unwrap_or(false)
+                        {
+                            "View"
+                        } else {
+                            "Table"
+                        };
+                        AppError::AlreadyExists(format!(
+                            "Cannot rename {src_ident} to {dst_ident}. {taken} already exists"
+                        ))
+                    }
+                    other => other,
+                });
             }
-            other => other,
-        });
-    }
-    let renamed = state
-        .catalog
-        .metadata_pointer(&dst_ident)
-        .await
-        .ok()
-        .flatten();
-    notify(
-        &state,
-        "renameTable",
-        &dst.owner,
-        &dst_ident,
-        renamed.as_deref(),
-    );
-
-    Ok(StatusCode::OK)
+            let renamed = state
+                .catalog
+                .metadata_pointer(&dst_ident)
+                .await
+                .ok()
+                .flatten();
+            state.table_changed("renameTable", &owner, &dst_ident, renamed.as_deref());
+            Ok(())
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "renameTable", &(), work)
+        .await?;
+    Ok(outcome.into_no_content())
 }
 
 /// Commits updates to a table.
@@ -1653,31 +1638,14 @@ pub async fn commit_table(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     TablePath(table_ident): TablePath,
-    headers: HeaderMap,
-    Json(payload): Json<CommitTableRequest>,
+    Keyed(payload, idempotency): Keyed<CommitTableRequest>,
 ) -> Result<axum::response::Response> {
-    use axum::http::header::CONTENT_TYPE;
-    use axum::response::IntoResponse;
-
     let namespace_parts = table_ident.namespace().to_vec();
     let table_name = table_ident.name().to_string();
 
-    // Scope the idempotency key to the resource, not to the request URL: the
-    // same commit is reachable through `/v1/...` and `/v1/{prefix}/...`, and a
-    // retry that happens to use the other form must hit the same cache entry.
-    let endpoint_path = format!(
-        "commit-table:{}:{}",
-        namespace_parts.join("\u{1F}"),
-        table_name
-    );
-
-    let idempotency_key =
-        IdempotencyKey::from_headers(&headers, "POST", &endpoint_path, &principal);
-
     // The spec lets the body repeat the identifier the URL already carries. Two
     // sources for one fact diverge: letting the body win commits against a table
-    // the URL never named, while the idempotency key stays scoped to the URL's.
-    // So they must agree, and the path is authoritative.
+    // the URL never named. So they must agree, and the path is authoritative.
     if let Some(ref ident) = payload.identifier
         && (ident.namespace != namespace_parts || ident.name != table_name)
     {
@@ -1691,105 +1659,52 @@ pub async fn commit_table(
         )));
     }
 
-    let namespace = NamespaceIdent::from_vec(namespace_parts)?;
-    let final_table_name = table_name;
+    let commits = vec![TableCommit::new(
+        table_ident.clone(),
+        payload.requirements,
+        payload.updates,
+    )];
+    let authorized = transaction::authorize(&state, &principal, &request, &commits).await?;
 
-    let authorized = guard::authorize(
-        &state,
-        &principal,
-        &request,
-        &namespace,
-        Target::Table(&final_table_name),
-        Action::Update,
-    )
-    .await?;
-    // Consulted only after authorization: a cache hit answers without touching
-    // the catalog, so checking it first would serve a request that was never
-    // authorized — and would keep serving it after the grant was revoked.
-    if let Some(ref key) = idempotency_key
-        && let Some(cached) = state.idempotency_cache.get(key).await
-    {
-        return Ok(cached.into_axum_response());
-    }
+    transaction::require_updates(&commits[0])?;
 
-    // The four locations a commit carries are confined by the *backend*, where
-    // the table's current metadata is already in hand — see
-    // `crate::location::LocationBound::ensure_commit` for why the bound needs it
-    // and why loading the table a second time here to get it would be the wrong
-    // trade on the hottest write path.
-
-    let table_ident = TableIdent::new(namespace, final_table_name);
-
-    // Validate that we have at least one update
-    if payload.updates.is_empty() {
-        return Err(AppError::BadRequest(
-            "A commit must carry at least one update. A request with none changes \
-             nothing, so it is a mistake rather than a no-op."
-                .into(),
-        ));
-    }
-
-    // Record metric
-    state.metrics.catalog_commit_table.inc();
-
-    // Use the extended catalog's commit_table method (trait is in scope via AppState)
-    let updated_table = state
-        .catalog
-        .commit_table(&table_ident, payload.requirements, payload.updates)
-        // `From<iceberg::Error>` maps on ErrorKind, so a commit conflict becomes
-        // 409 and a missing table becomes 404. Mapping by hand here collapsed
-        // everything that was not a conflict into a 500.
-        .await;
-    let updated_table = match updated_table {
-        Ok(table) => table,
-        Err(e) => return Err(name_conflict(&state, &table_ident, e.into()).await),
+    let resource = table_ident.clone();
+    let work = {
+        let (state, authorized) = (state.clone(), authorized.clone());
+        async move {
+            state.metrics.catalog_commit_table.inc();
+            let table = match transaction::apply(&state, commits, &authorized).await {
+                Ok(mut tables) => tables.remove(0),
+                Err(e) => return Err(name_conflict(&state, &table_ident, e).await),
+            };
+            Ok(CommitTableResponse {
+                metadata_location: table.metadata_location().unwrap_or_default().to_string(),
+                metadata: table.metadata().clone(),
+            })
+        }
     };
+    let outcome = idempotency
+        .run(&state, &principal, "updateTable", &resource, work)
+        .await?;
 
-    notify(
-        &state,
-        "updateTable",
-        &authorized.owner,
-        &table_ident,
-        updated_table.metadata_location(),
-    );
-
-    let metadata_location = updated_table
-        .metadata_location()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
-    let response_body = CommitTableResponse {
-        metadata_location,
-        metadata: updated_table.metadata().clone(),
-    };
-
-    // Build response
-    let mut response = (StatusCode::OK, AxumJson(&response_body)).into_response();
     // The committer already holds the new version; tagging it here saves the
     // full re-read that otherwise follows every write.
     // A commit response is metadata only — no delegation is negotiated on this
     // path — so the plain representation is the one being tagged.
-    if let Some(tag) = freshness::etag_for(
-        updated_table.metadata_location(),
-        SnapshotScope::All,
-        AccessDelegation::default(),
-        &authorized.obligations,
-        &authorized.labels,
-    ) {
+    let tag = match &outcome {
+        Outcome::Done { value, .. } => freshness::etag_for(
+            Some(&value.metadata_location),
+            SnapshotScope::All,
+            AccessDelegation::default(),
+            &authorized[0].obligations,
+            &authorized[0].labels,
+        ),
+        Outcome::Refused(_) => None,
+    };
+    let mut response = outcome.into_json();
+    if let Some(tag) = tag {
         insert_etag(&mut response, &tag);
     }
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-
-    // Cache if idempotency key was provided
-    if let Some(key) = idempotency_key
-        && let Some(cached) = CachedResponse::from_json(StatusCode::OK, &response_body)
-    {
-        state.idempotency_cache.set(key, cached).await;
-    }
-
     Ok(response)
 }
 
@@ -1805,7 +1720,7 @@ pub async fn register_table(
     RequestFacts(request): RequestFacts,
     namespace: NamespacePath,
     headers: HeaderMap,
-    Json(payload): Json<RegisterTablePayload>,
+    Keyed(payload, idempotency): Keyed<RegisterTablePayload>,
 ) -> Result<axum::response::Response> {
     use axum::http::header::CONTENT_TYPE;
     use axum::response::IntoResponse;
@@ -1821,16 +1736,6 @@ pub async fn register_table(
         .await
         .ensure(&payload.metadata_location)?;
 
-    // Build the endpoint path for idempotency scoping
-    let endpoint_path = format!(
-        "/v1/namespaces/{}/register",
-        namespace.clone().inner().join("/")
-    );
-
-    // Check for idempotency key
-    let idempotency_key =
-        IdempotencyKey::from_headers(&headers, "POST", &endpoint_path, &principal);
-
     let table_name = payload.name.clone();
     let authorized = guard::authorize(
         &state,
@@ -1841,18 +1746,6 @@ pub async fn register_table(
         Action::Create,
     )
     .await?;
-
-    // Consulted only after authorization: a cache hit answers without touching
-    // the catalog, so checking it first would serve a request that was never
-    // authorized — and would keep serving it after the grant was revoked.
-    if let Some(ref key) = idempotency_key
-        && let Some(cached) = state.idempotency_cache.get(key).await
-    {
-        return Ok(cached.into_axum_response());
-    }
-
-    // Record metric
-    state.metrics.catalog_register_table.inc();
 
     let delegation = AccessDelegation::from_headers(&headers);
 
@@ -1872,13 +1765,37 @@ pub async fn register_table(
     // discarding the snapshot history the caller is registering.
     let table_ident = TableIdent::new(namespace.0.clone(), table_name.clone());
 
-    let table = state
-        .catalog
-        .register_table(&table_ident, payload.metadata_location.clone())
-        .await;
-    let table = match table {
-        Ok(table) => table,
-        Err(e) => return Err(name_conflict(&state, &table_ident, e.into()).await),
+    let work = {
+        let (state, owner) = (state.clone(), authorized.owner.clone());
+        async move {
+            state.metrics.catalog_register_table.inc();
+            let registered = state
+                .catalog
+                .register_table(&table_ident, payload.metadata_location)
+                .await;
+            let table = match registered {
+                Ok(table) => table,
+                Err(e) => return Err(name_conflict(&state, &table_ident, e.into()).await),
+            };
+            state.table_changed(
+                "registerTable",
+                &owner,
+                table.identifier(),
+                table.metadata_location(),
+            );
+            Ok(CreatedTable {
+                metadata_location: table.metadata_location().map(str::to_string),
+                metadata: table.metadata().clone(),
+                labels: Labels::default(),
+            })
+        }
+    };
+    let (table, replayed) = match idempotency
+        .run(&state, &principal, "registerTable", &namespace.0, work)
+        .await?
+    {
+        Outcome::Done { value, replayed } => (value, replayed),
+        Outcome::Refused(refusal) => return Ok(refusal),
     };
 
     let storage_credentials = vend_table_credentials(
@@ -1887,7 +1804,7 @@ pub async fn register_table(
         CredentialTarget {
             namespace: namespace.as_ref(),
             table_name: &table_name,
-            location: table.metadata().location(),
+            location: table.metadata.location(),
             access: AccessLevel::Write,
         },
         delegation,
@@ -1904,16 +1821,16 @@ pub async fn register_table(
     );
 
     let response_body = LoadTableResponse {
-        metadata_location: table.metadata_location().map(str::to_string),
-        metadata: table.metadata().clone(),
+        read_restrictions: super::restrictions::for_table(
+            &table.metadata,
+            &authorized.obligations,
+        )?,
+        metadata_location: table.metadata_location,
+        metadata: table.metadata.into(),
         config: signing_config,
         storage_credentials,
         remote_signing_config,
         labels: None,
-        read_restrictions: super::restrictions::for_table(
-            table.metadata(),
-            &authorized.obligations,
-        )?,
     };
 
     // Build response
@@ -1923,20 +1840,8 @@ pub async fn register_table(
         axum::http::HeaderValue::from_static("application/json"),
     );
 
-    notify(
-        &state,
-        "registerTable",
-        &authorized.owner,
-        table.identifier(),
-        table.metadata_location(),
-    );
-
-    // Credential-free, for the reason given in `create_table`.
-    if let Some(key) = idempotency_key
-        && let Some(cached) =
-            CachedResponse::from_json(StatusCode::OK, &response_body.without_credentials())
-    {
-        state.idempotency_cache.set(key, cached).await;
+    if replayed {
+        mark_replayed(&mut response);
     }
 
     Ok(response)
@@ -1985,150 +1890,47 @@ pub async fn report_metrics(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Commits multiple table updates atomically.
+/// Commits several tables together: all of them, or none.
 ///
-/// Uses an atomic commit model with:
-/// - Optimistic concurrency control with version tracking
-/// - one backend transaction, so every pointer swaps together or none does
-/// - Exponential backoff retry on conflicts
-///
-/// All table changes are applied atomically: either all succeed or none do.
-/// If a conflict is detected, the operation is retried with exponential backoff.
+/// An entry carrying `assert-create` makes a staged table real, so one
+/// transaction can create several tables.
 ///
 /// POST /v1/transactions/commit
 pub async fn commit_transaction(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
-    headers: HeaderMap,
-    Json(payload): Json<CommitTransactionRequest>,
-) -> Result<StatusCode> {
-    // Build the endpoint path for idempotency scoping
-    let endpoint_path = "/v1/transactions/commit";
+    Keyed(payload, idempotency): Keyed<CommitTransactionRequest>,
+) -> Result<axum::response::Response> {
+    let commits = payload
+        .table_changes
+        .into_iter()
+        .map(|change| {
+            let ident = change.identifier.ok_or_else(|| {
+                AppError::BadRequest(
+                    "Each table commit in a transaction must name the table it applies to.".into(),
+                )
+            })?;
+            Ok(TableCommit::new(
+                TableIdent::new(NamespaceIdent::from_vec(ident.namespace)?, ident.name),
+                change.requirements,
+                change.updates,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let authorized = transaction::authorize(&state, &principal, &request, &commits).await?;
 
-    // Check for idempotency key
-    let idempotency_key = IdempotencyKey::from_headers(&headers, "POST", endpoint_path, &principal);
-
-    if payload.table_changes.is_empty() {
-        return Err(AppError::BadRequest(
-            "A transaction must carry at least one table commit.".into(),
-        ));
-    }
-
-    // Collect all tables and verify authorization for each
-    let mut owners: HashMap<TableIdent, String> = HashMap::new();
-    let mut table_commits = Vec::with_capacity(payload.table_changes.len());
-
-    for commit_req in &payload.table_changes {
-        // Each commit must have an identifier for multi-table commits
-        let ident = commit_req.identifier.as_ref().ok_or_else(|| {
-            AppError::BadRequest(
-                "Each table commit in a transaction must name the table it applies to.".into(),
-            )
-        })?;
-
-        // Validated for the same reason as in `commit_table`: a transaction
-        // entry names its table in the body, so nothing has applied the name
-        // rules to it yet, and those rules are what keep a Cedar entity id
-        // injective.
-        validate_namespace(&ident.namespace)?;
-        validate_table_name(&ident.name)?;
-
-        let namespace = NamespaceIdent::from_vec(ident.namespace.clone())?;
-
-        // Every table in the transaction is authorized before any of them is
-        // committed, so a transaction touching one forbidden table applies to
-        // none of them.
-        let authorized = guard::authorize(
-            &state,
-            &principal,
-            &request,
-            &namespace,
-            Target::Table(&ident.name),
-            Action::Update,
-        )
+    let work = {
+        let state = state.clone();
+        async move {
+            transaction::apply(&state, commits, &authorized).await?;
+            Ok(())
+        }
+    };
+    let outcome = idempotency
+        .run(&state, &principal, "commitTransaction", &(), work)
         .await?;
-
-        let table_ident = TableIdent::new(namespace, ident.name.clone());
-        owners.insert(table_ident.clone(), authorized.owner);
-
-        // Two entries for one table cannot both be applied: the second is
-        // written against a version the first has already superseded, so the
-        // backend sees its own write as a conflict and retries until it gives
-        // up — burning the full retry budget to answer 409 for a request that
-        // was malformed from the start. The transaction also has no defined
-        // meaning: nothing says which entry wins, or whether the second builds
-        // on the first.
-        if table_commits
-            .iter()
-            .any(|(existing, _, _): &(TableIdent, _, _)| existing == &table_ident)
-        {
-            return Err(AppError::BadRequest(format!(
-                "Table '{table_ident}' appears more than once in this transaction. \
-                 List each table at most once, combining its updates into a single entry."
-            )));
-        }
-
-        table_commits.push((
-            table_ident,
-            commit_req.requirements.clone(),
-            commit_req.updates.clone(),
-        ));
-    }
-
-    // Consulted only after every table in the transaction has been authorized,
-    // so a replay cannot answer a request that policy would now refuse.
-    if let Some(ref key) = idempotency_key
-        && state.idempotency_cache.get(key).await.is_some()
-    {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    // Either every table advances or none does; the backend guarantees that and
-    // this handler only has to report it.
-    match state.catalog.commit_tables_atomic(table_commits).await {
-        Ok(tables) => {
-            for table in &tables {
-                if let Some(owner) = owners.get(table.identifier()) {
-                    notify(
-                        &state,
-                        "updateTable",
-                        owner,
-                        table.identifier(),
-                        table.metadata_location(),
-                    );
-                }
-            }
-            // Cache success if idempotency key was provided
-            if let Some(key) = idempotency_key
-                && let Some(cached) = CachedResponse::from_json(StatusCode::NO_CONTENT, &())
-            {
-                state.idempotency_cache.set(key, cached).await;
-            }
-
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "Atomic transaction commit failed");
-
-            // Mapped by `ErrorKind`, never by hand. Hand-mapping collapses every
-            // non-conflict into a `500`, so a cross-mount transaction — refused
-            // deliberately, with a message explaining why — would reach the
-            // client as "an internal error occurred", telling it to retry
-            // something that will never succeed.
-            //
-            // The all-or-nothing note is added only to a conflict, where the
-            // client's next move depends on it. A `501` for an operation that
-            // spans two catalogs already says nothing was applied.
-            let mapped = AppError::from(e);
-            Err(match mapped {
-                AppError::CommitConflict(message) => AppError::CommitConflict(format!(
-                    "{message}. The transaction was not applied — it is all or nothing."
-                )),
-                other => other,
-            })
-        }
-    }
+    Ok(outcome.into_no_content())
 }
 
 // ============================================================================
@@ -2178,9 +1980,38 @@ fn build_sort_order(write_order: &Option<WriteOrder>) -> Result<Option<SortOrder
     }
 }
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
+/// Refuses to remove a protected table, whichever way it is removed.
+///
+/// Call it after authorizing, so an unauthorized caller learns nothing about
+/// whether the table exists or how it is configured.
+///
+/// The protection flag lives in the table's metadata. A table whose metadata
+/// cannot be read has nothing left to protect, so a plain drop removes the
+/// pointer anyway; a purge and an unregister need the metadata themselves.
+pub(crate) async fn drop_guard(
+    state: &AppState,
+    table: &TableIdent,
+    needs_metadata: bool,
+) -> Result<()> {
+    match state.catalog.load_table(table).await {
+        Ok(loaded) => ownership::reject_if_protected(
+            loaded.metadata().properties(),
+            &format!("Table '{table}'"),
+        ),
+        Err(e) => match AppError::from(e) {
+            missing @ AppError::NoSuchTable(_) => Err(missing),
+            unreadable if needs_metadata => Err(unreadable),
+            unreadable => {
+                tracing::warn!(
+                    %table,
+                    error = %unreadable,
+                    "Table metadata is unreadable; dropping the pointer without a protection check"
+                );
+                Ok(())
+            }
+        },
+    }
+}
 
 /// A table's name conflict, named for what holds the name.
 ///
@@ -2188,25 +2019,6 @@ fn build_sort_order(write_order: &Option<WriteOrder>) -> Result<Option<SortOrder
 /// either collision as `TableAlreadyExists`. A client is told which: "View with
 /// same name already exists" when a view holds it, the table's full name
 /// otherwise.
-/// Posts a table-change CloudEvent, when `[events]` is configured.
-fn notify(
-    state: &AppState,
-    kind: &'static str,
-    owner: &str,
-    table: &TableIdent,
-    metadata_location: Option<&str>,
-) {
-    if let Some(events) = &state.events {
-        events.table_changed(crate::events::TableChange {
-            kind,
-            tenant: owner,
-            namespace: table.namespace().as_ref(),
-            name: table.name(),
-            metadata_location,
-        });
-    }
-}
-
 async fn name_conflict(state: &AppState, table: &TableIdent, error: AppError) -> AppError {
     match error {
         AppError::TableAlreadyExists(_) | AppError::ViewAlreadyExists(_) => {

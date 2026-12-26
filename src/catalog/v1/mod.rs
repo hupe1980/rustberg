@@ -27,7 +27,7 @@ pub mod extract;
 pub mod freshness;
 pub mod guard;
 pub mod idempotency;
-mod namespace;
+pub(crate) mod namespace;
 pub mod ownership;
 pub mod pagination;
 pub mod plan;
@@ -35,7 +35,8 @@ pub mod restrictions;
 mod routes;
 pub mod sign;
 pub mod snapshots;
-mod table;
+pub(crate) mod table;
+pub(crate) mod transaction;
 mod view;
 
 pub use routes::create_routes;

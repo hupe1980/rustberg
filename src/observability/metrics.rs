@@ -1,24 +1,38 @@
-//! Prometheus metrics registry and exposition.
+//! `GET /metrics`, in the Prometheus text format.
 //!
-//! This module provides Prometheus-compatible metrics for monitoring
-//! Rustberg's operational health and performance.
+//! | Metric | Type | Labels |
+//! |---|---|---|
+//! | `rustberg_info` | gauge | `version` |
+//! | `rustberg_requests_total` | counter | `method`, `route`, `status` |
+//! | `rustberg_request_duration_seconds` | histogram | `method`, `route` |
+//! | `rustberg_catalog_operations_total` | counter | `operation`, `result` |
 //!
-//! ## Available Metrics
+//! Every request is counted in one place, [`track_requests`], outside every
+//! other layer: a request the authenticator, the rate limiter or the timeout
+//! answered is a request like any other. A refused credential is therefore
+//! `status="401"` and a rate-limited caller `status="429"`, not a second counter
+//! that has to be kept in step with the first.
 //!
-//! - `rustberg_info` - Service information (version)
-//! - `rustberg_requests_total` - Total HTTP requests by method, path, status
-//! - `rustberg_catalog_operations_total` - Catalog operations by type and result
-//! - `rustberg_auth_attempts_total` - Authentication attempts by method and result
-//! - `rustberg_rate_limit_exceeded_total` - Rate limit exceeded events
+//! `/metrics` carries no credential, so no label may say anything about the
+//! catalog's contents or grow with what a client sends: `route` is the matched
+//! template (`/v1/namespaces/{namespace}`), never the path, and an unknown path
+//! or method is one series.
 
-use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
-use std::sync::Arc;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Router, routing::get};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::app::AppState;
 
 // ============================================================================
-// Metrics Registry
+// Registry
 // ============================================================================
 
 /// Thread-safe counter for a single metric.
@@ -37,19 +51,27 @@ impl Counter {
     }
 }
 
-/// Metrics registry for Prometheus exposition.
-///
-/// Provides real-time metrics counters that are updated by the application.
-/// All counters are lock-free using atomic operations.
+/// Upper bounds of the latency buckets, in seconds. The last is the request
+/// timeout, so `+Inf` beyond it is a request that should not exist.
+const BUCKETS: [f64; 12] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0, 2.5, 10.0, 30.0,
+];
+
+/// What one route has answered to one method.
+#[derive(Debug, Default)]
+struct RouteStats {
+    by_status: BTreeMap<u16, u64>,
+    /// Requests per bucket, not cumulative; the last is everything slower.
+    buckets: [u64; BUCKETS.len() + 1],
+    seconds: f64,
+}
+
+/// The counters behind `/metrics`.
 #[derive(Debug, Default)]
 pub struct MetricsRegistry {
-    // Request counters by method
-    pub requests_get: Counter,
-    pub requests_post: Counter,
-    pub requests_delete: Counter,
-    pub requests_head: Counter,
+    /// By route template, then method. Bounded: both are drawn from fixed sets.
+    requests: Mutex<BTreeMap<String, BTreeMap<&'static str, RouteStats>>>,
 
-    // Catalog operation counters
     pub catalog_list_namespaces: Counter,
     pub catalog_create_namespace: Counter,
     pub catalog_delete_namespace: Counter,
@@ -64,25 +86,6 @@ pub struct MetricsRegistry {
     pub catalog_delete_table: Counter,
     pub catalog_register_table: Counter,
     pub catalog_rename_table: Counter,
-    pub catalog_operation_errors: Counter,
-
-    // Auth counters
-    pub auth_api_key_success: Counter,
-    pub auth_api_key_failure: Counter,
-    pub auth_jwt_success: Counter,
-    pub auth_jwt_failure: Counter,
-
-    // Rate limiting
-    pub rate_limit_exceeded: Counter,
-
-    // Error counters by type
-    pub errors_400: Counter,
-    pub errors_401: Counter,
-    pub errors_403: Counter,
-    pub errors_404: Counter,
-    pub errors_409: Counter,
-    pub errors_429: Counter,
-    pub errors_500: Counter,
 }
 
 impl MetricsRegistry {
@@ -91,131 +94,166 @@ impl MetricsRegistry {
         Self::default()
     }
 
+    /// Records one answered request.
+    fn record(&self, method: &Method, route: &str, status: StatusCode, elapsed: Duration) {
+        let seconds = elapsed.as_secs_f64();
+        let bucket = BUCKETS
+            .iter()
+            .position(|bound| seconds <= *bound)
+            .unwrap_or(BUCKETS.len());
+
+        let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        if !requests.contains_key(route) {
+            requests.insert(route.to_string(), BTreeMap::new());
+        }
+        let stats = requests
+            .get_mut(route)
+            .expect("inserted above")
+            .entry(method_label(method))
+            .or_default();
+        *stats.by_status.entry(status.as_u16()).or_default() += 1;
+        stats.buckets[bucket] += 1;
+        stats.seconds += seconds;
+    }
+
+    /// The whole registry in the Prometheus text format.
     pub fn render(&self) -> String {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default() // Safe: returns Duration::ZERO if clock is before epoch
-            .as_secs();
+        // Writing to a `String` cannot fail, so the results are discarded.
+        let mut out = format!(
+            "# HELP rustberg_info Service information\n\
+             # TYPE rustberg_info gauge\n\
+             rustberg_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        );
 
-        format!(
-            r#"# HELP rustberg_info Service information
-# TYPE rustberg_info gauge
-rustberg_info{{version="{version}"}} 1
+        {
+            let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
 
-# HELP rustberg_build_timestamp_seconds Build timestamp in Unix epoch
-# TYPE rustberg_build_timestamp_seconds gauge
-rustberg_build_timestamp_seconds {timestamp}
+            out.push_str(
+                "\n# HELP rustberg_requests_total HTTP requests answered\n\
+                 # TYPE rustberg_requests_total counter\n",
+            );
+            for (route, methods) in requests.iter() {
+                for (method, stats) in methods {
+                    for (status, count) in &stats.by_status {
+                        let _ = writeln!(
+                            out,
+                            "rustberg_requests_total{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {count}"
+                        );
+                    }
+                }
+            }
 
-# HELP rustberg_requests_total Total number of HTTP requests
-# TYPE rustberg_requests_total counter
-rustberg_requests_total{{method="GET"}} {get}
-rustberg_requests_total{{method="POST"}} {post}
-rustberg_requests_total{{method="DELETE"}} {delete}
-rustberg_requests_total{{method="HEAD"}} {head}
+            out.push_str(
+                "\n# HELP rustberg_request_duration_seconds Time until the response headers were ready\n\
+                 # TYPE rustberg_request_duration_seconds histogram\n",
+            );
+            for (route, methods) in requests.iter() {
+                for (method, stats) in methods {
+                    let labels = format!("method=\"{method}\",route=\"{route}\"");
+                    let mut total = 0;
+                    for (bound, count) in BUCKETS.iter().zip(&stats.buckets) {
+                        total += count;
+                        let _ = writeln!(
+                            out,
+                            "rustberg_request_duration_seconds_bucket{{{labels},le=\"{bound}\"}} {total}"
+                        );
+                    }
+                    total += stats.buckets[BUCKETS.len()];
+                    let _ = writeln!(
+                        out,
+                        "rustberg_request_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {total}\n\
+                         rustberg_request_duration_seconds_sum{{{labels}}} {}\n\
+                         rustberg_request_duration_seconds_count{{{labels}}} {total}",
+                        stats.seconds
+                    );
+                }
+            }
+        }
 
-# HELP rustberg_catalog_operations_total Total catalog operations
-# TYPE rustberg_catalog_operations_total counter
-rustberg_catalog_operations_total{{operation="list_namespaces",result="success"}} {list_ns}
-rustberg_catalog_operations_total{{operation="create_namespace",result="success"}} {create_ns}
-rustberg_catalog_operations_total{{operation="delete_namespace",result="success"}} {delete_ns}
-rustberg_catalog_operations_total{{operation="list_tables",result="success"}} {list_tbl}
-rustberg_catalog_operations_total{{operation="create_table",result="success"}} {create_tbl}
-rustberg_catalog_operations_total{{operation="load_table",result="success"}} {load_tbl}
-rustberg_catalog_operations_total{{operation="load_table",result="not_modified"}} {load_tbl_304}
-rustberg_catalog_operations_total{{operation="commit_table",result="success"}} {commit_tbl}
-rustberg_catalog_operations_total{{operation="delete_table",result="success"}} {delete_tbl}
-rustberg_catalog_operations_total{{operation="register_table",result="success"}} {register_tbl}
-rustberg_catalog_operations_total{{operation="rename_table",result="success"}} {rename_tbl}
-rustberg_catalog_operations_total{{operation="any",result="error"}} {op_errors}
+        out.push_str(
+            "\n# HELP rustberg_catalog_operations_total Catalog operations that succeeded\n\
+             # TYPE rustberg_catalog_operations_total counter\n",
+        );
+        for (operation, result, counter) in [
+            ("list_namespaces", "success", &self.catalog_list_namespaces),
+            (
+                "create_namespace",
+                "success",
+                &self.catalog_create_namespace,
+            ),
+            (
+                "delete_namespace",
+                "success",
+                &self.catalog_delete_namespace,
+            ),
+            ("list_tables", "success", &self.catalog_list_tables),
+            ("create_table", "success", &self.catalog_create_table),
+            ("load_table", "success", &self.catalog_load_table),
+            (
+                "load_table",
+                "not_modified",
+                &self.catalog_load_table_not_modified,
+            ),
+            ("commit_table", "success", &self.catalog_commit_table),
+            ("delete_table", "success", &self.catalog_delete_table),
+            ("register_table", "success", &self.catalog_register_table),
+            ("rename_table", "success", &self.catalog_rename_table),
+        ] {
+            let _ = writeln!(
+                out,
+                "rustberg_catalog_operations_total{{operation=\"{operation}\",result=\"{result}\"}} {}",
+                counter.get()
+            );
+        }
+        out
+    }
+}
 
-# HELP rustberg_auth_attempts_total Authentication attempts
-# TYPE rustberg_auth_attempts_total counter
-rustberg_auth_attempts_total{{method="api_key",result="success"}} {api_key_ok}
-rustberg_auth_attempts_total{{method="api_key",result="failure"}} {api_key_fail}
-rustberg_auth_attempts_total{{method="jwt",result="success"}} {jwt_ok}
-rustberg_auth_attempts_total{{method="jwt",result="failure"}} {jwt_fail}
-
-# HELP rustberg_rate_limit_exceeded_total Rate limit exceeded counter
-# TYPE rustberg_rate_limit_exceeded_total counter
-rustberg_rate_limit_exceeded_total {rate_limit}
-
-# HELP rustberg_errors_total HTTP errors by status code
-# TYPE rustberg_errors_total counter
-rustberg_errors_total{{status="400"}} {err_400}
-rustberg_errors_total{{status="401"}} {err_401}
-rustberg_errors_total{{status="403"}} {err_403}
-rustberg_errors_total{{status="404"}} {err_404}
-rustberg_errors_total{{status="409"}} {err_409}
-rustberg_errors_total{{status="429"}} {err_429}
-rustberg_errors_total{{status="500"}} {err_500}
-"#,
-            version = env!("CARGO_PKG_VERSION"),
-            timestamp = timestamp,
-            get = self.requests_get.get(),
-            post = self.requests_post.get(),
-            delete = self.requests_delete.get(),
-            head = self.requests_head.get(),
-            list_ns = self.catalog_list_namespaces.get(),
-            create_ns = self.catalog_create_namespace.get(),
-            delete_ns = self.catalog_delete_namespace.get(),
-            list_tbl = self.catalog_list_tables.get(),
-            create_tbl = self.catalog_create_table.get(),
-            load_tbl = self.catalog_load_table.get(),
-            load_tbl_304 = self.catalog_load_table_not_modified.get(),
-            commit_tbl = self.catalog_commit_table.get(),
-            delete_tbl = self.catalog_delete_table.get(),
-            register_tbl = self.catalog_register_table.get(),
-            rename_tbl = self.catalog_rename_table.get(),
-            op_errors = self.catalog_operation_errors.get(),
-            api_key_ok = self.auth_api_key_success.get(),
-            api_key_fail = self.auth_api_key_failure.get(),
-            jwt_ok = self.auth_jwt_success.get(),
-            jwt_fail = self.auth_jwt_failure.get(),
-            rate_limit = self.rate_limit_exceeded.get(),
-            err_400 = self.errors_400.get(),
-            err_401 = self.errors_401.get(),
-            err_403 = self.errors_403.get(),
-            err_404 = self.errors_404.get(),
-            err_409 = self.errors_409.get(),
-            err_429 = self.errors_429.get(),
-            err_500 = self.errors_500.get(),
-        )
+/// A method is whatever token the client sent, so only the known ones are named.
+fn method_label(method: &Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "other",
     }
 }
 
 // ============================================================================
-// HTTP Handler
+// Middleware and handler
 // ============================================================================
 
-/// Metrics endpoint handler.
-///
-/// Returns Prometheus-formatted metrics in text format.
-///
-/// Example:
-/// ```bash
-/// curl http://localhost:8080/metrics
-/// ```
-///
-/// Response:
-/// ```text
-/// # HELP rustberg_requests_total Total HTTP requests
-/// # TYPE rustberg_requests_total counter
-/// rustberg_requests_total{method="GET"} 42
-/// ...
-/// ```
-pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let metrics_text = state.metrics.render();
+/// Counts and times every request. Belongs outermost, applied with
+/// `Router::layer` (which runs after routing, so the route template is known).
+pub async fn track_requests(
+    State(metrics): State<Arc<MetricsRegistry>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
 
+    let response = next.run(request).await;
+
+    let route = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+    metrics.record(&method, route, response.status(), started.elapsed());
+    response
+}
+
+/// Answers `GET /metrics`.
+pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
         StatusCode::OK,
         [("Content-Type", "text/plain; version=0.0.4")],
-        metrics_text,
+        state.metrics.render(),
     )
 }
-
-// ============================================================================
-// Router
-// ============================================================================
 
 /// Creates the metrics routes.
 pub fn create_routes(state: Arc<AppState>) -> Router {
@@ -224,61 +262,102 @@ pub fn create_routes(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::middleware::from_fn_with_state;
+    use tower::ServiceExt;
 
-    #[test]
-    fn test_counter_increment() {
-        let counter = Counter::default();
-        assert_eq!(counter.get(), 0);
-        counter.inc();
-        assert_eq!(counter.get(), 1);
-        counter.inc();
-        counter.inc();
-        assert_eq!(counter.get(), 3);
+    /// A router shaped like the real one: a nested route, and a refusal by a
+    /// layer beneath the counting one.
+    async fn answered(requests: &[(&str, &str)]) -> String {
+        let metrics = Arc::new(MetricsRegistry::new());
+        let nested = Router::new().route("/tables/{table}", get(|| async { "ok" }));
+        let app = Router::new()
+            .route("/refused", get(|| async { StatusCode::UNAUTHORIZED }))
+            .nest("/v1", nested)
+            .layer(from_fn_with_state(metrics.clone(), track_requests));
+        for (method, uri) in requests {
+            let request = Request::builder()
+                .method(*method)
+                .uri(*uri)
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap();
+        }
+        metrics.render()
     }
 
-    #[test]
-    fn test_metrics_registry_render() {
-        let registry = MetricsRegistry::new();
-        registry.requests_get.inc();
-        registry.requests_get.inc();
-        registry.auth_api_key_success.inc();
+    #[tokio::test]
+    async fn a_request_is_counted_by_method_route_template_and_status() {
+        let text = answered(&[
+            ("GET", "/v1/tables/payroll"),
+            ("GET", "/v1/tables/orders"),
+            ("GET", "/refused"),
+        ])
+        .await;
 
-        let output = registry.render();
-
-        // Verify Prometheus format basics
-        assert!(output.contains("# HELP"));
-        assert!(output.contains("# TYPE"));
-        assert!(output.contains("rustberg_info"));
-        assert!(output.contains("rustberg_requests_total"));
-        assert!(output.contains("rustberg_auth_attempts_total"));
-        assert!(output.contains("rustberg_rate_limit_exceeded_total"));
-
-        // Verify counters have correct values
-        assert!(output.contains(r#"rustberg_requests_total{method="GET"} 2"#));
         assert!(
-            output.contains(r#"rustberg_auth_attempts_total{method="api_key",result="success"} 1"#)
+            text.contains(
+                r#"rustberg_requests_total{method="GET",route="/v1/tables/{table}",status="200"} 2"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"rustberg_requests_total{method="GET",route="/refused",status="401"} 1"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"rustberg_request_duration_seconds_count{method="GET",route="/v1/tables/{table}"} 2"#
+            ),
+            "{text}"
+        );
+        // The endpoint is public: a table's name must not reach it.
+        assert!(!text.contains("payroll"), "{text}");
+    }
+
+    /// Paths and methods a client invents must not each become a series.
+    #[tokio::test]
+    async fn invented_paths_and_methods_share_one_series() {
+        let text = answered(&[("BREW", "/a"), ("STEEP", "/b"), ("POUR", "/c")]).await;
+        assert!(
+            text.contains(
+                r#"rustberg_requests_total{method="other",route="unmatched",status="404"} 3"#
+            ),
+            "{text}"
         );
     }
 
     #[test]
-    fn test_metrics_include_version() {
-        let registry = MetricsRegistry::new();
-        let output = registry.render();
-        assert!(output.contains(env!("CARGO_PKG_VERSION")));
+    fn buckets_are_cumulative_and_end_at_the_count() {
+        let metrics = MetricsRegistry::new();
+        for millis in [1, 40, 60_000] {
+            metrics.record(
+                &Method::GET,
+                "/x",
+                StatusCode::OK,
+                Duration::from_millis(millis),
+            );
+        }
+        let text = metrics.render();
+        for (bound, count) in [("0.001", 1), ("0.05", 2), ("30", 2), ("+Inf", 3)] {
+            let line = format!(
+                "rustberg_request_duration_seconds_bucket{{method=\"GET\",route=\"/x\",le=\"{bound}\"}} {count}\n"
+            );
+            assert!(text.contains(&line), "missing {line}in:\n{text}");
+        }
     }
 
     #[test]
-    fn test_metrics_timestamp_safety() {
-        // This test verifies that render() doesn't panic even with edge cases
-        let registry = MetricsRegistry::new();
-        let output = registry.render();
-        assert!(output.contains("rustberg_build_timestamp_seconds"));
+    fn catalog_operations_are_rendered() {
+        let metrics = MetricsRegistry::new();
+        metrics.catalog_load_table.inc();
+        assert!(metrics.render().contains(
+            r#"rustberg_catalog_operations_total{operation="load_table",result="success"} 1"#
+        ));
     }
 }

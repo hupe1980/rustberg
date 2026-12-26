@@ -1,7 +1,10 @@
 +++
 title = "Library"
-description = "Using Rustberg as a Rust crate: the catalog, Cedar policy and credential vending in-process, no server."
+description = "Use Rustberg as a Rust crate: an Apache Iceberg catalog with Cedar policy in your process, with or without the REST API."
 weight = 14
+
+[extra]
+seo_title = "Embed an Iceberg catalog in a Rust service"
 +++
 The catalog, policy engine and credential vending as Rust types: the server's
 operations, authorized the same way, with no router.
@@ -10,7 +13,7 @@ operations, authorized the same way, with no router.
 
 ```rust
 let app = App::builder()
-    .with_catalog_url("file:///var/lib/rustberg/catalog.redb")
+    .with_catalog_url("file:///var/lib/rustberg/data")   // a directory, or postgres://…
     .with_warehouse_location("s3://acme/warehouse")
     .with_policies(std::fs::read_to_string("policies.cedar")?)
     .build()
@@ -26,6 +29,23 @@ From there, either:
 
 Both are the **same operations over the same authorization guard**, not two
 implementations.
+
+**Cedar decides from the first line.** Without `with_policies` the shipped
+policy set applies: `admin`, `writer` and `reader` within the caller's own
+tenant, and nothing for anyone else. For a test that wants no policy at all, say
+so with `.with_open_access()`; `build()` refuses it beside policies, keys or an
+authenticator.
+
+### Shutting down
+
+```rust
+app.shutdown().await;
+```
+
+This waits for changes still being applied, delivers queued events, flushes the
+audit trail and closes the catalog, so the redb file can be opened again by the
+next process or the next test. It is bounded, covers every clone of the `App`,
+and may be called twice. A catalog call made afterwards is an error.
 
 ---
 
@@ -52,6 +72,47 @@ let events = TableIdent::new(
 
 let table = session.load_table(&events).await?;
 let tables = session.list_tables(events.namespace(), page(100)).await?;
+```
+
+### Namespaces
+
+```rust
+let web = NamespaceIdent::from_vec(vec!["analytics".into(), "web".into()])?;
+
+session.create_namespace(&web, HashMap::new()).await?;
+let page_of_namespaces = session.list_namespaces(None, page(100)).await?;
+```
+
+The caller's tenant owns a top-level namespace it creates. A nested one belongs
+to its parent's owner, who therefore decides whether it may be created.
+
+### Creating, staging and committing tables
+
+| Method | Does |
+|---|---|
+| `create_table` | Creates a table |
+| `stage_table` | Prepares one and records nothing under its name; a commit creates it |
+| `commit_table` | One table, compare-and-swap |
+| `commit_transaction` | Several tables: all advance or none does |
+| `register_table` | Adopts an existing metadata file |
+| `unregister_table` | Forgets a table and returns it, last commit included; files stay |
+| `drop_table`, `rename_table` | As over HTTP |
+
+`commit_transaction` creates staged tables as well as updating existing ones, so
+several new tables can appear together, already holding data:
+
+```rust
+let orders = session.stage_table(&web, orders_creation).await?;
+let items  = session.stage_table(&web, items_creation).await?;
+
+// … write the data files …
+
+session
+    .commit_transaction(vec![
+        TableCommit::create(orders.identifier().clone(), order_updates),
+        TableCommit::create(items.identifier().clone(), item_updates),
+    ])
+    .await?;
 ```
 
 ### Views, including writing them
@@ -90,10 +151,11 @@ Rustberg does not authenticate an in-process caller; your host already has.
 configure**, tried in order:
 
 - `with_jwt_config`: OIDC
-- `build_with_api_keys`: API keys
+- `with_api_keys`: API keys
 - `with_authenticator`: your own
 
-Configuring nothing leaves every caller anonymous and logs a warning at startup.
+Configuring nothing leaves every caller anonymous, which the shipped policies
+refuse, and logs a warning when the router is built.
 A configured mechanism that cannot be built (e.g. OIDC without an audience) fails
 `build()`.
 
@@ -172,10 +234,10 @@ Four HTTP-only features are absent:
 | Delegation negotiation | `X-Iceberg-Access-Delegation` is a request header. |
 | Storage access | An in-process host reads its own storage; there is nothing to vend or sign. |
 
-### The one real asymmetry
+### Restrictions are reported, not enforced
 
 Over HTTP, a table under a `@row_filter` or `@column_mask` is refused storage
-access ([invariant 4](@/docs/security.md)). In-process **there is no credential
+access ([why](@/docs/authorization.md#what-an-annotation-actually-does)). In-process **there is no credential
 to withhold**: your host already has its storage access.
 
 The restriction is therefore *reported*, not enforced. A host that reads table
@@ -206,11 +268,45 @@ let session = app.as_principal(principal);       // in-process work
 let router  = app.clone().into_router();          // and the REST API
 ```
 
+By default the router limits only repeated failed logins. Request quotas are the
+host's choice, with `with_rate_limit_config`.
+
+---
+
+## Testing against it
+
+No port and no process: call the router directly with
+[`tower::ServiceExt::oneshot`](https://docs.rs/tower/latest/tower/trait.ServiceExt.html).
+Test a refusal as well as a success, since a policy that permits everything
+passes every other test.
+
+```rust
+use tower::ServiceExt;
+
+let (key, secret) = ApiKeyBuilder::new("analyst", "acme").with_role("reader").build();
+let app = App::builder()
+    .with_catalog_url("memory://")
+    .with_warehouse_location("memory://warehouse")
+    .with_api_keys([key])
+    .build()
+    .await?;
+
+let request = Request::post("/v1/namespaces")
+    .header("X-API-Key", &*secret)
+    .header("Content-Type", "application/json")
+    .body(Body::from(r#"{"namespace":["analytics"]}"#))?;
+
+let response = app.clone().into_router().oneshot(request).await?;
+assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+app.shutdown().await;
+```
+
 ---
 
 ## Next Steps
 
 - [Authorization](@/docs/authorization.md) - the policies a session evaluates
 - [Federation](@/docs/federation.md) - mounting several catalogs
-- [Security](@/docs/security.md) - the invariants, and what they rest on
+- [Security](@/docs/security.md) - what is enforced, and where enforcement stops
 - [API Reference](@/docs/api.md) - the HTTP surface

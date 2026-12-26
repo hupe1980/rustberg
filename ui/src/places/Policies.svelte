@@ -60,7 +60,12 @@
     saveError = "";
     try {
       const previous = current!.sequence;
-      current = (await call<PolicyRevision>("PUT", "/management/v1/policies", { source: draft, note: note || undefined })).data;
+      current = (await call<PolicyRevision>("PUT", "/management/v1/policies", {
+        source: draft,
+        note: note || undefined,
+        // The revision this draft was written against: a change somebody else made since is not undone unseen.
+        expected_sequence: previous,
+      })).data;
       reviewing = false;
       editing = false;
       note = "";
@@ -68,7 +73,13 @@
     } catch (e) {
       const err = e as ApiError;
       if (err.status === 403) readOnly = true;
-      saveError = err.status === 403 ? "You may read this policy set but not change it." : err.message;
+      if (err.status === 409) {
+        // The draft stays; the review now compares it with what is in force.
+        await load();
+        saveError = `Revision ${current!.sequence} was installed while you were editing. The changes shown are now against it: check them, then save again.`;
+      } else {
+        saveError = err.status === 403 ? "You may read this policy set but not change it." : err.message;
+      }
     } finally {
       saving = false;
     }

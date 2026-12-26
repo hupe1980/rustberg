@@ -177,6 +177,13 @@ pub enum AppError {
     Protected(String),
 
     // ========================================================================
+    // 413 Content Too Large
+    // ========================================================================
+    /// The request body is larger than this server accepts.
+    #[error("{0}")]
+    PayloadTooLarge(String),
+
+    // ========================================================================
     // 429 Too Many Requests
     // ========================================================================
     /// The caller exceeded its rate limit.
@@ -222,6 +229,9 @@ pub const NOT_FOUND_TYPE: &str = "NotFoundException";
 /// Error type for a routed path called with the wrong method. See
 /// [`NOT_FOUND_TYPE`].
 pub const METHOD_NOT_ALLOWED_TYPE: &str = "MethodNotAllowedException";
+
+/// The `type` when a request ran out of time and its change may have been made.
+pub const COMMIT_STATE_UNKNOWN_TYPE: &str = "CommitStateUnknownException";
 
 /// The **only** `type` a rejected credential is answered with.
 ///
@@ -304,6 +314,9 @@ impl AppError {
             | AppError::NamespaceNotEmpty(_)
             | AppError::Protected(_) => StatusCode::CONFLICT,
 
+            // 413 Content Too Large
+            AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+
             // 429 Too Many Requests
             AppError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
 
@@ -321,7 +334,7 @@ impl AppError {
     /// Returns the error type string for the response body.
     pub fn error_type(&self) -> &'static str {
         match self {
-            AppError::BadRequest(_) => "BadRequestException",
+            AppError::BadRequest(_) | AppError::PayloadTooLarge(_) => "BadRequestException",
             AppError::InvalidArgument(_) => "IllegalArgumentException",
             AppError::Unauthenticated | AppError::InvalidCredentials => UNAUTHORIZED_TYPE,
             AppError::Forbidden(_) => "ForbiddenException",
@@ -365,15 +378,10 @@ impl From<crate::auth::AuthError> for AppError {
             // to prevent credential enumeration attacks
             AuthError::InvalidCredentials(_)
             | AuthError::TokenExpired
-            | AuthError::MalformedToken(_)
             | AuthError::ApiKeyNotFound
             | AuthError::ApiKeyDisabled
-            | AuthError::ExpiredCredentials
             | AuthError::InvalidToken(_) => AppError::InvalidCredentials,
             AuthError::Forbidden(msg) => AppError::Forbidden(msg),
-            AuthError::ResourceNotFound(msg) => AppError::NoSuchNamespace(msg),
-            AuthError::RateLimitExceeded => AppError::RateLimited,
-            AuthError::StorageError(msg) => AppError::StorageError(msg),
             AuthError::External(msg) => {
                 AppError::ServiceUnavailable(format!("External service error: {}", msg))
             }
@@ -389,6 +397,12 @@ impl From<crate::auth::AuthError> for AppError {
 impl From<iceberg::Error> for AppError {
     fn from(err: iceberg::Error) -> Self {
         use iceberg::ErrorKind;
+
+        if std::error::Error::source(&err)
+            .is_some_and(|source| source.is::<crate::catalog::CatalogClosed>())
+        {
+            return AppError::ServiceUnavailable(err.message().to_string());
+        }
 
         match err.kind() {
             // Matched on kind, never on message text: a status code that
@@ -856,6 +870,7 @@ mod tests {
             .chain([
                 NOT_FOUND_TYPE.to_string(),
                 METHOD_NOT_ALLOWED_TYPE.to_string(),
+                COMMIT_STATE_UNKNOWN_TYPE.to_string(),
                 UNAUTHORIZED_TYPE.to_string(),
                 RATE_LIMITED_TYPE.to_string(),
             ])

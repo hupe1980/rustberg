@@ -351,7 +351,8 @@ async fn lists_only_direct_children() {
         .await
         .expect("list")
         .into_items();
-    assert_eq!(children, vec![child], "only the direct child");
+    assert_eq!(children.len(), 1, "only the direct child");
+    assert_eq!(children[0].name(), &child, "only the direct child");
 }
 
 // ── Tables ──────────────────────────────────────────────────────────────
@@ -555,14 +556,14 @@ async fn multi_table_commit_is_atomic() {
 
     catalog
         .commit_tables_atomic(vec![
-            (
+            rustberg::catalog::TableCommit::new(
                 first.clone(),
                 vec![],
                 vec![TableUpdate::SetProperties {
                     updates: HashMap::from([("batch".to_string(), "1".to_string())]),
                 }],
             ),
-            (
+            rustberg::catalog::TableCommit::new(
                 second.clone(),
                 vec![],
                 vec![TableUpdate::SetProperties {
@@ -601,14 +602,14 @@ async fn multi_table_commit_rolls_back_on_one_failure() {
 
     let result = catalog
         .commit_tables_atomic(vec![
-            (
+            rustberg::catalog::TableCommit::new(
                 good.clone(),
                 vec![],
                 vec![TableUpdate::SetProperties {
                     updates: HashMap::from([("applied".to_string(), "yes".to_string())]),
                 }],
             ),
-            (
+            rustberg::catalog::TableCommit::new(
                 bad.clone(),
                 vec![iceberg::TableRequirement::UuidMatch {
                     uuid: uuid::Uuid::new_v4(),
@@ -639,7 +640,22 @@ async fn reports_healthy_while_the_database_is_up() {
 
     let health = catalog.storage_health_check().await.expect("health");
     assert!(health.healthy);
-    assert_eq!(health.backend_type, "postgres");
+    assert_eq!(
+        health.backend_type, "file",
+        "the warehouse is what is named"
+    );
+}
+
+/// A closed catalog answers, and the answer is that it is not ready.
+#[tokio::test]
+#[ignore = "requires Docker; run with --ignored"]
+async fn reports_unhealthy_once_the_database_is_closed() {
+    let db = TestDb::start().await;
+    let catalog = db.catalog().await;
+    catalog.close().await;
+
+    let health = catalog.storage_health_check().await.expect("health");
+    assert!(!health.healthy);
 }
 
 // ── Keyset paging ───────────────────────────────────────────────────────
@@ -738,7 +754,11 @@ async fn paging_namespaces_counts_only_direct_children() {
         "the limit must count direct children"
     );
     for entry in &page.entries {
-        assert_eq!(entry.item.len(), 2, "a grandchild leaked into the page");
+        assert_eq!(
+            entry.item.name().len(),
+            2,
+            "a grandchild leaked into the page"
+        );
     }
     assert!(page.next.is_some(), "a third child remains");
 
@@ -756,7 +776,7 @@ async fn paging_namespaces_counts_only_direct_children() {
             )
             .await
             .expect("list");
-        seen.extend(page.entries.iter().map(|e| e.item.join(".")));
+        seen.extend(page.entries.iter().map(|e| e.item.name().join(".")));
         match &page.next {
             Some(next) => cursor = Some(next.clone()),
             None => break,
@@ -823,8 +843,16 @@ async fn opposing_multi_table_commits_do_not_deadlock() {
             tokio::spawn(async move {
                 catalog
                     .commit_tables_atomic(vec![
-                        (a, vec![], vec![set_property("round", round)]),
-                        (b, vec![], vec![set_property("round", round)]),
+                        rustberg::catalog::TableCommit::new(
+                            a,
+                            vec![],
+                            vec![set_property("round", round)],
+                        ),
+                        rustberg::catalog::TableCommit::new(
+                            b,
+                            vec![],
+                            vec![set_property("round", round)],
+                        ),
                     ])
                     .await
             })
@@ -837,8 +865,16 @@ async fn opposing_multi_table_commits_do_not_deadlock() {
                 catalog
                     .commit_tables_atomic(vec![
                         // Deliberately the other way round.
-                        (b, vec![], vec![set_property("reverse", round)]),
-                        (a, vec![], vec![set_property("reverse", round)]),
+                        rustberg::catalog::TableCommit::new(
+                            b,
+                            vec![],
+                            vec![set_property("reverse", round)],
+                        ),
+                        rustberg::catalog::TableCommit::new(
+                            a,
+                            vec![],
+                            vec![set_property("reverse", round)],
+                        ),
                     ])
                     .await
             })
@@ -1043,7 +1079,11 @@ async fn a_policy_change_on_one_replica_reaches_another() {
         CedarAuthorizer::new(&seeded.source).expect("seeded policy compiles"),
         seeded.sequence,
     ));
-    let _poller = spawn_policy_poller(reader_store, follower.clone(), Duration::from_millis(50));
+    let _poller = spawn_policy_poller(
+        reader_store.clone(),
+        follower.clone(),
+        Duration::from_millis(50),
+    );
 
     let before = follower.policy_set_version();
     assert_eq!(follower.loaded_sequence(), seeded.sequence);
@@ -1155,7 +1195,7 @@ async fn listings_come_back_in_byte_order() {
         .expect("list")
         .into_items()
         .into_iter()
-        .map(|ns| ns.join("."))
+        .map(|ns| ns.name().join("."))
         .collect();
 
     let mut expected: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
@@ -1196,7 +1236,7 @@ async fn paging_visits_every_name_exactly_once() {
             .expect("list");
         let next = page.next.clone();
         for entry in &page.entries {
-            seen.push(entry.item.join("."));
+            seen.push(entry.item.name().join("."));
         }
         match next {
             Some(next) => cursor = Some(next),

@@ -95,10 +95,9 @@ impl Cluster {
             .with_default_tenant_id("acme")
             .with_policies(POLICIES)
             .with_api_keys(keys)
-            .build_with_api_keys()
+            .build()
             .await
             .expect("build replica")
-            .0
     }
 }
 
@@ -219,11 +218,6 @@ async fn a_table_created_on_one_replica_is_visible_on_the_other() {
     );
 }
 
-/// Spark's CTAS, staged on one replica and committed on another.
-///
-/// This is the property that decides whether staged creation works behind a
-/// load balancer at all. Holding staged metadata in process memory would pass
-/// every single-node test and fail here.
 /// A retry that lands on a different replica must not execute a second time.
 ///
 /// The idempotency cache is in-process, so before it was backed by the shared
@@ -276,6 +270,148 @@ async fn an_idempotent_retry_on_another_replica_executes_once() {
     );
 }
 
+/// Sends a keyed `POST` and returns the status and whether it was a replay.
+async fn send_keyed(
+    app: &App,
+    uri: &str,
+    api_key: &str,
+    idempotency_key: &str,
+    body: serde_json::Value,
+) -> (StatusCode, bool) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("X-API-Key", api_key)
+        .header("Idempotency-Key", idempotency_key)
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().into_router().oneshot(request).await.unwrap();
+    let replayed = response.headers().contains_key("idempotency-key-used");
+    (response.status(), replayed)
+}
+
+/// Attempts that race on two replicas are one operation: one executes, and the
+/// others wait for its answer rather than meet the `409` it caused.
+#[tokio::test]
+#[ignore = "requires Docker; run with --ignored"]
+async fn attempts_racing_across_replicas_execute_once() {
+    let cluster = Cluster::start().await;
+    let (admin_key, admin) = key("admin", "admin");
+    let first = cluster.replica(vec![admin_key.clone()]).await;
+    let second = cluster.replica(vec![admin_key]).await;
+
+    for round in 0..10 {
+        let body = json!({ "namespace": [format!("race{round}")] });
+        let id = format!("race-{round}");
+        let attempt = |app| send_keyed(app, "/v1/namespaces", &admin, &id, body.clone());
+        let (a, b, c, d) = tokio::join!(
+            attempt(&first),
+            attempt(&second),
+            attempt(&first),
+            attempt(&second)
+        );
+        let answers = [a, b, c, d];
+        assert!(
+            answers.iter().all(|(status, _)| *status == StatusCode::OK),
+            "round {round}: {answers:?}"
+        );
+        assert_eq!(
+            answers.iter().filter(|(_, replayed)| !replayed).count(),
+            1,
+            "round {round}: exactly one attempt executes: {answers:?}"
+        );
+    }
+}
+
+/// A key names one request on every replica, and a refusal is as final as a
+/// success.
+#[tokio::test]
+#[ignore = "requires Docker; run with --ignored"]
+async fn a_key_means_the_same_on_every_replica() {
+    let cluster = Cluster::start().await;
+    let (admin_key, admin) = key("admin", "admin");
+    let first = cluster.replica(vec![admin_key.clone()]).await;
+    let second = cluster.replica(vec![admin_key]).await;
+    let create = |app, id, name: &str| {
+        send_keyed(
+            app,
+            "/v1/namespaces",
+            &admin,
+            id,
+            json!({ "namespace": [name] }),
+        )
+    };
+
+    assert_eq!(create(&first, "k1", "one").await, (StatusCode::OK, false));
+    assert_eq!(
+        create(&second, "k1", "two").await.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the key already names another request"
+    );
+
+    assert_eq!(
+        create(&first, "k2", "one").await,
+        (StatusCode::CONFLICT, false)
+    );
+    assert_eq!(
+        create(&second, "k2", "one").await,
+        (StatusCode::CONFLICT, true),
+        "the refusal is replayed"
+    );
+}
+
+/// Edits of one namespace's properties from two replicas all survive.
+#[tokio::test]
+#[ignore = "requires Docker; run with --ignored"]
+async fn property_updates_from_two_replicas_all_survive() {
+    let cluster = Cluster::start().await;
+    let (admin_key, admin) = key("admin", "admin");
+    let first = cluster.replica(vec![admin_key.clone()]).await;
+    let second = cluster.replica(vec![admin_key]).await;
+
+    let (status, body) = send(
+        &first,
+        Method::POST,
+        "/v1/namespaces",
+        &admin,
+        Some(json!({ "namespace": ["shared"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let edits = (0..20).map(|i| {
+        let app = if i % 2 == 0 { &first } else { &second };
+        let admin = &admin;
+        async move {
+            send(
+                app,
+                Method::POST,
+                "/v1/namespaces/shared/properties",
+                admin,
+                Some(json!({ "updates": { format!("key{i}"): "set" } })),
+            )
+            .await
+        }
+    });
+    for (status, body) in futures::future::join_all(edits).await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (_, body) = send(&second, Method::GET, "/v1/namespaces/shared", &admin, None).await;
+    let properties = parse(&body)["properties"].clone();
+    let lost: Vec<_> = (0..20)
+        .map(|i| format!("key{i}"))
+        .filter(|key| properties[key] != "set")
+        .collect();
+    assert!(lost.is_empty(), "lost {lost:?} of {properties}");
+}
+
+/// Spark's CTAS, staged on one replica and committed on another.
+///
+/// This is the property that decides whether staged creation works behind a
+/// load balancer at all. Holding staged metadata in process memory would pass
+/// every single-node test and fail here.
 #[tokio::test]
 #[ignore = "requires Docker; run with --ignored"]
 async fn a_table_staged_on_one_replica_commits_on_the_other() {
@@ -440,8 +576,7 @@ async fn a_revocation_on_one_replica_reaches_the_other() {
 ///
 /// Asserted on what each replica *enforces* — `sequence` — and not on
 /// `latest_sequence`, which both read from the shared store and would therefore
-/// agree even if neither had converged. An earlier version of this test made
-/// exactly that mistake and passed with the poller disabled.
+/// agree even if neither had converged.
 #[tokio::test]
 #[ignore = "requires Docker; run with --ignored"]
 async fn replicas_converge_on_one_policy_version() {
@@ -715,10 +850,9 @@ async fn a_postgres_backed_mount_works_across_replicas() {
                     owner: "acme".to_string(),
                     warehouse: Some(mount_warehouse_url),
                 }])
-                .build_with_api_keys()
+                .build()
                 .await
                 .expect("build replica")
-                .0
         }
     };
 

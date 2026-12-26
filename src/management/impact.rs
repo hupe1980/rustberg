@@ -19,7 +19,8 @@
 //! Principals that exist only in an identity provider cannot be listed, so the
 //! subjects come from the two policy texts: every principal a scope names
 //! exactly, one member of each group a scope names, and one member of no group.
-//! All in the asker's tenant. Tables are the ones the asker may read. The
+//! All in the asker's tenant, asking with no source address, purpose or grant.
+//! Tables are the ones the asker may read. The
 //! answer names both, and a fixed bound on evaluations cuts — and says so —
 //! rather than running unbounded. It is exact for what it lists and a proof for
 //! nobody else; the analyser in CI is the proof.
@@ -34,7 +35,8 @@ use crate::app::AppState;
 use crate::auth::filter_alignment::Enforcement;
 use crate::auth::{
     Action, AuthMethod, AuthenticatedPrincipal, Authorizer, AuthzContext, CedarAuthorizer,
-    NamedPrincipals, Principal, PrincipalBuilder, PrincipalType, RequestFacts, Resource,
+    NamedPrincipals, Principal, PrincipalBuilder, PrincipalType, RequestContext, RequestFacts,
+    Resource,
 };
 use crate::catalog::PageRequest;
 use crate::catalog::v1::guard;
@@ -104,7 +106,8 @@ pub struct Side {
     pub header: String,
 }
 
-const NOTE: &str = "Exact for the principals and tables listed; not a proof for anyone else.";
+const NOTE: &str = "Exact for the principals and tables listed, with no source address, purpose or \
+                    grant; not a proof for anyone else.";
 
 /// `POST /management/v1/policies/impact`
 ///
@@ -126,14 +129,7 @@ pub async fn impact(
         )
     })?;
 
-    guard::authorize_new(
-        &state,
-        &asker,
-        &request,
-        Resource::policy_set(asker.tenant_id()),
-        Action::Read,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &asker, &request, Action::Read).await?;
 
     let candidate = CedarAuthorizer::new(&payload.source).map_err(|e| {
         AppError::BadRequest(format!("The submitted policy set is not usable: {e}"))
@@ -156,7 +152,7 @@ pub async fn impact(
     }
     let subjects = subjects(&named, asker.tenant_id());
 
-    let tables = readable_tables(&state, &asker).await?;
+    let tables = readable_tables(&state, &asker, &request).await?;
     // Counted before anything is evaluated: the policy set's rows first, then
     // as many whole tables as the rest of the bound allows.
     let checked_tables = tables_within_bound(subjects.len(), tables.len(), MAX_EVALUATIONS);
@@ -169,7 +165,7 @@ pub async fn impact(
         for action in POLICY_ACTIONS {
             let context = AuthzContext::new(
                 principal.clone(),
-                Resource::policy_set(asker.tenant_id()),
+                Resource::policy_set(state.default_tenant_id()),
                 action.clone(),
             );
             evaluations += 1;
@@ -190,16 +186,21 @@ pub async fn impact(
     let mut loaded = BTreeMap::new();
     for (namespace, name, owner) in tables.iter().take(checked_tables) {
         let display = format!("{}.{name}", namespace.join("."));
+        let ident = iceberg::TableIdent::new(namespace.clone(), name.clone());
+        let labels = state.catalog.table_governance(&ident).await?.labels;
         for (subject, principal) in &subjects {
             for action in TABLE_ACTIONS {
                 let context = AuthzContext::new(
                     principal.clone(),
-                    Resource::table(owner, namespace.to_vec(), name),
+                    Resource::table(owner, namespace.to_vec(), name)
+                        .with_tags(labels.object_labels.clone()),
                     action.clone(),
                 );
                 evaluations += 1;
-                let before = state.authorizer.decide(&context).await;
-                let after = Authorizer::decide(&candidate, &context).await;
+                let mut before = state.authorizer.decide(&context).await;
+                let mut after = Authorizer::decide(&candidate, &context).await;
+                before.obligations.settle_labels(&labels);
+                after.obligations.settle_labels(&labels);
                 let change = match (before.is_allowed(), after.is_allowed()) {
                     (false, true) => "gains",
                     (true, false) => "loses",
@@ -212,7 +213,6 @@ pub async fn impact(
                 };
                 let (mut before_side, mut after_side) = (None, None);
                 if action == Action::Read {
-                    let ident = iceberg::TableIdent::new(namespace.clone(), name.clone());
                     if !loaded.contains_key(&display) {
                         loaded.insert(display.clone(), state.catalog.load_table(&ident).await.ok());
                     }
@@ -343,12 +343,13 @@ fn subjects(named: &NamedPrincipals, tenant: &str) -> Vec<(Subject, Principal)> 
     out
 }
 
-/// Every table the asker may read, with its namespace's owner. Asked with
-/// `permits`, which records nothing: the asker's own `Read` on the policy set
+/// Every table the asker may read, with its namespace's owner. Asked as a
+/// listing asks, which records nothing: the asker's own `Read` on the policy set
 /// is the recorded decision, and a row per table would bury it.
 async fn readable_tables(
     state: &AppState,
     asker: &Principal,
+    asked: &RequestContext,
 ) -> Result<Vec<(iceberg::NamespaceIdent, String, String)>> {
     let mut out = Vec::new();
     let mut queue: Vec<Option<iceberg::NamespaceIdent>> = vec![None];
@@ -364,8 +365,9 @@ async fn readable_tables(
                 .list_namespaces(parent.as_ref(), &request)
                 .await?;
             for entry in &page.entries {
-                if seen.insert(entry.item.clone()) {
-                    queue.push(Some(entry.item.clone()));
+                let name = entry.item.name();
+                if seen.insert(name.clone()) {
+                    queue.push(Some(name.clone()));
                 }
             }
             match page.next {
@@ -382,12 +384,8 @@ async fn readable_tables(
             let page = state.catalog.list_tables(&namespace, &request).await?;
             for entry in page.entries {
                 let name = entry.item.name().to_string();
-                let context = AuthzContext::new(
-                    asker.clone(),
-                    Resource::table(&owner, namespace.to_vec(), &name),
-                    Action::Read,
-                );
-                if state.authorizer.permits(&context).await {
+                let target = guard::Target::Table(&name);
+                if guard::can_see(state, asker, asked, &owner, &namespace, target).await {
                     out.push((namespace.clone(), name, owner.clone()));
                 }
             }
@@ -425,32 +423,6 @@ fn side(grade: &Enforcement) -> Side {
 
 fn action_name(action: &Action) -> &'static str {
     action.cedar_name()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The bound cuts whole tables, and never exceeds the evaluations it
-    /// promises.
-    #[test]
-    fn a_bound_cuts_and_says_so() {
-        let (subjects, tables) = (10, 10_000);
-        let checked = tables_within_bound(subjects, tables, MAX_EVALUATIONS);
-        assert!(checked < tables, "a large catalog is cut");
-        let evaluations =
-            subjects * POLICY_ACTIONS.len() + checked * subjects * TABLE_ACTIONS.len();
-        assert!(evaluations <= MAX_EVALUATIONS, "{evaluations}");
-        assert!(
-            evaluations + subjects * TABLE_ACTIONS.len() > MAX_EVALUATIONS,
-            "and it uses the bound rather than stopping early"
-        );
-        assert_eq!(
-            tables_within_bound(3, 40, MAX_EVALUATIONS),
-            40,
-            "a small catalog is whole"
-        );
-    }
 }
 
 // ============================================================================
@@ -494,14 +466,7 @@ pub async fn access(
     let admin = state.policy_admin.as_ref().ok_or_else(|| {
         AppError::NotSupported("Policy administration is not available here.".to_string())
     })?;
-    guard::authorize_new(
-        &state,
-        &asker,
-        &request,
-        Resource::policy_set(asker.tenant_id()),
-        Action::Read,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &asker, &request, Action::Read).await?;
     let name = table.name().to_string();
     let authorized = guard::authorize(
         &state,
@@ -560,4 +525,30 @@ pub async fn access(
         rows,
         note: "For the principals the rules in force name; not a proof for anyone else.",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bound cuts whole tables, and never exceeds the evaluations it
+    /// promises.
+    #[test]
+    fn a_bound_cuts_and_says_so() {
+        let (subjects, tables) = (10, 10_000);
+        let checked = tables_within_bound(subjects, tables, MAX_EVALUATIONS);
+        assert!(checked < tables, "a large catalog is cut");
+        let evaluations =
+            subjects * POLICY_ACTIONS.len() + checked * subjects * TABLE_ACTIONS.len();
+        assert!(evaluations <= MAX_EVALUATIONS, "{evaluations}");
+        assert!(
+            evaluations + subjects * TABLE_ACTIONS.len() > MAX_EVALUATIONS,
+            "and it uses the bound rather than stopping early"
+        );
+        assert_eq!(
+            tables_within_bound(3, 40, MAX_EVALUATIONS),
+            40,
+            "a small catalog is whole"
+        );
+    }
 }

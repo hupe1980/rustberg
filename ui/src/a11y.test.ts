@@ -1,4 +1,4 @@
-// SC-001/002/003 against the real App, mounted in happy-dom with the API stubbed: axe on every place
+// The real App, mounted in happy-dom with the API stubbed: axe on every place
 // and sheet, and two scripted walks that count the clicks a person needs. Colour contrast needs layout,
 // which happy-dom has not got; contrast.test.ts checks it for both schemes from the tokens instead.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -69,7 +69,9 @@ const pendingGrant = () => ({
 let review: Record<string, unknown>[] = [];
 
 const asked: string[] = [];
-function route(method: string, path: string, body?: string, signedIn = true): [number, unknown] {
+function route(method: string, url: string, body?: string, signedIn = true): [number, unknown] {
+  // Every listing here is one page long, and the console asks for the first by its empty token.
+  const path = url.replace(/[?&]pageToken=$/, "");
   asked.push(path);
   if (!signedIn) return [401, { error: { message: "Sign in first.", type: "NotAuthorized", code: 401 } }];
   if (path === "/auth/context") return [200, who];
@@ -90,7 +92,9 @@ function route(method: string, path: string, body?: string, signedIn = true): [n
   if (path === "/v1/namespaces/sales/tables/orders") return [200, orders];
   if (path === "/management/v1/policies" && method === "GET") return [200, current];
   if (path === "/management/v1/policies" && method === "PUT") {
-    const { source, note } = JSON.parse(body!);
+    const { source, note, expected_sequence } = JSON.parse(body!);
+    if (expected_sequence !== current.sequence)
+      return [409, { error: { message: "A newer revision is in force.", type: "CommitFailedException", code: 409 } }];
     puts.push(source);
     current = policy(current.sequence + 1, source, note);
     return [200, current];
@@ -247,7 +251,7 @@ describe("accessibility (axe, every place and sheet)", () => {
     await click(/Go to/);
     expect(document.querySelector('[role="combobox"]')).not.toBeNull();
     expect(await violations()).toEqual([]);
-  });
+  }, 20_000);
 });
 
 describe("labels", () => {
@@ -295,7 +299,7 @@ describe("enforcement, seen", () => {
     field.value = "carol";
     field.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
-    // SR-004 (enforcement-grade): a preview sends only the what-if, with the signed-in credential.
+    // A preview sends only the what-if, with the signed-in credential.
     const seen: { path: string; auth: string | undefined }[] = [];
     const real = globalThis.fetch;
     vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
@@ -331,7 +335,7 @@ describe("actions a person needs", () => {
     expect(options[0]).toMatch(/^orders/);
   });
 
-  it("SC-001: from /ui to a table's schema in three or fewer", async () => {
+  it("from /ui to a table's schema in three or fewer", async () => {
     await start(identity("bob", ["analyst"]));
     await click("sales");
     await click("orders");
@@ -340,7 +344,7 @@ describe("actions a person needs", () => {
     expect(actions).toBeLessThanOrEqual(3);
   });
 
-  it("SC-002: from an edit to an installed revision in three or fewer, the diff seen first", async () => {
+  it("from an edit to an installed revision in three or fewer, the diff seen first", async () => {
     await start(identity("alice", ["admin"]));
     await open("#/policies");
     await click("Edit");
@@ -363,6 +367,28 @@ describe("actions a person needs", () => {
     expect(puts).toHaveLength(1);
     expect(document.body.textContent).toContain("Installed as revision 2");
     expect(actions).toBeLessThanOrEqual(3);
+  });
+
+  it("a rule set somebody else changed meanwhile is shown before it is replaced", async () => {
+    await start(identity("alice", ["admin"]));
+    await open("#/policies");
+    await click("Edit");
+    const text = document.querySelector("textarea")!;
+    text.value += "// mine\n";
+    text.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    current = policy(current.sequence + 1, "// theirs\n", "meanwhile");
+
+    await click("Review…");
+    await click("Save");
+    expect(puts).toHaveLength(0);
+    expect(document.body.textContent).toContain(`Revision ${current.sequence} was installed while you were editing`);
+    const diff = document.querySelector('[aria-label="Changes to the policy set"]')?.textContent ?? "";
+    expect(diff).toContain("// theirs");
+    expect(diff).toContain("// mine");
+
+    await click("Save");
+    expect(puts).toHaveLength(1);
   });
 });
 

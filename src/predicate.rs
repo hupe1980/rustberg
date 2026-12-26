@@ -47,7 +47,7 @@
 //! `@row_filter("region = 'EU'")` into no filter at all, silently, at the moment
 //! it was supposed to bite.
 //!
-//! So the two callers parse with different [`Strictness`]. A policy filter that
+//! So the two callers parse with different strictness. A policy filter that
 //! cannot be bound to *this* table is refused, exactly like one naming a column
 //! the table does not have. Load-time validation cannot catch it — there is no
 //! table in hand then, only a predicate shape.
@@ -55,17 +55,14 @@
 use std::collections::BTreeSet;
 
 use iceberg::expr::{Predicate, Reference};
-use iceberg::spec::{Datum, NestedFieldRef, PrimitiveType, SchemaRef, Type};
+use iceberg::spec::{
+    Datum, Literal, NestedFieldRef, PrimitiveLiteral, PrimitiveType, Schema, TableMetadata, Type,
+};
 use iceberg::{Error, ErrorKind, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-/// How a filter's column names are matched against the schema.
-///
-/// `planTableScan` carries a `case-sensitive` flag, and the scan builder is told
-/// about it — but binding a literal to its column happens *here*, because the
-/// literal's type comes from the schema field. Read in one place and not the
-/// other, `case-sensitive: false` still answers `400` for a name differing only
-/// in case — the one thing the flag exists to allow.
+/// How a filter's column names are matched against the schema: the wire's
+/// `case-sensitive` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaseSensitivity {
     /// Names must match exactly. The Iceberg default.
@@ -84,6 +81,126 @@ impl CaseSensitivity {
             Self::Insensitive
         }
     }
+
+    /// The field a *client* names, by its own flag.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::DataInvalid`] when the schema has no such column, or several
+    /// that differ only in case.
+    pub fn resolve(self, schema: &Schema, name: &str) -> Result<i32> {
+        let ids = match self {
+            Self::Sensitive => schema.field_id_by_name(name).into_iter().collect(),
+            Self::Insensitive => matching_ids(schema, name),
+        };
+        only(&ids, name)
+    }
+}
+
+/// The ids `name` may mean in one schema: the exact match, else every column
+/// differing only in case.
+fn matching_ids(schema: &Schema, name: &str) -> BTreeSet<i32> {
+    if let Some(id) = schema.field_id_by_name(name) {
+        return BTreeSet::from([id]);
+    }
+    let Some(field) = schema.field_by_name_case_insensitive(name) else {
+        return BTreeSet::new();
+    };
+    let lowercase = name.to_lowercase();
+    schema
+        .field_id_to_name_map()
+        .iter()
+        .filter(|(_, candidate)| candidate.to_lowercase() == lowercase)
+        .map(|(id, _)| *id)
+        .chain([field.id])
+        .collect()
+}
+
+/// The single id a name resolved to.
+fn only(ids: &BTreeSet<i32>, name: &str) -> Result<i32> {
+    match ids.len() {
+        1 => Ok(ids.first().copied().unwrap_or_default()),
+        0 => Err(invalid(format!("this table has no column '{name}'"))),
+        _ => Err(invalid(format!(
+            "'{name}' may mean any of {} columns; name one by field id",
+            ids.len()
+        ))),
+    }
+}
+
+/// A table's columns as *policy* names them: across every schema it has had.
+///
+/// A policy names a column, and a commit may rename one. Read against the
+/// current schema alone, renaming `ssn` away and adding a new `ssn` moves the
+/// restriction to an empty column and uncovers the data.
+#[derive(Debug, Clone)]
+pub struct ColumnHistory<'a> {
+    current: &'a Schema,
+    schemas: Vec<&'a Schema>,
+}
+
+impl<'a> From<&'a TableMetadata> for ColumnHistory<'a> {
+    fn from(metadata: &'a TableMetadata) -> Self {
+        Self {
+            current: metadata.current_schema(),
+            schemas: metadata.schemas_iter().map(AsRef::as_ref).collect(),
+        }
+    }
+}
+
+/// A table that has had one schema.
+impl<'a> From<&'a Schema> for ColumnHistory<'a> {
+    fn from(schema: &'a Schema) -> Self {
+        Self {
+            current: schema,
+            schemas: vec![schema],
+        }
+    }
+}
+
+impl<'a> ColumnHistory<'a> {
+    /// Every schema the table has had, the current one included.
+    pub fn schemas(&self) -> impl Iterator<Item = &'a Schema> + '_ {
+        self.schemas.iter().copied()
+    }
+
+    /// The field with this id, as the current schema has it or the last schema
+    /// that did.
+    pub fn field(&self, id: i32) -> Option<&'a NestedFieldRef> {
+        self.current
+            .field_by_id(id)
+            .or_else(|| self.schemas.iter().rev().find_map(|s| s.field_by_id(id)))
+    }
+
+    /// The full name of that field.
+    pub fn name(&self, id: i32) -> String {
+        self.current
+            .name_by_field_id(id)
+            .or_else(|| {
+                self.schemas
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.name_by_field_id(id))
+            })
+            .map_or_else(|| format!("#{id}"), str::to_string)
+    }
+
+    /// Every field that carried `name` in any schema: what a mask withholds.
+    pub fn carriers(&self, name: &str) -> BTreeSet<i32> {
+        self.schemas()
+            .flat_map(|schema| matching_ids(schema, name))
+            .collect()
+    }
+
+    /// The one live field `name` restricts, for a row filter.
+    ///
+    /// Two live carriers leave open which one the policy meant, and guessing
+    /// wrong lifts the restriction, so that is an error.
+    fn restricted(&self, name: &str) -> Result<i32> {
+        let mut ids = self.carriers(name);
+        ids.retain(|id| self.current.field_by_id(*id).is_some());
+        only(&ids, name)
+    }
 }
 
 /// A `DataInvalid` error, which the REST layer maps to `400`.
@@ -91,24 +208,30 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::DataInvalid, message.into())
 }
 
-/// Decodes lowercase or uppercase hex, which is how the spec spells a binary
-/// single value.
+/// The value of a pair of hex digits.
+///
+/// Over bytes and digit by digit: slicing a `str` panics inside a multi-byte
+/// character, and `from_str_radix` reads `+f` as a number.
+pub(crate) fn hex_byte(pair: &[u8]) -> Option<u8> {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    match pair {
+        [high, low] => u8::try_from(digit(*high)? * 16 + digit(*low)?).ok(),
+        _ => None,
+    }
+}
+
+/// Decodes hex, which is how the spec spells a binary single value.
 ///
 /// # Errors
 ///
 /// [`ErrorKind::DataInvalid`] for anything that is not an even number of hex
 /// digits.
 fn from_hex(text: &str) -> Result<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return Err(invalid(
-            "a binary literal must have an even number of hex digits",
-        ));
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&text[i..i + 2], 16)
-                .map_err(|_| invalid("a binary literal is not hex"))
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            hex_byte(pair)
+                .ok_or_else(|| invalid("a binary literal must be an even number of hex digits"))
         })
         .collect()
 }
@@ -118,7 +241,7 @@ fn from_hex(text: &str) -> Result<Vec<u8>> {
 /// See the module docs: the answer depends entirely on whether the predicate is
 /// a *request* or a *restriction*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Strictness {
+enum Strictness {
     /// Widen it. For a filter the client sent, where a superset is safe.
     Widen,
     /// Refuse it. For a policy `@row_filter`, where a superset is a weakened
@@ -126,194 +249,410 @@ pub enum Strictness {
     Bindable,
 }
 
-/// Parses a **client** filter against `schema`, widening what it cannot bind.
+/// A filter whose column references are field ids and whose literals are typed.
 ///
-/// See the module docs for how unsupported and malformed expressions differ.
-///
-/// # Errors
-///
-/// [`ErrorKind::DataInvalid`] naming what was wrong.
-pub fn parse_predicate(
-    json: &Value,
-    schema: &SchemaRef,
-    case: CaseSensitivity,
-) -> Result<Predicate> {
-    parse_with_polarity(json, schema, case, true, Strictness::Widen)
+/// Read once and used everywhere: the predicate a scan prunes by and the form
+/// `read-restrictions` publishes are both derived from this, so they cannot
+/// disagree about what a filter means.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filter(Node);
+
+#[derive(Debug, Clone, PartialEq)]
+enum Node {
+    Constant(bool),
+    And(Box<Node>, Box<Node>),
+    Or(Box<Node>, Box<Node>),
+    Not(Box<Node>),
+    /// `is-null` and its relatives.
+    Unary(String, i32),
+    /// A comparison against one literal.
+    Compare(String, i32, Datum),
+    /// `in` and `not-in`.
+    Set(String, i32, Vec<Datum>),
 }
 
-/// Parses a **policy** filter against `schema`, refusing what it cannot bind.
-///
-/// # Errors
-///
-/// [`ErrorKind::DataInvalid`] naming what was wrong, including a term that would
-/// have been widened. A restriction that cannot be applied to this table must be
-/// reported rather than silently dropped — see the module docs.
-pub fn parse_policy_predicate(
-    json: &Value,
-    schema: &SchemaRef,
-    case: CaseSensitivity,
-) -> Result<Predicate> {
-    parse_with_polarity(json, schema, case, true, Strictness::Bindable)
-}
+impl Filter {
+    /// Reads a **client's** filter against `schema`, widening what it cannot
+    /// bind.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::DataInvalid`] naming what was malformed.
+    pub fn request(json: &Value, schema: &Schema, case: CaseSensitivity) -> Result<Self> {
+        Binder {
+            schema,
+            resolve: &|name| case.resolve(schema, name),
+            strictness: Strictness::Widen,
+        }
+        .node(json, true)
+        .map(Self)
+    }
 
-/// The value an unbindable sub-expression widens to, given its polarity — or an
-/// error, when the predicate is a restriction that must not be weakened.
-fn widen(positive: bool, strictness: Strictness, what: &str) -> Result<Predicate> {
-    match strictness {
-        Strictness::Widen => Ok(if positive {
-            Predicate::AlwaysTrue
-        } else {
-            Predicate::AlwaysFalse
-        }),
-        Strictness::Bindable => Err(invalid(format!(
-            "{what} cannot be bound by this catalog. In a filter that catalog is free to \
-             widen; in a policy row filter widening would remove the restriction, so it is \
-             refused instead."
-        ))),
+    /// Reads a **policy's** filter for one table, refusing what it cannot bind.
+    ///
+    /// Names resolve through the table's schema history and never through the
+    /// client's `case-sensitive` flag: a restriction does not depend on how it
+    /// is asked about.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::DataInvalid`] naming what was wrong, including a term a
+    /// client's filter would have widened.
+    pub fn policy(json: &Value, columns: &ColumnHistory<'_>) -> Result<Self> {
+        Binder {
+            schema: columns.current,
+            resolve: &|name| columns.restricted(name),
+            strictness: Strictness::Bindable,
+        }
+        .node(json, true)
+        .map(Self)
+    }
+
+    /// The ids of every column the filter reads.
+    pub fn field_ids(&self) -> BTreeSet<i32> {
+        fn walk(node: &Node, out: &mut BTreeSet<i32>) {
+            match node {
+                Node::Constant(_) => {}
+                Node::And(left, right) | Node::Or(left, right) => {
+                    walk(left, out);
+                    walk(right, out);
+                }
+                Node::Not(child) => walk(child, out),
+                Node::Unary(_, id) | Node::Compare(_, id, _) | Node::Set(_, id, _) => {
+                    out.insert(*id);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&self.0, &mut out);
+        out
+    }
+
+    /// The predicate over `schema`, the schema the scanned files are read with.
+    ///
+    /// A column that schema does not have, or has in a type the literal cannot
+    /// be compared with, is widened: pruning by it would be a guess.
+    pub fn widened_predicate(&self, schema: &Schema) -> Predicate {
+        // `None` is the strict answer only.
+        project(&self.0, schema, true, Strictness::Widen).unwrap_or(Predicate::AlwaysTrue)
+    }
+
+    /// The same, or `None` when any column cannot be read there — for a
+    /// restriction, which must not be widened.
+    pub fn exact_predicate(&self, schema: &Schema) -> Option<Predicate> {
+        project(&self.0, schema, true, Strictness::Bindable)
+    }
+
+    /// The filter in the spec's current grammar, with every reference an
+    /// `IdReference`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::DataInvalid`] for a literal with no JSON form.
+    pub fn to_json(&self) -> Result<Value> {
+        fn reference(id: i32) -> Value {
+            json!({ "type": "reference", "id": id })
+        }
+        fn literal(datum: &Datum) -> Result<Value> {
+            let ty = Type::Primitive(datum.data_type().clone());
+            single_value_json(datum.clone().into(), &ty)
+        }
+        fn walk(node: &Node) -> Result<Value> {
+            Ok(match node {
+                Node::Constant(value) => Value::Bool(*value),
+                Node::And(left, right) => {
+                    json!({ "type": "and", "left": walk(left)?, "right": walk(right)? })
+                }
+                Node::Or(left, right) => {
+                    json!({ "type": "or", "left": walk(left)?, "right": walk(right)? })
+                }
+                Node::Not(child) => json!({ "type": "not", "child": walk(child)? }),
+                Node::Unary(kind, id) => json!({ "type": kind, "child": reference(*id) }),
+                Node::Compare(kind, id, datum) => json!({
+                    "type": kind,
+                    "left": reference(*id),
+                    "right": { "type": "literal", "value": literal(datum)? }
+                }),
+                Node::Set(kind, id, datums) => json!({
+                    "type": kind,
+                    "child": reference(*id),
+                    "values": datums.iter().map(literal).collect::<Result<Vec<_>>>()?
+                }),
+            })
+        }
+        walk(&self.0)
     }
 }
 
-/// Parses one node, knowing whether it sits under an even number of negations.
-fn parse_with_polarity(
-    json: &Value,
-    schema: &SchemaRef,
-    case: CaseSensitivity,
+/// Names one node's columns as `schema` does. `None` only under
+/// [`Strictness::Bindable`].
+fn project(
+    node: &Node,
+    schema: &Schema,
     positive: bool,
     strictness: Strictness,
-) -> Result<Predicate> {
-    // A bare boolean is the current spelling; the `true`/`false` objects are the
-    // deprecated one.
-    if let Some(value) = json.as_bool() {
-        return Ok(if value {
+) -> Option<Predicate> {
+    let constant = |value| {
+        if value {
             Predicate::AlwaysTrue
         } else {
             Predicate::AlwaysFalse
-        });
+        }
+    };
+    let comparable = |id: i32, datums: &[Datum]| {
+        let field = schema.field_by_id(id)?;
+        let datums = datums
+            .iter()
+            .map(|datum| datum.clone().to(&field.field_type))
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        Some((Reference::new(schema.name_by_field_id(id)?), datums))
+    };
+
+    let leaf = match node {
+        Node::Constant(value) => return Some(constant(*value)),
+        Node::And(left, right) => {
+            return Some(
+                project(left, schema, positive, strictness)?
+                    .and(project(right, schema, positive, strictness)?),
+            );
+        }
+        Node::Or(left, right) => {
+            return Some(
+                project(left, schema, positive, strictness)?
+                    .or(project(right, schema, positive, strictness)?),
+            );
+        }
+        Node::Not(child) => return Some(project(child, schema, !positive, strictness)?.negate()),
+        Node::Unary(kind, id) => comparable(*id, &[]).map(|(column, _)| match kind.as_str() {
+            "is-null" => column.is_null(),
+            "not-null" => column.is_not_null(),
+            "is-nan" => column.is_nan(),
+            _ => column.is_not_nan(),
+        }),
+        Node::Compare(kind, id, datum) => comparable(*id, std::slice::from_ref(datum))
+            .and_then(|(column, mut datums)| Some((column, datums.pop()?)))
+            .map(|(column, datum)| match kind.as_str() {
+                "lt" => column.less_than(datum),
+                "lt-eq" => column.less_than_or_equal_to(datum),
+                "gt" => column.greater_than(datum),
+                "gt-eq" => column.greater_than_or_equal_to(datum),
+                "eq" => column.equal_to(datum),
+                "not-eq" => column.not_equal_to(datum),
+                "starts-with" => column.starts_with(datum),
+                _ => column.not_starts_with(datum),
+            }),
+        Node::Set(kind, id, datums) => {
+            comparable(*id, datums).map(|(column, datums)| match kind.as_str() {
+                "in" => column.is_in(datums),
+                _ => column.is_not_in(datums),
+            })
+        }
+    };
+    leaf.or_else(|| (strictness == Strictness::Widen).then(|| constant(positive)))
+}
+
+/// Reads the JSON grammar, resolving names one way and treating what it cannot
+/// bind one way.
+struct Binder<'a> {
+    /// Types the literals.
+    schema: &'a Schema,
+    resolve: &'a dyn Fn(&str) -> Result<i32>,
+    strictness: Strictness,
+}
+
+impl Binder<'_> {
+    /// The constant an unbindable sub-expression widens to, given its polarity —
+    /// or an error, when the filter is a restriction that must not be weakened.
+    fn widen(&self, positive: bool, what: &str) -> Result<Node> {
+        match self.strictness {
+            Strictness::Widen => Ok(Node::Constant(positive)),
+            Strictness::Bindable => Err(invalid(format!(
+                "{what} cannot be bound by this catalog. In a filter that catalog is free to \
+                 widen; in a policy row filter widening would remove the restriction, so it is \
+                 refused instead."
+            ))),
+        }
     }
 
-    let object = json
-        .as_object()
-        .ok_or_else(|| invalid("a filter must be a boolean or an expression object".to_string()))?;
+    /// The column an operand names, or `None` for one that cannot be bound.
+    fn column(&self, operand: Operand) -> Result<Option<&NestedFieldRef>> {
+        let id = match operand {
+            Operand::Named(name) => (self.resolve)(&name)?,
+            Operand::Id(id) => id,
+            Operand::Unbindable => return Ok(None),
+        };
+        let field = self.schema.field_by_id(id).ok_or_else(|| {
+            invalid(format!(
+                "the filter references field id {id}, which this table has no"
+            ))
+        })?;
+        // A list, a map, a struct and anything inside a list or map holds no
+        // single value per row to compare.
+        if self.schema.accessor_by_field_id(id).is_none() {
+            return Err(invalid(format!(
+                "the filter compares '{}', which is not a primitive column",
+                field.name
+            )));
+        }
+        Ok(Some(field))
+    }
 
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("a filter expression needs a 'type'".to_string()))?;
-
-    match kind {
-        "true" => Ok(Predicate::AlwaysTrue),
-        "false" => Ok(Predicate::AlwaysFalse),
-
-        "and" | "or" => {
-            let left =
-                parse_with_polarity(child(object, "left")?, schema, case, positive, strictness)?;
-            let right =
-                parse_with_polarity(child(object, "right")?, schema, case, positive, strictness)?;
-            Ok(if kind == "and" {
-                left.and(right)
-            } else {
-                left.or(right)
-            })
+    /// Reads one node, knowing whether it sits under an even number of
+    /// negations.
+    fn node(&self, json: &Value, positive: bool) -> Result<Node> {
+        // A bare boolean is the current spelling; the `true`/`false` objects are
+        // the deprecated one.
+        if let Some(value) = json.as_bool() {
+            return Ok(Node::Constant(value));
         }
 
-        "not" => {
-            Ok(
-                parse_with_polarity(child(object, "child")?, schema, case, !positive, strictness)?
-                    .negate(),
-            )
-        }
+        let object = json
+            .as_object()
+            .ok_or_else(|| invalid("a filter must be a boolean or an expression object"))?;
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("a filter expression needs a 'type'"))?;
+        let unbindable = || self.widen(positive, &format!("the term of '{kind}'"));
 
-        "is-null" | "not-null" | "is-nan" | "not-nan" => {
-            let Some(name) = operand_of(object)?.resolve(schema)? else {
-                return widen(positive, strictness, &format!("the term of '{kind}'"));
-            };
-            // Bound against the schema like every other column reference. A
-            // unary predicate carries no literal to type, which is how this came
-            // to be the one operator family that skipped the lookup — and the
-            // omission was not cosmetic. `@row_filter` promises that a filter
-            // naming a column *this* table has not is refused, so the
-            // restriction can never silently fail to apply; without the lookup
-            // `is-null` on a misspelled column sailed past that check and failed
-            // later, deeper, as somebody else's error.
-            let field = field_named(schema, &name, case)?;
+        match kind {
+            "true" => Ok(Node::Constant(true)),
+            "false" => Ok(Node::Constant(false)),
 
-            // `is-nan` asks whether a floating-point value is NaN. No other type
-            // has one, so on any other column the question is malformed rather
-            // than merely false — and answering it `false` would let
-            // `not-nan` quietly select every row of a column that cannot have
-            // one.
-            if matches!(kind, "is-nan" | "not-nan")
-                && !matches!(
-                    primitive_type(&field)?,
-                    PrimitiveType::Float | PrimitiveType::Double
-                )
-            {
-                return Err(invalid(format!(
-                    "'{kind}' applies to a float or double column, and '{}' is not one",
-                    field.name
-                )));
+            "and" | "or" => {
+                let left = Box::new(self.node(child(object, "left")?, positive)?);
+                let right = Box::new(self.node(child(object, "right")?, positive)?);
+                Ok(if kind == "and" {
+                    Node::And(left, right)
+                } else {
+                    Node::Or(left, right)
+                })
             }
 
-            let reference = Reference::new(name);
-            Ok(match kind {
-                "is-null" => reference.is_null(),
-                "not-null" => reference.is_not_null(),
-                "is-nan" => reference.is_nan(),
-                _ => reference.is_not_nan(),
-            })
-        }
+            "not" => Ok(Node::Not(Box::new(
+                self.node(child(object, "child")?, !positive)?,
+            ))),
 
-        "lt" | "lt-eq" | "gt" | "gt-eq" | "eq" | "not-eq" | "starts-with" | "not-starts-with" => {
-            let Some(name) = comparison_operand_of(object)?.resolve(schema)? else {
-                return widen(positive, strictness, &format!("the term of '{kind}'"));
-            };
-            let field = field_named(schema, &name, case)?;
-            let value = object
-                .get("right")
-                .or_else(|| object.get("value"))
-                .ok_or_else(|| invalid(format!("comparison '{kind}' needs a value")))?;
-            let datum = parse_literal(value, &field)?;
-            let reference = Reference::new(name);
+            "is-null" | "not-null" | "is-nan" | "not-nan" => {
+                let Some(field) = self.column(operand_of(object)?)? else {
+                    return unbindable();
+                };
+                // On a column that cannot hold a NaN the question is malformed
+                // rather than false: answering it would let `not-nan` quietly
+                // select every row.
+                if kind.ends_with("nan")
+                    && !matches!(
+                        primitive_type(field)?,
+                        PrimitiveType::Float | PrimitiveType::Double
+                    )
+                {
+                    return Err(invalid(format!(
+                        "'{kind}' applies to a float or double column, and '{}' is not one",
+                        field.name
+                    )));
+                }
+                Ok(Node::Unary(kind.to_string(), field.id))
+            }
 
-            Ok(match kind {
-                "lt" => reference.less_than(datum),
-                "lt-eq" => reference.less_than_or_equal_to(datum),
-                "gt" => reference.greater_than(datum),
-                "gt-eq" => reference.greater_than_or_equal_to(datum),
-                "eq" => reference.equal_to(datum),
-                "not-eq" => reference.not_equal_to(datum),
-                "starts-with" => reference.starts_with(datum),
-                _ => reference.not_starts_with(datum),
-            })
-        }
+            "lt" | "lt-eq" | "gt" | "gt-eq" | "eq" | "not-eq" | "starts-with"
+            | "not-starts-with" => {
+                let Some(field) = self.column(comparison_operand_of(object)?)? else {
+                    return unbindable();
+                };
+                if kind.ends_with("starts-with") && primitive_type(field)? != PrimitiveType::String
+                {
+                    return Err(invalid(format!(
+                        "'{kind}' applies to a string column, and '{}' is not one",
+                        field.name
+                    )));
+                }
+                let value = object
+                    .get("right")
+                    .or_else(|| object.get("value"))
+                    .ok_or_else(|| invalid(format!("comparison '{kind}' needs a value")))?;
+                Ok(Node::Compare(
+                    kind.to_string(),
+                    field.id,
+                    parse_literal(value, field)?,
+                ))
+            }
 
-        "in" | "not-in" => {
-            let Some(name) = operand_of(object)?.resolve(schema)? else {
-                return widen(positive, strictness, &format!("the term of '{kind}'"));
-            };
-            let field = field_named(schema, &name, case)?;
-            let values = object
-                .get("values")
-                .ok_or_else(|| invalid(format!("'{kind}' needs 'values'")))?;
-            let datums = parse_literals(values, &field)?;
-            let reference = Reference::new(name);
-            Ok(if kind == "in" {
-                reference.is_in(datums)
-            } else {
-                reference.is_not_in(datums)
-            })
-        }
+            "in" | "not-in" => {
+                let Some(field) = self.column(operand_of(object)?)? else {
+                    return unbindable();
+                };
+                let values = object
+                    .get("values")
+                    .ok_or_else(|| invalid(format!("'{kind}' needs 'values'")))?;
+                Ok(Node::Set(
+                    kind.to_string(),
+                    field.id,
+                    parse_literals(values, field)?,
+                ))
+            }
 
-        // An operator from a newer spec, or one this catalog does not read.
-        // Widened rather than refused, so a client using a newer grammar still
-        // gets correct — if less pruned — results.
-        other => {
-            tracing::debug!(
-                operator = other,
-                "widening a filter expression this catalog cannot bind"
-            );
-            widen(positive, strictness, &format!("the operator '{other}'"))
+            // An operator from a newer spec, or one this catalog does not read.
+            // Widened rather than refused, so a client using a newer grammar
+            // still gets correct — if less pruned — results.
+            other => {
+                tracing::debug!(
+                    operator = other,
+                    "a filter expression this catalog cannot bind"
+                );
+                self.widen(positive, &format!("the operator '{other}'"))
+            }
         }
+    }
+}
+
+/// The spec's single-value JSON form of a literal, by its declared type.
+///
+/// `iceberg`'s encoder is used where it can be. It panics on a date, time or
+/// timestamp outside the calendar's range and on a fractional `timestamptz`
+/// before 1970, and refuses a value written before its column was promoted.
+/// These literals come from manifests an engine wrote, and a release build
+/// aborts on a panic.
+///
+/// # Errors
+///
+/// [`ErrorKind::DataInvalid`] for a value that has no such form.
+pub(crate) fn single_value_json(literal: Literal, ty: &Type) -> Result<Value> {
+    use PrimitiveType as P;
+
+    let (Literal::Primitive(value), Type::Primitive(primitive)) = (&literal, ty) else {
+        return literal.try_into_json(ty);
+    };
+
+    let representable = match (value, primitive) {
+        (PrimitiveLiteral::Int(days), P::Date) => {
+            chrono::DateTime::from_timestamp(i64::from(*days) * 86_400, 0).is_some()
+        }
+        (PrimitiveLiteral::Long(micros), P::Time) => (0..86_400_000_000).contains(micros),
+        (PrimitiveLiteral::Long(micros), P::Timestamp | P::Timestamptz) => {
+            chrono::DateTime::from_timestamp_micros(*micros).is_some()
+        }
+        _ => true,
+    };
+    if !representable {
+        return Err(invalid(format!(
+            "a {primitive} value is outside the range a calendar date can express"
+        )));
+    }
+
+    let zoned = |naive: P| -> Result<Value> {
+        let text = literal.clone().try_into_json(&Type::Primitive(naive))?;
+        Ok(json!(format!(
+            "{}+00:00",
+            text.as_str().unwrap_or_default()
+        )))
+    };
+    match (value, primitive) {
+        (_, P::Timestamptz) => zoned(P::Timestamp),
+        (_, P::TimestamptzNs) => zoned(P::TimestampNs),
+        (PrimitiveLiteral::Int(value), P::Long) => Ok(json!(value)),
+        (PrimitiveLiteral::Float(value), P::Double) => Ok(json!(value.0)),
+        _ => literal.try_into_json(ty),
     }
 }
 
@@ -338,33 +677,11 @@ enum Operand {
     /// A column, by field id.
     Id(i32),
     /// Well-formed, but naming something this catalog cannot bind — a transform
-    /// or a function application. The caller widens; see [`parse_predicate`].
+    /// or a function application. A request widens it; see the module docs.
     Unbindable,
 }
 
 impl Operand {
-    /// The column name, resolving a field id against the schema.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorKind::DataInvalid`] when a field id names no column in this
-    /// schema — the same answer a name that resolves to nothing already gets,
-    /// since the two are the same mistake spelled differently.
-    fn resolve(&self, schema: &SchemaRef) -> Result<Option<String>> {
-        match self {
-            Self::Named(name) => Ok(Some(name.clone())),
-            Self::Id(id) => schema
-                .name_by_field_id(*id)
-                .map(|name| Some(name.to_string()))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "the filter references field id {id}, which this table has no"
-                    ))
-                }),
-            Self::Unbindable => Ok(None),
-        }
-    }
-
     /// Whether this operand can be bound to a column at all, without a schema in
     /// hand. Used at policy load, where there is no table yet.
     const fn is_bindable(&self) -> bool {
@@ -423,20 +740,6 @@ fn reference_operand(value: &Value) -> Result<Operand> {
             "a filter operand must be a field name or a reference".to_string(),
         )),
     }
-}
-
-/// The schema field a filter names.
-fn field_named(schema: &SchemaRef, name: &str, case: CaseSensitivity) -> Result<NestedFieldRef> {
-    let field = match case {
-        CaseSensitivity::Sensitive => schema.field_by_name(name),
-        CaseSensitivity::Insensitive => schema.field_by_name_case_insensitive(name),
-    };
-
-    field.cloned().ok_or_else(|| {
-        invalid(format!(
-            "the filter names '{name}', which this table has no"
-        ))
-    })
 }
 
 /// Reads one literal, typed by the column it is compared against.
@@ -648,15 +951,10 @@ fn datum_from_json(value: &Value, primitive: &PrimitiveType) -> Result<Datum> {
 ///
 /// # It asks the *policy* question, not the client one
 ///
-/// The obvious version of this checks shape and lets an unrecognised operator
-/// through, on the grounds that [`parse_predicate`] widens one. That is right
-/// for a filter a client sends and wrong here, and the two answers used to
-/// disagree: a `@row_filter` is parsed with [`Strictness::Bindable`], which
-/// *refuses* an operator or a term it cannot bind (see the module docs). So a
-/// misspelled `"type": "equals"`, or a term wrapped in a `transform`, installed
-/// cleanly at startup and then turned every `planTableScan` against every table
-/// into a `403` — with the load-time check that exists to catch exactly that
-/// having said nothing.
+/// A client's filter widens an operator it cannot bind; a policy's refuses one,
+/// see [`Filter::policy`]. Checked only for shape, a misspelled
+/// `"type": "equals"` would install cleanly and then deny every row of every
+/// table.
 ///
 /// So this refuses what the binder will refuse. The two remaining questions —
 /// whether a column exists, and whether a literal fits it — are questions about
@@ -728,33 +1026,20 @@ pub fn validate_policy_filter(json: &Value) -> Result<()> {
     }
 }
 
-/// Every column a predicate names, resolved against `schema` but not bound.
+/// Every column a predicate names, by its full name in `schema`.
 ///
-/// Exact, because the grammar says where a column reference can appear. That is
-/// what a filter written as JSON buys over one written as an opaque string: an
-/// identifier scan over SQL text has to over-report, and this does not.
-///
-/// **The schema is needed because a reference may be a field id.** `IdReference`
-/// is the form the spec prefers and the one `read-restrictions` mandates, so a
-/// filter that names its columns by id is ordinary rather than exotic, and
-/// reading it without a schema would silently return no columns at all.
-///
-/// A term this catalog cannot bind — a transform or a function application —
-/// still contributes no name, and that is **not** conservative for every caller:
-/// [`crate::auth::filter_alignment::warn_if_cooperative`] stays silent when the
-/// column set is empty, so an unresolvable term suppresses the warning rather
-/// than provoking it. It is safe only because a *policy* filter carrying such a
-/// term is refused outright at plan time
-/// ([`parse_policy_predicate`]), so the table cannot be planned at all and there
-/// is no enforcement claim left to be wrong about. The suppressed warning is a
-/// missing diagnostic, not a missing restriction.
-pub fn referenced_columns(json: &Value, schema: &SchemaRef) -> BTreeSet<String> {
+/// Exact, because the grammar says where a column reference can appear. A name
+/// `schema` does not have in that spelling is returned as written, so a caller comparing names
+/// sees a column it cannot account for rather than none. A term that cannot be
+/// bound contributes nothing; a policy filter carrying one is refused by
+/// [`Filter::policy`] and grants no row.
+pub fn referenced_columns(json: &Value, schema: &Schema) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     collect_columns(json, &mut names, schema);
     names
 }
 
-fn collect_columns(json: &Value, names: &mut BTreeSet<String>, schema: &SchemaRef) {
+fn collect_columns(json: &Value, names: &mut BTreeSet<String>, schema: &Schema) {
     let Some(object) = json.as_object() else {
         return;
     };
@@ -777,11 +1062,22 @@ fn collect_columns(json: &Value, names: &mut BTreeSet<String>, schema: &SchemaRe
         }
         _ => {
             for key in ["child", "term", "left"] {
-                if let Some(value) = object.get(key)
-                    && let Ok(operand) = reference_operand(value)
-                    && let Ok(Some(name)) = operand.resolve(schema)
-                {
-                    names.insert(name);
+                let Some(Ok(operand)) = object.get(key).map(reference_operand) else {
+                    continue;
+                };
+                let id = match &operand {
+                    Operand::Named(name) => schema.field_id_by_name(name),
+                    Operand::Id(id) => Some(*id),
+                    Operand::Unbindable => None,
+                };
+                match (id.and_then(|id| schema.name_by_field_id(id)), operand) {
+                    (Some(name), _) => {
+                        names.insert(name.to_string());
+                    }
+                    (None, Operand::Named(name)) => {
+                        names.insert(name);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -791,9 +1087,20 @@ fn collect_columns(json: &Value, names: &mut BTreeSet<String>, schema: &SchemaRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iceberg::spec::{NestedField, Schema};
-    use serde_json::json;
+    use iceberg::spec::{NestedField, SchemaRef};
     use std::sync::Arc;
+
+    /// A client's filter, as the predicate a scan over the same schema gets.
+    fn parse_predicate(json: &Value, schema: &Schema, case: CaseSensitivity) -> Result<Predicate> {
+        Ok(Filter::request(json, schema, case)?.widened_predicate(schema))
+    }
+
+    /// The same for a policy's.
+    fn parse_policy_predicate(json: &Value, schema: &Schema) -> Result<Predicate> {
+        Filter::policy(json, &ColumnHistory::from(schema))?
+            .exact_predicate(schema)
+            .ok_or_else(|| invalid("not expressible over its own schema"))
+    }
 
     fn schema() -> SchemaRef {
         Arc::new(
@@ -833,7 +1140,7 @@ mod tests {
             "a client filter widens: a superset costs time, not correctness"
         );
 
-        let err = parse_policy_predicate(&unbindable, &schema, CaseSensitivity::Sensitive)
+        let err = parse_policy_predicate(&unbindable, &schema)
             .expect_err("a policy filter must refuse rather than widen");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
@@ -855,7 +1162,7 @@ mod tests {
             }),
         ] {
             assert!(
-                parse_policy_predicate(&filter, &schema, CaseSensitivity::Sensitive).is_err(),
+                parse_policy_predicate(&filter, &schema).is_err(),
                 "should have been refused: {filter}"
             );
         }
@@ -868,7 +1175,7 @@ mod tests {
         let schema = schema();
         let filter = json!({ "type": "eq", "term": "region", "value": "EU" });
         assert_eq!(
-            parse_policy_predicate(&filter, &schema, CaseSensitivity::Sensitive).unwrap(),
+            parse_policy_predicate(&filter, &schema).unwrap(),
             parse_predicate(&filter, &schema, CaseSensitivity::Sensitive).unwrap()
         );
     }
@@ -963,7 +1270,7 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.to_string().contains("nope"), "{kind}: {err}");
 
-            parse_policy_predicate(&filter, &schema, CaseSensitivity::Sensitive)
+            parse_policy_predicate(&filter, &schema)
                 .expect_err("a policy filter must refuse it too");
         }
     }
@@ -1062,7 +1369,7 @@ mod tests {
         // And the runtime binder agrees, which is the invariant: what installs
         // is exactly what binds.
         let schema = schema();
-        assert!(parse_policy_predicate(&misspelled, &schema, CaseSensitivity::Sensitive).is_err());
+        assert!(parse_policy_predicate(&misspelled, &schema).is_err());
     }
 
     /// The same, for a *term* the binder cannot resolve to a column.
@@ -1074,9 +1381,7 @@ mod tests {
             "value": 1
         });
         assert!(validate_policy_filter(&transformed).is_err());
-        assert!(
-            parse_policy_predicate(&transformed, &schema(), CaseSensitivity::Sensitive).is_err()
-        );
+        assert!(parse_policy_predicate(&transformed, &schema()).is_err());
     }
 
     /// The nanosecond timestamp types take the spec's string spelling, like
@@ -1179,8 +1484,7 @@ mod tests {
     }
 
     /// A policy row filter written with field ids is bindable, so it is accepted
-    /// at load. It must not be refused as "a transform, a function application or
-    /// a field id" — that message described the old behaviour.
+    /// at load.
     #[test]
     fn a_policy_filter_by_field_id_validates() {
         validate_policy_filter(&json!({
@@ -1189,5 +1493,73 @@ mod tests {
             "right": { "type": "literal", "value": "EU" }
         }))
         .expect("a field id is bindable, so a policy filter may use one");
+    }
+
+    /// Partition values and bounds come from manifests an engine wrote, and a
+    /// release build aborts on a panic: an absurd date is an error, never the
+    /// end of the process.
+    #[test]
+    fn a_value_outside_the_calendar_is_an_error_and_not_a_panic() {
+        let date = Type::Primitive(PrimitiveType::Date);
+        let time = Type::Primitive(PrimitiveType::Time);
+        let timestamp = Type::Primitive(PrimitiveType::Timestamp);
+        let zoned = Type::Primitive(PrimitiveType::Timestamptz);
+        for (literal, ty) in [
+            (Literal::int(i32::MAX), &date),
+            (Literal::int(i32::MIN), &date),
+            (Literal::long(i64::MAX), &time),
+            (Literal::long(-1), &time),
+            (Literal::long(i64::MAX), &timestamp),
+            (Literal::long(i64::MIN), &zoned),
+        ] {
+            assert!(
+                single_value_json(literal.clone(), ty).is_err(),
+                "{literal:?} as {ty}"
+            );
+        }
+
+        let day = single_value_json(Literal::int(-1), &date).unwrap();
+        assert_eq!(day, json!("1969-12-31"));
+        let fraction = single_value_json(Literal::long(-500_000), &zoned).unwrap();
+        assert_eq!(fraction, json!("1969-12-31T23:59:59.500+00:00"));
+    }
+
+    /// Bounds written before a column was promoted keep their old type.
+    #[test]
+    fn a_value_written_before_a_promotion_is_encoded() {
+        let long = Type::Primitive(PrimitiveType::Long);
+        let double = Type::Primitive(PrimitiveType::Double);
+        assert_eq!(single_value_json(Literal::int(7), &long).unwrap(), json!(7));
+        assert_eq!(
+            single_value_json(Literal::float(1.5_f32), &double).unwrap(),
+            json!(1.5)
+        );
+    }
+
+    /// A client writes this string, so a multi-byte character or a sign must be
+    /// a `400` and never a slice through the middle of one.
+    #[test]
+    fn a_binary_literal_that_is_not_hex_is_refused() {
+        let schema: SchemaRef = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "b", Type::Primitive(PrimitiveType::Binary)).into(),
+                ])
+                .build()
+                .expect("schema builds"),
+        );
+        let parse = |value: &str| {
+            parse_predicate(
+                &json!({ "type": "eq", "term": "b", "value": value }),
+                &schema,
+                CaseSensitivity::Sensitive,
+            )
+        };
+
+        for bad in ["a\u{e9}b", "\u{e9}", "+f", "-1", " f", "0x", "abc"] {
+            assert!(parse(bad).is_err(), "{bad:?} is not hex");
+        }
+        assert!(parse("00fFA9").is_ok());
+        assert!(parse("").is_ok());
     }
 }

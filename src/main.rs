@@ -1,15 +1,12 @@
 //! Rustberg - Apache Iceberg REST Catalog Server
 //!
-//! A production-grade, single-binary Iceberg catalog server written in Rust.
+//! The command line: flags and configuration become an [`App`] and a listener.
 
-// `forbid` is per crate, and `[[bin]]` is a crate of its own: the attribute on
-// `lib.rs` does not reach this file. Without it here, "this crate is
-// `#![forbid(unsafe_code)]`" is true of the library and merely *currently* true
-// of the binary anyone actually runs.
+// `[[bin]]` is a crate of its own, which the attribute on `lib.rs` does not reach.
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
-use rustberg::auth::{ApiKeyBuilder, ApiKeyStore, Auditor, InMemoryApiKeyStore};
+use rustberg::auth::{ApiKeyBuilder, Auditor};
 use rustberg::server::{ServerConfig, TlsConfig};
 use rustberg::{App, start_server};
 use std::path::PathBuf;
@@ -63,9 +60,9 @@ struct Cli {
     #[arg(long, env = "RUSTBERG_NO_AUTH")]
     no_auth: bool,
 
-    /// Enable development mode - relaxes security requirements
-    /// Allows: wildcard CORS origins, self-signed TLS, insecure HTTP
-    /// Production mode (default) requires: explicit CORS origins, proper TLS
+    /// Development mode: allows --no-auth, wildcard CORS origins and an
+    /// ephemeral catalog, and generates a self-signed certificate when none is
+    /// given
     #[arg(long, env = "RUSTBERG_DEV")]
     dev: bool,
 
@@ -84,7 +81,8 @@ struct Cli {
     #[arg(long, env = "RUSTBERG_TLS_KEY")]
     tls_key: Option<String>,
 
-    /// Allow insecure HTTP connections (required if no TLS configured)
+    /// Serve plain HTTP, because something in front of this server terminates
+    /// TLS. Overrides a certificate named in the configuration file
     #[arg(long, env = "RUSTBERG_INSECURE_HTTP")]
     insecure_http: bool,
 
@@ -165,7 +163,7 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     // The configuration file is read *before* logging is initialised, because
     // `[logging]` lives in it and a subscriber cannot be replaced once it is
@@ -228,7 +226,7 @@ async fn main() {
     }
 
     // Handle subcommands
-    if let Some(command) = cli.command {
+    if let Some(command) = cli.command.take() {
         match command {
             Commands::GenerateKey {
                 name,
@@ -253,7 +251,13 @@ async fn main() {
             }
             Commands::Healthcheck { url } => {
                 let (_, port) = bind_address(cli.host.as_deref(), cli.port, file_config.as_ref());
-                run_healthcheck(url.as_deref(), port).await;
+                // Whatever this server was told to serve is what is probed, so
+                // the check cannot disagree with the server it is checking.
+                let plain = matches!(
+                    transport(&cli.tls(), file_config.as_ref().map(|c| &c.tls), cli.dev),
+                    Ok(Transport::Plain)
+                );
+                run_healthcheck(url.as_deref(), port, plain).await;
                 return;
             }
             Commands::Bench { iterations } => {
@@ -281,9 +285,6 @@ async fn main() {
         if cli.no_auth {
             tracing::warn!("   Authentication DISABLED");
         }
-        if cli.insecure_http {
-            tracing::warn!("   Running over insecure HTTP");
-        }
     } else {
         // Production mode (default) - enforce security
         tracing::info!("🔒 Running in PRODUCTION mode (default) - enforcing security requirements");
@@ -302,11 +303,6 @@ async fn main() {
             tracing::error!("❌ --no-auth is not allowed in production mode");
             tracing::error!("   Use --dev to bypass this check for local development");
             std::process::exit(1);
-        }
-
-        // Warn if no TLS but allow it (may be behind load balancer)
-        if cli.insecure_http {
-            tracing::warn!("⚠️  Running without TLS - ensure TLS termination at load balancer");
         }
 
         tracing::info!("✅ Security checks passed");
@@ -331,61 +327,18 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // Validate TLS configuration
-    let tls_config = match (&cli.tls_cert, &cli.tls_key) {
-        (Some(cert), Some(key)) => {
-            // TLS enabled with provided certificates
-            Some(TlsConfig {
-                cert_path: cert.clone(),
-                key_path: key.clone(),
-            })
+    let tls_config = match transport(&cli.tls(), file_config.as_ref().map(|c| &c.tls), cli.dev) {
+        Ok(Transport::Plain) => {
+            tracing::warn!(
+                "⚠️  Serving plain HTTP: credentials cross the network in the clear unless \
+                 something in front of this server terminates TLS."
+            );
+            None
         }
-        (None, None) => {
-            // No TLS configured
-            if cli.insecure_http {
-                tracing::warn!(
-                    "⚠️  Running in INSECURE HTTP mode - credentials will be transmitted in plaintext!"
-                );
-                tracing::warn!("⚠️  This is NOT suitable for production!");
-                None
-            } else {
-                // Auto-generate self-signed certificate for development
-                #[cfg(feature = "tls")]
-                {
-                    tracing::info!(
-                        "🔐 No TLS certificate provided - generating self-signed certificate for development"
-                    );
-                    match generate_dev_certificate(&bind_host(
-                        cli.host.as_deref(),
-                        file_config.as_ref(),
-                    )) {
-                        Ok(config) => {
-                            tracing::warn!("⚠️  Using auto-generated self-signed certificate");
-                            tracing::warn!(
-                                "⚠️  This is for DEVELOPMENT ONLY - use proper certificates in production!"
-                            );
-                            Some(config)
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to generate self-signed certificate: {}", e);
-                            tracing::error!(
-                                "Use --insecure-http to run without TLS (not recommended)"
-                            );
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                #[cfg(not(feature = "tls"))]
-                {
-                    tracing::error!(
-                        "TLS feature not enabled. Use --insecure-http or rebuild with --features tls"
-                    );
-                    std::process::exit(1);
-                }
-            }
-        }
-        _ => {
-            tracing::error!("Both --tls-cert and --tls-key must be provided together");
+        Ok(Transport::Certificate(config)) => Some(config),
+        Ok(Transport::SelfSigned) => Some(self_signed(cli.host.as_deref(), file_config.as_ref())),
+        Err(e) => {
+            tracing::error!("❌ Failed to start: {e}");
             std::process::exit(1);
         }
     };
@@ -406,148 +359,55 @@ async fn main() {
         None => None,
     };
 
-    // Build the application
-    // Authentication is ENABLED BY DEFAULT for security
-    let app = if cli.no_auth {
-        tracing::warn!("⚠️  Authentication DISABLED via --no-auth - NOT SUITABLE FOR PRODUCTION!");
-        tracing::warn!("⚠️  Any client can access and modify all catalogs without credentials.");
-
-        let mut builder = App::builder()
-            .with_default_tenant_id(&cli.tenant_id)
-            .with_auditor(build_auditor(file_config.as_ref().map(|c| &c.audit)));
-        if let Some(events) = events.clone() {
-            builder = builder.with_events(events);
-        }
-        if let Some(ref url) = catalog_url {
-            builder = builder.with_catalog_url(url);
-        }
-
-        builder = apply_shared_config(builder, file_config.as_ref(), cli.warehouse.as_deref());
-        builder = builder.with_mounts(build_mounts(file_config.as_ref()).await);
-
-        // Use async variant to avoid nested runtime when TLS is enabled
-        match builder.build().await {
-            Ok(app) => app,
-            Err(e) => {
-                tracing::error!("❌ Failed to start: {e}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        tracing::info!("Starting with authentication enabled (default)");
-
-        // Create app with API key auth (use async variant to avoid nested runtime)
-        let (app, api_key_store) = {
-            let mut builder = App::builder()
-                .with_default_tenant_id(&cli.tenant_id)
-                .with_auditor(build_auditor(file_config.as_ref().map(|c| &c.audit)));
-            if let Some(events) = events.clone() {
-                builder = builder.with_events(events);
-            }
-            if let Some(ref url) = catalog_url {
-                builder = builder.with_catalog_url(url);
-            }
-
-            builder = apply_shared_config(builder, file_config.as_ref(), cli.warehouse.as_deref());
-            builder = builder.with_mounts(build_mounts(file_config.as_ref()).await);
-
-            // Apply configuration from file if loaded
-            if let Some(ref config) = file_config {
-                // JWT configuration if enabled
-                if config.server.auth.jwt_enabled
-                    && let Some(ref jwt_serde) = config.server.auth.jwt
-                {
-                    if let Some(ref uri) = jwt_serde.oauth2_server_uri {
-                        builder = builder.with_oauth2_server_uri(uri);
-                    }
-                    builder = builder.with_jwt_config(jwt_serde.clone().into());
-                }
-
-                // Cedar policies. A policy file replaces the built-in defaults.
-                if let Some(ref path) = config.server.auth.policy_file {
-                    // Reported and exited like every other startup failure in
-                    // this function. A panic here aborts the process — the
-                    // release profile is `panic = "abort"` — so an operator with
-                    // a mistyped path gets a Rust backtrace instead of the
-                    // sentence naming the file.
-                    let policies = match std::fs::read_to_string(path) {
-                        Ok(policies) => policies,
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                path = %path.display(),
-                                "Failed to read the policy file named in [server.auth]"
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    builder = builder.with_policies(policies);
-                }
-
-                // API keys. Each secret is read from its environment variable;
-                // a missing one is fatal rather than a silently absent key.
-                let keys: Vec<_> = config
-                    .server
-                    .auth
-                    .api_keys
-                    .iter()
-                    .map(|k| match k.to_api_key() {
-                        Ok(key) => key,
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                "Invalid API key configuration; refusing to start rather \
-                                 than serving with a key set the operator did not describe"
-                            );
-                            std::process::exit(1);
-                        }
-                    })
-                    .collect();
-
-                if !keys.is_empty() {
-                    tracing::info!(count = keys.len(), "Loaded API keys from configuration");
-                    builder = builder.with_api_keys(keys);
-                }
-            }
-
-            // CLI overrides take precedence
-            if let Some(warehouse) = cli.warehouse.as_ref() {
-                builder = builder.with_warehouse_location(warehouse);
-            }
-
-            match builder.build_with_api_keys().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::error!("❌ Failed to start: {e}");
-                    std::process::exit(1);
-                }
-            }
-        };
-
-        // With authentication on and nothing configured to authenticate against,
-        // the server would answer 401 to every request. Mint one admin key so a
-        // bare `rustberg serve` is usable, and say so loudly.
-        let oidc_configured = file_config
-            .as_ref()
-            .is_some_and(|c| c.server.auth.jwt_enabled && c.server.auth.jwt.is_some());
-        let keys_configured = file_config
-            .as_ref()
-            .is_some_and(|c| !c.server.auth.api_keys.is_empty());
-
-        if !keys_configured && !oidc_configured {
-            let persistent = catalog_url.as_deref().is_some_and(|url| url != "memory://");
-            // The address this server is actually about to listen on, so the
-            // printed `curl` is one a reader can paste — a hardcoded
-            // `localhost:8000` is wrong for anything with `--port` or TLS.
-            let (host, port) = bind_address(cli.host.as_deref(), cli.port, file_config.as_ref());
-            let base = quickstart_base_url(&host, port, tls_config.is_some());
-            bootstrap_admin_key(&api_key_store, &cli.tenant_id, persistent, &base).await;
-        }
-
-        app
-    };
+    let mut builder = App::builder()
+        .with_default_tenant_id(&cli.tenant_id)
+        .with_auditor(build_auditor(file_config.as_ref().map(|c| &c.audit)))
+        // `[rate_limit]`'s defaults hold with or without a file to write it in.
+        .with_rate_limit_config(
+            (&file_config
+                .as_ref()
+                .map(|c| c.rate_limit.clone())
+                .unwrap_or_default())
+                .into(),
+        )
+        .with_mounts(build_mounts(file_config.as_ref()).await);
+    if let Some(events) = events {
+        builder = builder.with_events(events);
+    }
+    if let Some(ref url) = catalog_url {
+        builder = builder.with_catalog_url(url);
+    }
+    builder = apply_config(builder, file_config.as_ref(), cli.warehouse.as_deref());
 
     let (host, port) = bind_address(cli.host.as_deref(), cli.port, file_config.as_ref());
+    if cli.no_auth {
+        tracing::warn!("⚠️  Authentication DISABLED via --no-auth - NOT SUITABLE FOR PRODUCTION!");
+        tracing::warn!("⚠️  Any client can read and change everything without credentials.");
+        builder = builder.with_open_access();
+    } else {
+        let auth = file_config.as_ref().map(|c| &c.server.auth);
+        let mut keys = auth.map(configured_keys).unwrap_or_default();
+        if let Some(auth) = auth {
+            builder = apply_auth(builder, auth);
+        }
+        // With nothing to authenticate against, every request would be a `401`.
+        if keys.is_empty() && auth.is_none_or(|auth| auth.jwt.is_none()) {
+            let persistent = catalog_url.as_deref().is_some_and(|url| url != "memory://");
+            // The address about to be served, so the printed `curl` can be pasted.
+            let base = quickstart_base_url(&host, port, tls_config.is_some());
+            keys.push(bootstrap_admin_key(&cli.tenant_id, persistent, &base));
+        }
+        builder = builder.with_api_keys(keys);
+    }
+
+    let app = match builder.build().await {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!("❌ Failed to start: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let server_config = ServerConfig {
         host,
         port,
@@ -563,10 +423,159 @@ async fn main() {
     };
 
     // Start the server
-    if let Err(e) = start_server(app.into_router(), server_config).await {
+    let served = start_server(app.clone().into_router(), server_config).await;
+    // Whatever ended it: files still being deleted, events still queued and an
+    // open database do not depend on why the server stopped.
+    app.shutdown().await;
+    if let Err(e) = served {
         tracing::error!("Server error: {}", e);
         std::process::exit(1);
     }
+}
+
+/// What the command line says about TLS.
+struct TlsFlags {
+    cert: Option<String>,
+    key: Option<String>,
+    insecure_http: bool,
+}
+
+impl Cli {
+    fn tls(&self) -> TlsFlags {
+        TlsFlags {
+            cert: self.tls_cert.clone(),
+            key: self.tls_key.clone(),
+            insecure_http: self.insecure_http,
+        }
+    }
+}
+
+/// How this server is reached.
+#[derive(Debug)]
+enum Transport {
+    Plain,
+    Certificate(TlsConfig),
+    /// A certificate made up at startup, which only `--dev` allows.
+    SelfSigned,
+}
+
+/// Decides between HTTPS and HTTP: the flags, then `[tls]`, then `--dev`.
+///
+/// Saying nothing is not a choice of plaintext, and in production it is not a
+/// choice of a certificate no client can verify either.
+fn transport(
+    flags: &TlsFlags,
+    file: Option<&rustberg::config::TlsConfigFile>,
+    dev: bool,
+) -> Result<Transport, String> {
+    let certificate = |cert: &Option<String>, key: &Option<String>| match (cert, key) {
+        (Some(cert_path), Some(key_path)) => Ok(Some(Transport::Certificate(TlsConfig {
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+        }))),
+        (None, None) => Ok(None),
+        _ => Err("--tls-cert and --tls-key go together".to_string()),
+    };
+
+    if let Some(chosen) = certificate(&flags.cert, &flags.key)? {
+        if flags.insecure_http {
+            return Err("--insecure-http and --tls-cert contradict each other".to_string());
+        }
+        return Ok(chosen);
+    }
+    if flags.insecure_http {
+        return Ok(Transport::Plain);
+    }
+    if let Some(file) = file {
+        if let Some(chosen) = certificate(&file.cert_path, &file.key_path)? {
+            return Ok(chosen);
+        }
+        if file.insecure_http {
+            return Ok(Transport::Plain);
+        }
+    }
+    if dev {
+        return Ok(Transport::SelfSigned);
+    }
+    Err(
+        "no TLS certificate. Name one with --tls-cert and --tls-key or in [tls], or pass \
+         --insecure-http if something in front of this server terminates TLS. --dev \
+         generates a self-signed certificate."
+            .to_string(),
+    )
+}
+
+/// The certificate `--dev` serves when none was given.
+fn self_signed(
+    cli_host: Option<&str>,
+    file: Option<&rustberg::config::RustbergConfig>,
+) -> TlsConfig {
+    #[cfg(feature = "tls")]
+    let generated = generate_dev_certificate(&bind_host(cli_host, file));
+    #[cfg(not(feature = "tls"))]
+    let generated: Result<TlsConfig, String> = {
+        let _ = (cli_host, file);
+        Err("this binary was built without the `tls` feature".to_string())
+    };
+
+    match generated {
+        Ok(config) => {
+            tracing::warn!("⚠️  Using a generated self-signed certificate: development only");
+            config
+        }
+        Err(e) => {
+            tracing::error!("❌ Failed to start: {e}. Use --insecure-http to run without TLS");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The API keys in `[[server.auth.api_keys]]`. Each secret is read from its
+/// environment variable, and a missing one ends the process: serving without a
+/// key the operator listed is not what they described.
+fn configured_keys(auth: &rustberg::config::AuthConfig) -> Vec<rustberg::auth::ApiKey> {
+    let keys: Vec<_> = auth
+        .api_keys
+        .iter()
+        .map(|key| match key.to_api_key() {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::error!(error = %e, "Invalid API key configuration");
+                std::process::exit(1);
+            }
+        })
+        .collect();
+    if !keys.is_empty() {
+        tracing::info!(count = keys.len(), "Loaded API keys from configuration");
+    }
+    keys
+}
+
+/// OIDC and the policy file, from `[server.auth]`.
+fn apply_auth(
+    mut builder: rustberg::AppBuilder,
+    auth: &rustberg::config::AuthConfig,
+) -> rustberg::AppBuilder {
+    if let Some(ref jwt) = auth.jwt {
+        if let Some(ref uri) = jwt.oauth2_server_uri {
+            builder = builder.with_oauth2_server_uri(uri);
+        }
+        builder = builder.with_jwt_config(jwt.clone().into());
+    }
+    if let Some(ref path) = auth.policy_file {
+        match std::fs::read_to_string(path) {
+            Ok(policies) => builder = builder.with_policies(policies),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    path = %path.display(),
+                    "Failed to read the policy file named in [server.auth]"
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    builder
 }
 
 /// Where to listen: the flag if given, then the file, then the built-in default.
@@ -595,16 +604,11 @@ fn bind_host(cli_host: Option<&str>, file: Option<&rustberg::config::RustbergCon
         .unwrap_or_else(|| DEFAULT_HOST.to_string())
 }
 
-/// Applies the settings both startup paths share.
-///
-/// Authenticated and `--no-auth` startups differ only in how a caller is
-/// identified; warehouse, rate limiting, CORS and credential vending are the
-/// same either way. Applying them twice in near-identical blocks leaves a
-/// setting added to one branch simply missing from the other.
+/// Applies the settings that do not depend on how a caller is identified.
 ///
 /// `cli_warehouse` is applied last because a command-line flag overrides the
 /// file.
-fn apply_shared_config(
+fn apply_config(
     mut builder: rustberg::AppBuilder,
     file_config: Option<&rustberg::config::RustbergConfig>,
     cli_warehouse: Option<&str>,
@@ -614,11 +618,6 @@ fn apply_shared_config(
             builder = builder.with_warehouse_location(warehouse);
         }
         builder = builder.with_location_scope(location_scope(Some(config)));
-        if let Some(rate_config) =
-            rustberg::auth::RateLimitConfig::from_file_config(&config.rate_limit)
-        {
-            builder = builder.with_rate_limit_config(rate_config);
-        }
         builder = builder.with_cors_config(config.server.cors.clone());
         builder = builder.with_console(config.server.ui.enabled);
         builder = builder.with_trusted_proxies(config.server.trusted_proxies.clone());
@@ -859,16 +858,21 @@ fn generate_certificate(common_name: &str, output_dir: &str) {
     }
 }
 
-/// Generates a self-signed TLS certificate for development and returns TlsConfig.
-/// Writes temporary cert/key files to a temp directory.
+/// Writes a self-signed certificate for `host` to a temporary directory.
 #[cfg(feature = "tls")]
 fn generate_dev_certificate(host: &str) -> Result<TlsConfig, String> {
-    // Create a temporary directory for the certificates
-    let temp_dir = std::env::temp_dir().join("rustberg_tls");
-    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Failed to create temp dir: {}", e))?;
+    // A fresh directory only this user can enter: a fixed name under a shared
+    // temp directory is one somebody else can prepare.
+    let directory = std::env::temp_dir().join(format!("rustberg-{}", uuid::Uuid::new_v4()));
+    let mut create = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+    create
+        .create(&directory)
+        .map_err(|e| format!("could not create {}: {e}", directory.display()))?;
 
-    let cert_path = temp_dir.join("dev_server.crt");
-    let key_path = temp_dir.join("dev_server.key");
+    let cert_path = directory.join("dev_server.crt");
+    let key_path = directory.join("dev_server.key");
 
     // Determine the common name - use localhost if binding to 0.0.0.0 or 127.0.0.1
     let common_name = if host == "0.0.0.0" || host == "127.0.0.1" {
@@ -944,21 +948,15 @@ fn quickstart_base_url(host: &str, port: u16, tls: bool) -> String {
 /// OIDC, suppresses it entirely. The key lives in memory, so a restart mints a
 /// new one; the banner says so, because a client that stops working after a
 /// restart otherwise looks like a bug.
-async fn bootstrap_admin_key(
-    store: &Arc<InMemoryApiKeyStore>,
+fn bootstrap_admin_key(
     tenant_id: &str,
     persistent: bool,
     base_url: &str,
-) {
+) -> rustberg::auth::ApiKey {
     let (key, plaintext) = ApiKeyBuilder::new("bootstrap-admin", tenant_id)
         .with_role("admin")
         .with_description("Auto-generated because no credentials were configured")
         .build();
-
-    if let Err(e) = store.store(key).await {
-        tracing::error!("Failed to mint the bootstrap admin key: {e}");
-        return;
-    }
 
     tracing::warn!("No API keys or OIDC configured — minted a temporary admin key.");
     tracing::warn!("");
@@ -982,6 +980,7 @@ async fn bootstrap_admin_key(
         tracing::warn!("The catalog is persistent but this credential is not. Configure");
         tracing::warn!("`[[server.auth.api_keys]]` or OIDC before relying on this deployment.");
     }
+    key
 }
 
 // ============================================================================
@@ -1004,13 +1003,22 @@ async fn bootstrap_admin_key(
 /// check running at all. `/ready` reports that the catalog store and the policy
 /// set are actually usable, which is what "may this container receive traffic"
 /// means.
-async fn run_healthcheck(url: Option<&str>, port: u16) {
+async fn run_healthcheck(url: Option<&str>, port: u16, plain: bool) {
     // Always loopback when the URL is not given. `--host` is a *bind* address,
     // and the common value — `0.0.0.0` — is not one anything can connect to.
-    let url = url.map_or_else(|| format!("http://127.0.0.1:{port}/ready"), str::to_string);
+    let own_address = url.is_none();
+    let scheme = if plain { "http" } else { "https" };
+    let url = url.map_or_else(
+        || format!("{scheme}://127.0.0.1:{port}/ready"),
+        str::to_string,
+    );
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
+        // The certificate names the host clients use, not the loopback address
+        // this asks. Nothing is sent, and nothing leaves the machine. A URL
+        // somebody passed in is verified like any other.
+        .tls_danger_accept_invalid_certs(own_address)
         .build()
     {
         Ok(client) => client,
@@ -1043,24 +1051,10 @@ async fn run_healthcheck(url: Option<&str>, port: u16) {
 // Benchmarks
 // ============================================================================
 
-/// `rustberg bench` — the numbers this project claims, measured here.
-///
-/// Deliberately the *same* measurements the CI gate asserts, through the same
-/// code in `observability::perf`. Two implementations would drift, and the one
-/// an operator reproduces would stop corresponding to the one that fails the
-/// build — which is how a performance claim quietly becomes untrue while
-/// everything still passes.
-///
-/// A catalog request is a policy decision and a pointer lookup, so those are
-/// what this times.
+/// Measures the numbers this project publishes, with the scenarios the CI gate
+/// runs, so an operator can reproduce them.
 async fn run_benchmarks(iterations: u32) {
-    use rustberg::auth::{
-        Action, AuthMethod, Authorizer, AuthzContext, CedarAuthorizer, PrincipalBuilder,
-        PrincipalType, Resource,
-    };
-    use rustberg::observability::perf::{measure, measure_async, resident_bytes};
-    use std::sync::Arc;
-    use std::time::Instant;
+    use rustberg::observability::perf;
 
     let iterations = iterations.max(1) as usize;
 
@@ -1071,116 +1065,17 @@ async fn run_benchmarks(iterations: u32) {
     }
     println!("iterations: {iterations}\n");
 
-    // ── Authorization ───────────────────────────────────────────────────
-    // On every request, so a regression here is paid by everything.
-    let authorizer = match CedarAuthorizer::with_default_policies() {
-        Ok(authorizer) => Arc::new(authorizer),
-        Err(e) => {
-            tracing::error!("Could not compile the default policies: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    let context = AuthzContext::new(
-        PrincipalBuilder::new(
-            "bench",
-            "Bench",
-            PrincipalType::User,
-            "acme",
-            AuthMethod::ApiKey,
-        )
-        .with_role("reader")
-        .build(),
-        Resource::table("acme", ["analytics", "web"], "events"),
-        Action::Read,
+    println!("{}", perf::authorization(iterations).await.describe());
+    println!(
+        "{}",
+        perf::policy_compilation(iterations.min(100)).describe()
     );
-
-    let authorization = measure_async("authorization (point op)", iterations, || {
-        let authorizer = authorizer.clone();
-        let context = context.clone();
-        async move {
-            let _ = authorizer.decide(&context).await;
-        }
-    })
-    .await;
-    println!("{}", authorization.describe());
-
-    // ── Policy compilation ──────────────────────────────────────────────
-    // Inside cold start, and the part that grows with a deployment's policies.
-    let compile = measure("policy compile + validate", iterations.min(100), || {
-        let _ = CedarAuthorizer::with_default_policies();
-    });
-    println!("{}", compile.describe());
-
-    // ── loadTable ───────────────────────────────────────────────────────
-    // The whole stack, because that is what a client waits for.
-    let app = match rustberg::App::builder()
-        .with_warehouse_location("memory://bench")
-        .with_default_tenant_id("default")
-        .build()
-        .await
-    {
-        Ok(app) => app,
-        Err(e) => {
-            tracing::error!("Could not build a benchmark server: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    let router = app.clone().into_router();
-    let created = bench_request(
-        &router,
-        "POST",
-        "/v1/namespaces",
-        Some(r#"{"namespace":["bench"]}"#),
-    )
-    .await
-        && bench_request(
-            &router,
-            "POST",
-            "/v1/namespaces/bench/tables",
-            Some(
-                r#"{"name":"events","schema":{"type":"struct","fields":[{"id":1,"name":"id","required":true,"type":"long"}]}}"#,
-            ),
-        )
-        .await;
-
-    if created {
-        let load = measure_async("loadTable (full stack)", iterations, || {
-            let app = app.clone();
-            async move {
-                let router = app.into_router();
-                let _ =
-                    bench_request(&router, "GET", "/v1/namespaces/bench/tables/events", None).await;
-            }
-        })
-        .await;
-        println!("{}", load.describe());
+    for measurement in perf::load_table(iterations).await {
+        println!("{}", measurement.describe());
     }
+    println!("{}", perf::cold_start(iterations.min(20)).await.describe());
 
-    // ── Cold start ──────────────────────────────────────────────────────
-    let mut starts = Vec::new();
-    for _ in 0..iterations.min(20) {
-        let started = Instant::now();
-        let built = rustberg::App::builder()
-            .with_warehouse_location("memory://bench")
-            .with_default_tenant_id("default")
-            .build()
-            .await;
-        if built.is_ok() {
-            starts.push(started.elapsed());
-        }
-    }
-    if !starts.is_empty() {
-        println!(
-            "{}",
-            rustberg::observability::perf::Measurement::from_samples("cold start (build)", starts)
-                .describe()
-        );
-    }
-
-    // ── Footprint ───────────────────────────────────────────────────────
-    match resident_bytes() {
+    match perf::resident_bytes() {
         Some(bytes) => println!(
             "\n{:<28} {:.1} MiB resident",
             "idle footprint",
@@ -1195,28 +1090,6 @@ async fn run_benchmarks(iterations: u32) {
     }
 }
 
-/// Issues one in-process request, reporting whether it succeeded.
-async fn bench_request(router: &axum::Router, method: &str, uri: &str, body: Option<&str>) -> bool {
-    use tower::ServiceExt;
-
-    let mut builder = axum::http::Request::builder().method(method).uri(uri);
-    let request = match body {
-        Some(json) => {
-            builder = builder.header("Content-Type", "application/json");
-            builder.body(axum::body::Body::from(json.to_string()))
-        }
-        None => builder.body(axum::body::Body::empty()),
-    };
-
-    match request {
-        Ok(request) => match router.clone().oneshot(request).await {
-            Ok(response) => response.status().is_success(),
-            Err(_) => false,
-        },
-        Err(_) => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1099,65 @@ mod tests {
         config.server.host = host.to_string();
         config.server.port = port;
         config
+    }
+
+    fn flags(cert: Option<&str>, key: Option<&str>, insecure_http: bool) -> TlsFlags {
+        TlsFlags {
+            cert: cert.map(str::to_string),
+            key: key.map(str::to_string),
+            insecure_http,
+        }
+    }
+
+    fn tls_file(toml: &str) -> rustberg::config::TlsConfigFile {
+        rustberg::config::RustbergConfig::parse_str(toml)
+            .unwrap()
+            .tls
+    }
+
+    /// Neither plaintext nor an unverifiable certificate is what an operator
+    /// gets for having said nothing.
+    #[test]
+    fn a_server_told_nothing_about_tls_does_not_start() {
+        let refused = transport(&flags(None, None, false), Some(&tls_file("")), false);
+        assert!(refused.unwrap_err().contains("--tls-cert"));
+        assert!(matches!(
+            transport(&flags(None, None, false), None, true),
+            Ok(Transport::SelfSigned)
+        ));
+    }
+
+    /// `[tls]` works without flags, in development mode too.
+    #[test]
+    fn a_certificate_named_in_the_file_is_served() {
+        let file = tls_file("[tls]\ncert_path = \"c\"\nkey_path = \"k\"\n");
+        for dev in [false, true] {
+            let chosen = transport(&flags(None, None, false), Some(&file), dev);
+            assert!(matches!(chosen, Ok(Transport::Certificate(tls)) if tls.cert_path == "c"));
+        }
+    }
+
+    #[test]
+    fn a_tls_flag_wins_over_the_file() {
+        let file = tls_file("[tls]\ncert_path = \"c\"\nkey_path = \"k\"\n");
+        assert!(matches!(
+            transport(&flags(None, None, true), Some(&file), false),
+            Ok(Transport::Plain)
+        ));
+        let plain = tls_file("[tls]\ninsecure_http = true\n");
+        assert!(matches!(
+            transport(&flags(Some("a"), Some("b"), false), Some(&plain), false),
+            Ok(Transport::Certificate(tls)) if tls.cert_path == "a"
+        ));
+        assert!(matches!(
+            transport(&flags(None, None, false), Some(&plain), false),
+            Ok(Transport::Plain)
+        ));
+    }
+
+    #[test]
+    fn half_a_keypair_is_refused() {
+        assert!(transport(&flags(Some("a"), None, true), None, true).is_err());
     }
 
     /// The flag wins, then the file, then the built-in default.

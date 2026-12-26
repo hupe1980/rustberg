@@ -1,18 +1,49 @@
 # Rustberg
 
-> A policy-first Apache Iceberg REST catalog in Rust. Cedar authorizes every request; row filters and column masks are enforced through server-side planning and pre-signed URLs; masks can follow field labels; data owners approve read grants for a purpose and a term; storage credentials only narrow; every decision is audited against a published JSON Schema. Embedded redb or Postgres; one binary or an embeddable crate. Apache-2.0 OR MIT.
+> A policy-first Apache Iceberg REST catalog in Rust: Cedar policy on every request, enforced row filters and column masks, scoped credentials, full audit. Embedded redb or Postgres; one binary or an embeddable crate. Apache-2.0 OR MIT.
 
-## Docs
+Key facts:
 
-- [Getting started](https://hupe1980.github.io/rustberg/docs/getting-started/): run it, connect an engine, write a first policy
-- [Authorization](https://hupe1980.github.io/rustberg/docs/authorization/): Cedar schema, row filters, column masks, labels, purpose, grants, enforcement grade
-- [API](https://hupe1980.github.io/rustberg/docs/api/): Iceberg REST coverage, headers, management API, known limitations
-- [Console](https://hupe1980.github.io/rustberg/docs/console/): see what you may read, edit policy with its consequences, ask for and approve access
-- [Configuration](https://hupe1980.github.io/rustberg/docs/configuration/): every TOML key and environment variable
-- [Security](https://hupe1980.github.io/rustberg/docs/security/): threat model, audit records, audit JSON Schema
-- [Clients](https://hupe1980.github.io/rustberg/docs/clients/): PyIceberg, Spark, Trino, DuckDB
+- Implements the Apache Iceberg REST catalog API, table format versions 1, 2 and 3. Tested with PyIceberg, DuckDB, Trino and Apache's REST Compatibility Kit.
+- A restricted reader gets no storage credential. The server plans the scan and returns pre-signed URLs (S3 only) for the files the row filter selects.
+- Row filters are enforced per file, so they hold against any engine only where the filter column is an identity partition. Column masks always need a cooperating engine. The `Rustberg-Enforcement` header says which applies.
+- Other Iceberg REST catalogs can be mounted read-only behind the same policy.
+- It does not compact tables, issue tokens, or mount AWS Glue or Hive Metastore.
+
+## Start here
+
+- [Getting started](https://hupe1980.github.io/rustberg/docs/getting-started/): Watch Rustberg enforce a row filter in five minutes, then install it, start an Apache Iceberg REST catalog with one command and connect an engine.
+- [Architecture](https://hupe1980.github.io/rustberg/docs/architecture/): How Rustberg handles an Iceberg request: identity, Cedar policy, routing, a compare-and-swap commit in redb or Postgres, scoped storage access, audit.
+
+## Governance
+
+- [Authorization](https://hupe1980.github.io/rustberg/docs/authorization/): Write Cedar policies for Iceberg tables: namespace grants, tenant isolation, row filters, column masks by name or label, purposes and approved access.
+- [Security](https://hupe1980.github.io/rustberg/docs/security/): What Rustberg enforces and where enforcement stops: credential vending, remote signing, storage boundaries, rate limits and the audit record.
+- [Authentication](https://hupe1980.github.io/rustberg/docs/authentication/): Set up OIDC/JWT or API keys for the Iceberg REST catalog: discovery, key rotation, claims for tenant, roles and purpose, and what a 401 means.
+- [Encryption](https://hupe1980.github.io/rustberg/docs/encryption/): What Rustberg encrypts (traffic, with rustls), what it does not, and where encryption of Iceberg tables and columns belongs.
+- [Console](https://hupe1980.github.io/rustberg/docs/console/): The built-in web console: browse the Iceberg catalog as yourself, preview what anyone else may see, approve access, and review policy changes.
+
+## Catalog and storage
+
+- [API reference](https://hupe1980.github.io/rustberg/docs/api/): Every Iceberg REST endpoint Rustberg serves: requests, responses, error codes, scan planning, remote signing, idempotency and the management API.
+- [Catalog and warehouse](https://hupe1980.github.io/rustberg/docs/storage/): Where Rustberg keeps the Iceberg catalog (an embedded redb file or Postgres), where tables live (S3, GCS, ADLS, files), and how to back both up.
+- [Federation](https://hupe1980.github.io/rustberg/docs/federation/): Mount several Apache Iceberg catalogs under one endpoint, one identity and one policy, routed by top-level namespace.
+
+## Run it
+
+- [Configuration](https://hupe1980.github.io/rustberg/docs/configuration/): Every Rustberg setting: TOML sections, environment variables and CLI flags, their defaults, and which one wins.
+- [Kubernetes](https://hupe1980.github.io/rustberg/docs/kubernetes/): Deploy the Rustberg Iceberg catalog on Kubernetes with Helm: Postgres, workload identity on EKS, GKE and AKS, rolling updates and monitoring.
+- [Clients and engines](https://hupe1980.github.io/rustberg/docs/clients/): Working configuration to connect PyIceberg, Spark, Trino, Flink and DuckDB to Rustberg, and what each does with a restricted table.
+- [Library](https://hupe1980.github.io/rustberg/docs/library/): Use Rustberg as a Rust crate: an Apache Iceberg catalog with Cedar policy in your process, with or without the REST API.
+
+## Reference
+
+- [Performance](https://hupe1980.github.io/rustberg/docs/benchmarks/): Measured latency of authorization, loadTable and cold start, idle memory, how to reproduce each figure, and which are gated in CI.
+- [Troubleshooting](https://hupe1980.github.io/rustberg/docs/troubleshooting/): Fix Rustberg by symptom: 401, 403 and 404 answers, commit conflicts, restricted tables, storage access, mounts and startup failures.
 
 ## Optional
 
 - [Audit record JSON Schema](https://hupe1980.github.io/rustberg/schemas/audit/v1.json)
+- [Changelog](https://github.com/hupe1980/rustberg/blob/main/CHANGELOG.md)
 - [Source](https://github.com/hupe1980/rustberg)
+- [Crate documentation](https://docs.rs/rustberg)

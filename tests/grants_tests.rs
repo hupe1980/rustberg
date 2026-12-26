@@ -53,12 +53,12 @@ async fn fixture_with(policies: &str) -> Fixture {
     let (k3, analyst) = build("analyst", "analyst", &[]);
     let (k4, scientist) = build("scientist", "scientist", &["model-training"]);
     let (k5, multi) = build("multi", "scientist", &["model-training", "analytics"]);
-    let (app, _) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://grants")
         .with_default_tenant_id("acme")
         .with_policies(policies)
         .with_api_keys(vec![k1, k2, k3, k4, k5, k6])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
     let f = Fixture {
@@ -180,7 +180,7 @@ fn masked(load: &Value) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// SC-001: an owner approves; the requester reads, masked as the operator's
+/// An owner approves; the requester reads, masked as the operator's
 /// grant permit says; once the grant lapses the table is gone again.
 #[tokio::test]
 async fn an_approved_grant_opens_the_table_masked_until_it_expires() {
@@ -259,7 +259,7 @@ async fn an_approved_grant_opens_the_table_masked_until_it_expires() {
     );
 }
 
-/// SC-002: a grant is data. Without a permit that reads it, it grants nothing.
+/// A grant is data. Without a permit that reads it, it grants nothing.
 #[tokio::test]
 async fn a_grant_no_permit_reads_grants_nothing() {
     let policies = POLICIES.split("@mask_label").next().unwrap().to_string();
@@ -271,7 +271,7 @@ async fn a_grant_no_permit_reads_grants_nothing() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// SC-003: separation of duties. An owner's own request needs another owner.
+/// Separation of duties. An owner's own request needs another owner.
 #[tokio::test]
 async fn nobody_approves_their_own_request() {
     let f = fixture().await;
@@ -469,4 +469,51 @@ async fn a_grant_never_reaches_a_write() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Whether a caller owns a table may turn on where the request comes from, so
+/// the inbox asks with the request it was given.
+#[tokio::test]
+async fn an_owner_by_address_sees_what_it_may_decide() {
+    let policies = POLICIES.replace(
+        "Rustberg::Action::\"Manage\"],\n       resource) when { resource.tenant == principal.tenant };",
+        "Rustberg::Action::\"Manage\"],\n       resource) when { resource.tenant == principal.tenant && \
+         context has source_ip && context.source_ip.isInRange(ip(\"10.0.0.0/8\")) };",
+    );
+    assert_ne!(policies, POLICIES);
+    let f = fixture_with(&policies).await;
+    let id = request(&f, &f.scientist, 7).await;
+
+    for (address, owns) in [([10, 0, 0, 5], true), ([203, 0, 113, 9], false)] {
+        let request = Request::builder()
+            .uri("/management/v1/grants")
+            .header("X-API-Key", &f.steward)
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                address, 4711,
+            ))))
+            .body(Body::empty())
+            .unwrap();
+        let response = f.app.clone().into_router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let inbox: Value = serde_json::from_slice(&bytes).unwrap();
+        let review = inbox["review"].as_array().unwrap();
+        assert_eq!(
+            review.iter().any(|g| g["id"] == id.as_str()),
+            owns,
+            "{inbox}"
+        );
+    }
+}
+
+/// Approval takes a second person; taking a request back does not.
+#[tokio::test]
+async fn an_owner_may_withdraw_its_own_request() {
+    let f = fixture().await;
+    let id = request(&f, &f.steward, 7).await;
+    let (status, grant) = decide(&f, &f.steward, &id, "deny").await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    assert_eq!(grant["state"], "denied");
 }

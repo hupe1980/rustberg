@@ -3,10 +3,8 @@
 //! # What this is
 //!
 //! A [`Session`] binds a [`Principal`] to an [`AppState`] and exposes the
-//! catalog operations the REST handlers expose, authorized the same way. It is
-//! how *anything reachable through the server is reachable in-process*
-//! stops being an aspiration. A host embedding Rustberg gets typed Rust with no
-//! router, no serialisation, and no socket:
+//! catalog operations the REST handlers expose, authorized the same way: typed
+//! Rust with no router, no serialisation and no socket.
 //!
 //! ```no_run
 //! # use iceberg::{NamespaceIdent, TableIdent};
@@ -30,27 +28,16 @@
 //! # There is deliberately no `"analytics.web.events".parse()`
 //!
 //! A dotted string is ambiguous: `a.b` is either the namespace `["a", "b"]` or a
-//! single namespace named `a.b`, and both are legal Iceberg names. That
-//! ambiguity is the reason entity ids join their segments with `\u{1F}` rather
-//! than `.` — in an authorization layer, a name that can be read two ways is a
-//! policy that matches the wrong resource.
-//!
-//! A convenience parser here would put that ambiguity back at the most
-//! convenient possible place, so the segments are named explicitly. It is two
-//! more lines and it cannot mean the wrong table.
+//! single namespace named `a.b`, and both are legal Iceberg names. In an
+//! authorization layer, a name that can be read two ways is a policy that
+//! matches the wrong resource, so the segments are named explicitly.
 //!
 //! # There is one authorization implementation, and this is not it
 //!
 //! Every method here calls [`guard`] — the same function, with the same
-//! arguments, that the handler of the same name calls. That is the whole design
-//! constraint. A `Session` that decided access itself would be a second
-//! authorization implementation, and this codebase has twice shipped a second
-//! copy of a security-critical sequence that then drifted from the first: fifteen
-//! handlers that each resolved ownership slightly differently, and an unused auth
-//! middleware that silently stopped attaching the request context.
-//!
-//! So the rule for anything added here is: **if it does not go through `guard`,
-//! it does not go here.**
+//! arguments, that the handler of the same name calls. **If it does not go
+//! through `guard`, it does not go here**: a second copy of a
+//! security-critical sequence drifts from the first.
 //!
 //! # What a session does not do
 //!
@@ -84,9 +71,10 @@ use iceberg::{
 use super::v1::guard::{self, Target};
 use super::v1::ownership::{self, reject_if_protected, set_owner, strip_reserved};
 use super::v1::pagination::{FilteredPage, collect_page};
-use super::{MAX_PAGE_SIZE, PageRequest};
+use super::v1::transaction;
+use super::{MAX_PAGE_SIZE, PageRequest, TableCommit};
 use crate::app::AppState;
-use crate::auth::{Action, Obligations, Principal, RequestContext, Resource};
+use crate::auth::{Action, Obligations, Principal, RequestContext};
 use crate::error::{AppError, Result};
 use crate::names::{validate_namespace, validate_properties, validate_table_name};
 
@@ -166,9 +154,20 @@ impl Session {
         parent: Option<&NamespaceIdent>,
         page: PageRequest,
     ) -> Result<FilteredPage<NamespaceIdent>> {
-        guard::authorize_catalog(&self.state, &self.principal, &self.facts, Action::List).await?;
+        // `parent` names a resource, so it is authorized like one: the backend
+        // would otherwise tell "not there" from "not yours".
+        match parent {
+            Some(parent) => {
+                self.authorize(parent, Target::Namespace, Action::List)
+                    .await?;
+            }
+            None => {
+                guard::authorize_catalog(&self.state, &self.principal, &self.facts, Action::List)
+                    .await?;
+            }
+        }
 
-        collect_page(
+        let page = collect_page(
             page,
             |request| {
                 let state = self.state.clone();
@@ -181,28 +180,30 @@ impl Session {
                         .map_err(AppError::from)
                 }
             },
-            |namespace: NamespaceIdent| async move {
+            |namespace: Namespace| async move {
                 // A namespace with no recorded owner is shown to nobody: it
                 // cannot be attributed to a tenant, so no policy can decide it.
-                let Ok(ns) = self.state.catalog.get_namespace(&namespace).await else {
-                    return (false, namespace);
-                };
-                let Some(owner) = ownership::owner_of(ns.properties()).map(str::to_string) else {
+                let Some(owner) = ownership::owner_of(namespace.properties()) else {
                     return (false, namespace);
                 };
                 let visible = guard::can_see(
                     &self.state,
                     &self.principal,
                     &self.facts,
-                    &owner,
-                    &namespace,
+                    owner,
+                    namespace.name(),
                     Target::Namespace,
                 )
                 .await;
                 (visible, namespace)
             },
         )
-        .await
+        .await?;
+
+        Ok(FilteredPage {
+            items: page.items.iter().map(|ns| ns.name().clone()).collect(),
+            next_page_token: page.next_page_token,
+        })
     }
 
     /// Loads a namespace and its properties.
@@ -211,15 +212,8 @@ impl Session {
     /// caller cannot read the recorded owner back out and cannot learn the
     /// internal property vocabulary.
     pub async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            namespace,
-            Target::Namespace,
-            Action::Read,
-        )
-        .await?;
+        self.authorize(namespace, Target::Namespace, Action::Read)
+            .await?;
 
         let found = self.state.catalog.get_namespace(namespace).await?;
         let mut properties = found.properties().clone();
@@ -240,35 +234,29 @@ impl Session {
         }
     }
 
-    /// Creates a namespace owned by the caller's tenant.
+    /// Creates a namespace.
     ///
-    /// Authorized against the caller's own tenant, which is correct here and only
-    /// here: the namespace does not exist yet, so there is no recorded owner to
-    /// authorize against. Every later request on it authorizes against the owner
-    /// written now, which is why that owner is stamped by Rustberg and cannot be
-    /// supplied in `properties`.
+    /// A top-level one belongs to the caller's tenant. A nested one belongs to
+    /// whoever owns its parent, and needs `Create` there: were it owned by its
+    /// creator, a tenant could plant a tree inside somebody else's. The owner is
+    /// recorded by Rustberg and cannot be supplied in `properties`.
     pub async fn create_namespace(
         &self,
         namespace: &NamespaceIdent,
-        properties: HashMap<String, String>,
+        mut properties: HashMap<String, String>,
     ) -> Result<Namespace> {
-        let parts = namespace.to_vec();
-        validate_namespace(&parts)?;
+        validate_namespace(namespace)?;
         validate_properties(&properties)?;
         ownership::reject_reserved(properties.keys())?;
 
-        let tenant_id = self.principal.tenant_id().to_string();
-        guard::authorize_new(
+        let owner = super::v1::namespace::authorize_create(
             &self.state,
             &self.principal,
             &self.facts,
-            Resource::namespace(&tenant_id, parts),
-            Action::Create,
+            namespace,
         )
         .await?;
-
-        let mut properties = properties;
-        set_owner(&mut properties, &tenant_id);
+        set_owner(&mut properties, &owner);
 
         let created = self
             .state
@@ -283,15 +271,8 @@ impl Session {
 
     /// Drops a namespace. Fails if it still holds tables or views.
     pub async fn drop_namespace(&self, namespace: &NamespaceIdent) -> Result<()> {
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            namespace,
-            Target::Namespace,
-            Action::Delete,
-        )
-        .await?;
+        self.authorize(namespace, Target::Namespace, Action::Delete)
+            .await?;
 
         let existing = self.state.catalog.get_namespace(namespace).await?;
         reject_if_protected(
@@ -313,15 +294,9 @@ impl Session {
         namespace: &NamespaceIdent,
         page: PageRequest,
     ) -> Result<FilteredPage<TableIdent>> {
-        let authorized = guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            namespace,
-            Target::Namespace,
-            Action::List,
-        )
-        .await?;
+        let authorized = self
+            .authorize(namespace, Target::Namespace, Action::List)
+            .await?;
 
         collect_page(
             page,
@@ -396,37 +371,87 @@ impl Session {
 
     /// Creates a table.
     ///
-    /// A client-supplied `location` is confined to the warehouse of the namespace
-    /// it is created in — under federation each mount has its own, so this is not
-    /// "the" warehouse — and then to the prefix this table's own name puts it
-    /// in. An unconfined location is a confused-deputy hole: it later becomes
-    /// the prefix of any credential vended for the table.
+    /// A `location` in `creation` is confined to the prefix the table's own name
+    /// puts it in, within the warehouse of its namespace: it becomes the prefix
+    /// of any credential vended for the table.
     pub async fn create_table(
         &self,
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
-        validate_table_name(&creation.name)?;
-        validate_properties(&creation.properties)?;
+        let owner = self.authorize_creation(namespace, &creation).await?;
+        let table = self.state.catalog.create_table(namespace, creation).await?;
+        self.announce("createTable", &owner, &table);
+        Ok(table)
+    }
 
-        if let Some(ref location) = creation.location {
-            self.state
-                .location_bound(namespace, &creation.name)
-                .await
-                .ensure(location)?;
-        }
+    /// Writes a table's first metadata without making the table visible.
+    ///
+    /// Write data files under the returned table's location, then commit with
+    /// [`TableCommit::create`] — alone through
+    /// [`commit_transaction`](Self::commit_transaction), or together with other
+    /// tables. Staging reserves nothing: the first commit to land takes the name.
+    pub async fn stage_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> Result<Table> {
+        self.authorize_creation(namespace, &creation).await?;
+        Ok(self
+            .state
+            .catalog
+            .stage_create_table(namespace, creation)
+            .await?)
+    }
 
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            namespace,
-            Target::Table(&creation.name),
-            Action::Create,
-        )
-        .await?;
+    /// Adopts a table whose metadata already exists in storage. The file is read
+    /// and never rewritten, so the table keeps its history.
+    pub async fn register_table(
+        &self,
+        table: &TableIdent,
+        metadata_location: impl Into<String>,
+    ) -> Result<Table> {
+        validate_table_name(table.name())?;
+        let metadata_location = metadata_location.into();
+        self.state
+            .location_bound(table.namespace(), table.name())
+            .await
+            .ensure(&metadata_location)?;
+        let authorized = self.authorize_table(table, Action::Create).await?;
 
-        Ok(self.state.catalog.create_table(namespace, creation).await?)
+        let registered = self
+            .state
+            .catalog
+            .register_table(table, metadata_location)
+            .await?;
+        self.announce("registerTable", &authorized.owner, &registered);
+        Ok(registered)
+    }
+
+    /// Commits several tables together: all of them, or none.
+    ///
+    /// Every table is authorized before any is changed — `Create` for one that a
+    /// [`TableCommit::create`] makes real, `Update` for the rest. A lost race is
+    /// [`AppError::CommitConflict`], and then nothing was applied.
+    ///
+    /// ```no_run
+    /// # use iceberg::{TableIdent, TableUpdate};
+    /// # use rustberg::catalog::{Session, TableCommit};
+    /// # async fn example(session: Session, orders: TableIdent, lines: TableIdent,
+    /// #     updates: Vec<TableUpdate>, more: Vec<TableUpdate>) -> rustberg::error::Result<()> {
+    /// let tables = session
+    ///     .commit_transaction(vec![
+    ///         TableCommit::new(orders, vec![], updates),
+    ///         TableCommit::create(lines, more), // staged earlier
+    ///     ])
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn commit_transaction(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>> {
+        let authorized =
+            transaction::authorize(&self.state, &self.principal, &self.facts, &commits).await?;
+        transaction::apply(&self.state, commits, &authorized).await
     }
 
     /// Commits updates to a table, subject to its requirements.
@@ -446,12 +471,24 @@ impl Session {
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
     ) -> Result<Table> {
-        self.authorize_table(table, Action::Update).await?;
-        Ok(self
-            .state
-            .catalog
-            .commit_table(table, requirements, updates)
-            .await?)
+        let commit = TableCommit::new(table.clone(), requirements, updates);
+        transaction::require_updates(&commit)?;
+        self.commit_transaction(vec![commit])
+            .await?
+            .pop()
+            .ok_or_else(|| AppError::Internal("Commit returned no table".into()))
+    }
+
+    /// Lets go of a table so that another catalog can register it, and returns
+    /// it with its last metadata location. Its files stay where they are.
+    pub async fn unregister_table(&self, table: &TableIdent) -> Result<Table> {
+        let authorized = self.authorize_table(table, Action::Delete).await?;
+        super::v1::table::drop_guard(&self.state, table, true).await?;
+
+        let released = self.state.catalog.unregister_table(table).await?;
+        self.state
+            .table_changed("dropTable", &authorized.owner, table, None);
+        Ok(released)
     }
 
     /// Drops a table. With `purge`, also deletes the files it references.
@@ -460,23 +497,16 @@ impl Session {
     /// recursively delete the table's location, which could destroy an unrelated
     /// table sharing the prefix.
     pub async fn drop_table(&self, table: &TableIdent, purge: bool) -> Result<()> {
-        self.authorize_table(table, Action::Delete).await?;
-
-        reject_if_protected(
-            self.state
-                .catalog
-                .load_table(table)
-                .await?
-                .metadata()
-                .properties(),
-            &format!("Table '{table}'"),
-        )?;
+        let authorized = self.authorize_table(table, Action::Delete).await?;
+        super::v1::table::drop_guard(&self.state, table, purge).await?;
 
         if purge {
             self.state.catalog.purge_table(table).await?;
         } else {
             self.state.catalog.drop_table(table).await?;
         }
+        self.state
+            .table_changed("dropTable", &authorized.owner, table, None);
         Ok(())
     }
 
@@ -498,15 +528,13 @@ impl Session {
         validate_namespace(destination.namespace())?;
 
         let src = self.authorize_table(source, Action::Update).await?;
-        let dst = guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            destination.namespace(),
-            Target::Table(destination.name()),
-            Action::Create,
-        )
-        .await?;
+        let dst = self
+            .authorize(
+                destination.namespace(),
+                Target::Table(destination.name()),
+                Action::Create,
+            )
+            .await?;
 
         if src.owner != dst.owner {
             return Err(AppError::Forbidden(
@@ -515,6 +543,13 @@ impl Session {
         }
 
         self.state.catalog.rename_table(source, destination).await?;
+        let pointer = self.state.catalog.metadata_pointer(destination).await;
+        self.state.table_changed(
+            "renameTable",
+            &dst.owner,
+            destination,
+            pointer.ok().flatten().as_deref(),
+        );
         Ok(())
     }
 
@@ -526,15 +561,9 @@ impl Session {
         namespace: &NamespaceIdent,
         page: PageRequest,
     ) -> Result<FilteredPage<TableIdent>> {
-        let authorized = guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            namespace,
-            Target::Namespace,
-            Action::List,
-        )
-        .await?;
+        let authorized = self
+            .authorize(namespace, Target::Namespace, Action::List)
+            .await?;
 
         collect_page(
             page,
@@ -570,15 +599,8 @@ impl Session {
 
     /// Loads a view's metadata and the location it was read from.
     pub async fn load_view(&self, view: &TableIdent) -> Result<(String, ViewMetadata)> {
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            view.namespace(),
-            Target::View(view.name()),
-            Action::Read,
-        )
-        .await?;
+        self.authorize(view.namespace(), Target::View(view.name()), Action::Read)
+            .await?;
 
         Ok(self.state.catalog.load_view(view).await?)
     }
@@ -601,15 +623,8 @@ impl Session {
             .await
             .ensure(metadata.location())?;
 
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            view.namespace(),
-            Target::View(view.name()),
-            Action::Create,
-        )
-        .await?;
+        self.authorize(view.namespace(), Target::View(view.name()), Action::Create)
+            .await?;
 
         Ok(self.state.catalog.create_view(view, metadata).await?)
     }
@@ -634,15 +649,8 @@ impl Session {
         expected_metadata_location: &str,
         metadata: ViewMetadata,
     ) -> Result<(String, ViewMetadata)> {
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            view.namespace(),
-            Target::View(view.name()),
-            Action::Update,
-        )
-        .await?;
+        self.authorize(view.namespace(), Target::View(view.name()), Action::Update)
+            .await?;
 
         let (current_location, current) = self.state.catalog.load_view(view).await?;
         self.state
@@ -669,15 +677,8 @@ impl Session {
 
     /// Drops a view.
     pub async fn drop_view(&self, view: &TableIdent) -> Result<()> {
-        guard::authorize(
-            &self.state,
-            &self.principal,
-            &self.facts,
-            view.namespace(),
-            Target::View(view.name()),
-            Action::Delete,
-        )
-        .await?;
+        self.authorize(view.namespace(), Target::View(view.name()), Action::Delete)
+            .await?;
 
         let (_, metadata) = self.state.catalog.load_view(view).await?;
         reject_if_protected(metadata.properties(), &format!("View '{view}'"))?;
@@ -688,21 +689,56 @@ impl Session {
 
     // ── Internals ───────────────────────────────────────────────────────
 
-    /// Authorizes `action` on a table, resolving its namespace's owner first.
-    async fn authorize_table(
+    /// Authorizes `action`, resolving the namespace's owner first.
+    async fn authorize(
         &self,
-        table: &TableIdent,
+        namespace: &NamespaceIdent,
+        target: Target<'_>,
         action: Action,
     ) -> Result<guard::Authorized> {
         guard::authorize(
             &self.state,
             &self.principal,
             &self.facts,
-            table.namespace(),
-            Target::Table(table.name()),
+            namespace,
+            target,
             action,
         )
         .await
+    }
+
+    async fn authorize_table(
+        &self,
+        table: &TableIdent,
+        action: Action,
+    ) -> Result<guard::Authorized> {
+        self.authorize(table.namespace(), Target::Table(table.name()), action)
+            .await
+    }
+
+    /// Validates and authorizes a new table; answers its namespace's owner.
+    async fn authorize_creation(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: &TableCreation,
+    ) -> Result<String> {
+        validate_table_name(&creation.name)?;
+        validate_properties(&creation.properties)?;
+        if let Some(location) = &creation.location {
+            self.state
+                .location_bound(namespace, &creation.name)
+                .await
+                .ensure(location)?;
+        }
+        Ok(self
+            .authorize(namespace, Target::Table(&creation.name), Action::Create)
+            .await?
+            .owner)
+    }
+
+    fn announce(&self, kind: &'static str, owner: &str, table: &Table) {
+        self.state
+            .table_changed(kind, owner, table.identifier(), table.metadata_location());
     }
 }
 

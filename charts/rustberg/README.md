@@ -28,9 +28,10 @@ installs, and the wrong one for a cluster.
 **Postgres** is the default here for that reason. The pods hold no state, so
 replicas, rolling updates and autoscaling all work normally.
 
-The chart refuses configurations that cannot work — more than one replica on
-redb, redb without persistence, autoscaling on redb, postgres without a DSN —
-with an error naming the fix, rather than letting the pod crash-loop.
+The chart refuses configurations that cannot work, with an error naming the fix,
+rather than letting the pod crash-loop: more than one replica on redb, redb
+without persistence, postgres without a DSN, no warehouse, more than one replica
+without configured credentials, and any value under `rustberg` it does not read.
 
 ## Installation
 
@@ -45,6 +46,10 @@ helm install rustberg charts/rustberg \
   --set rustberg.catalog.postgres.existingSecret=rustberg-catalog \
   --set rustberg.warehouse.location=s3://my-bucket/warehouse
 ```
+
+This runs one replica, which mints an admin key and logs it; `helm install`
+prints how to read it. Configure credentials (below) before raising
+`replicaCount`: each pod would mint its own key.
 
 > **Note.** The chart is not published to a registry; install it from a clone.
 
@@ -82,15 +87,19 @@ rustberg:
       region: us-east-1
       existingSecret: aws-credentials
 
-  # Authentication and policy come from the TOML config, not chart values.
   config: |
     [server.auth]
-    jwt_enabled = true
     policy_file = "/config/catalog.cedar"
 
     [server.auth.jwt]
     issuer    = "https://auth.example.com"
     audiences = ["rustberg"]
+
+  # Mounted at /config/catalog.cedar. It seeds an empty catalog; after that,
+  # policy changes through the API or the console.
+  policy: |
+    permit(principal in Rustberg::Group::"admin", action, resource)
+      when { resource.tenant == principal.tenant };
 
 ingress:
   enabled: true
@@ -130,15 +139,17 @@ rustberg:
   storage:
     type: gcs
     gcs:
-      projectId: my-project
-      existingSecret: gcp-credentials
+      existingSecret: gcp-credentials   # key: credentials.json
+```
 
+Prefer Workload Identity to a key: leave `existingSecret` out and annotate the
+service account instead.
+
+```yaml
 serviceAccount:
   annotations:
     iam.gke.io/gcp-service-account: rustberg@my-project.iam.gserviceaccount.com
 ```
-
-Prefer Workload Identity over a mounted service-account key.
 
 ### Single node with the embedded catalog
 
@@ -157,17 +168,42 @@ persistence:
   size: 10Gi
 ```
 
-### Authentication and policy
+### API keys
 
-Both are configured through `rustberg.config`, the full Rustberg TOML file,
-which the chart mounts at `/config/rustberg.toml`.
+A key's secret stays in a Kubernetes Secret; the config names the variable that
+carries it. See
+[authentication](https://hupe1980.github.io/rustberg/docs/authentication/).
 
-There are no `rustberg.auth.*` or `rustberg.authorization.*` values: a chart
-value no template reads is a setting that silently does nothing.
+```yaml
+rustberg:
+  config: |
+    [[server.auth.api_keys]]
+    name    = "spark"
+    tenant  = "acme"
+    roles   = ["writer"]
+    key_env = "RUSTBERG_KEY_SPARK"
 
-API key secrets belong in environment variables, referenced from the config by
-name — see [authentication](https://hupe1980.github.io/rustberg/docs/authentication/).
-Add them with `rustberg.extraEnv`.
+  extraEnv:
+    - name: RUSTBERG_KEY_SPARK
+      valueFrom:
+        secretKeyRef:
+          name: rustberg-api-keys
+          key: spark
+```
+
+### TLS in the pod
+
+By default the pod serves plain HTTP, for an ingress that terminates TLS in
+front. To terminate it in the pod, name a `kubernetes.io/tls` Secret; the probes
+and the `ServiceMonitor` then use HTTPS too.
+
+```yaml
+rustberg:
+  server:
+    tls:
+      enabled: true
+      certSecretName: rustberg-tls
+```
 
 ## Monitoring
 
@@ -189,7 +225,8 @@ networkPolicy:
             name: data-platform
 ```
 
-Remember to allow egress to the Postgres service and to object storage.
+DNS, port 443 and the Postgres port are open for egress. List anything else,
+such as an S3 store on port 9000, under `networkPolicy.egress.to`.
 
 ## Upgrading
 

@@ -166,7 +166,6 @@ mod tests {
     fn ordinary_keys_are_not_reserved() {
         assert!(!is_reserved("owner"));
         assert!(!is_reserved("location"));
-        // The legacy key is no longer special; it is an ordinary client property.
         assert!(!is_reserved("_tenant_id"));
     }
 

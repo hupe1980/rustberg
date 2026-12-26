@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode, decode_header};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -10,10 +9,13 @@ use super::authn::Authenticator;
 use super::error::AuthError;
 use super::principal::{AuthMethod, Principal, PrincipalBuilder};
 
-/// JWKS (JSON Web Key Set) response from OIDC provider
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// JWKS (JSON Web Key Set) response from OIDC provider.
+///
+/// Keys stay JSON until each is read on its own: RFC 7517 has a reader skip the
+/// keys it cannot use, so one of them must not fail the document.
+#[derive(Debug, Deserialize)]
 struct Jwks {
-    keys: Vec<Jwk>,
+    keys: Vec<serde_json::Value>,
 }
 
 /// Individual JSON Web Key.
@@ -23,14 +25,14 @@ struct Jwks {
 /// and `OKP` (Ed25519). A provider rotating onto a new key type announces it in a
 /// changelog nobody's catalog reads, so a reader that handled only RSA would go
 /// down on a routine rotation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Jwk {
-    #[serde(rename = "kid")]
-    key_id: String,
+    /// Optional in RFC 7517. A key without one is never selected, because a
+    /// token here must name its key.
+    #[serde(rename = "kid", default)]
+    key_id: Option<String>,
     #[serde(rename = "kty")]
     key_type: String,
-    #[serde(rename = "alg")]
-    algorithm: Option<String>,
     #[serde(rename = "use")]
     key_use: Option<String>,
     /// RSA modulus.
@@ -54,10 +56,11 @@ impl Jwk {
     /// A key this cannot read is a key no token signed with may be accepted, so
     /// there is no fallback here by design.
     fn decoding_key(&self) -> Result<DecodingKey, AuthError> {
+        let kid = self.key_id.as_deref().unwrap_or("(no kid)");
         let missing = |component: &str| {
             AuthError::InvalidToken(format!(
-                "JWKS key '{}' is a {} key with no '{component}'",
-                self.key_id, self.key_type
+                "JWKS key '{kid}' is a {} key with no '{component}'",
+                self.key_type
             ))
         };
 
@@ -77,16 +80,13 @@ impl Jwk {
             }
             other => {
                 return Err(AuthError::InvalidToken(format!(
-                    "JWKS key '{}' has key type '{other}', which this catalog cannot verify \
-                     signatures with. RSA, EC (P-256/P-384) and OKP (Ed25519) are supported.",
-                    self.key_id
+                    "JWKS key '{kid}' has key type '{other}', which this catalog cannot verify \
+                     signatures with. RSA, EC (P-256/P-384) and OKP (Ed25519) are supported."
                 )));
             }
         };
 
-        key.map_err(|e| {
-            AuthError::InvalidToken(format!("JWKS key '{}' is malformed: {e}", self.key_id))
-        })
+        key.map_err(|e| AuthError::InvalidToken(format!("JWKS key '{kid}' is malformed: {e}")))
     }
 
     /// Whether this key may be used to verify a signature.
@@ -291,10 +291,13 @@ impl Default for JwtConfig {
     }
 }
 
-/// Cached JWKS data with expiration
-struct CachedJwks {
-    jwks: Jwks,
-    expires_at: SystemTime,
+/// The provider's verification keys by `kid`, and when to stop trusting them.
+///
+/// Built keys live only here: a second cache of them would outlive the set they
+/// came from, and a withdrawn key would be honoured until the next restart.
+struct CachedKeys {
+    keys: HashMap<String, DecodingKey>,
+    expires_at: Instant,
 }
 
 /// JWT authenticator with JWKS caching
@@ -302,12 +305,11 @@ pub struct JwtAuthenticator {
     config: JwtConfig,
     /// Where the keys are, once known. Either configured or discovered.
     jwks_url: RwLock<Option<String>>,
-    jwks_cache: RwLock<Option<CachedJwks>>,
-    decoding_keys: DashMap<String, DecodingKey>,
+    keys: RwLock<Option<CachedKeys>>,
     http_client: reqwest::Client,
     /// When the last unknown-`kid` refetch happened, so a caller cannot turn
     /// invented key ids into load on the identity provider.
-    last_forced_refetch: RwLock<Option<std::time::Instant>>,
+    last_forced_refetch: RwLock<Option<Instant>>,
 }
 
 impl std::fmt::Debug for JwtAuthenticator {
@@ -385,8 +387,7 @@ impl JwtAuthenticator {
         Ok(Self {
             jwks_url: RwLock::new(config.jwks_url.clone().filter(|u| !u.trim().is_empty())),
             config,
-            jwks_cache: RwLock::new(None),
-            decoding_keys: DashMap::new(),
+            keys: RwLock::new(None),
             http_client,
             last_forced_refetch: RwLock::new(None),
         })
@@ -518,7 +519,7 @@ impl JwtAuthenticator {
 
     /// Whether an unknown-`kid` refetch may run now, claiming the slot if so.
     fn may_refetch_jwks(&self) -> bool {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let mut last = self.last_forced_refetch.write();
         match *last {
             Some(at) if now.duration_since(at) < Self::MIN_JWKS_REFETCH_INTERVAL => false,
@@ -529,102 +530,73 @@ impl JwtAuthenticator {
         }
     }
 
-    /// Fetch JWKS from the OIDC provider.
-    async fn fetch_jwks(&self) -> Result<Jwks, AuthError> {
-        let url = self.discover_jwks_url().await?;
-        self.fetch_json(&url, "JWKS").await
-    }
-
-    /// Get JWKS with caching.
+    /// Replaces the cached keys with the provider's current ones, and returns
+    /// the one `kid` names.
     ///
-    /// `force` bypasses the cache, which is what a token bearing an unknown
-    /// `kid` asks for — see [`Self::get_decoding_key`].
-    async fn get_jwks(&self, force: bool) -> Result<Jwks, AuthError> {
-        // Check cache first
-        if !force {
-            let cache = self.jwks_cache.read();
-            if let Some(cached) = cache.as_ref()
-                && SystemTime::now() < cached.expires_at
-            {
-                return Ok(cached.jwks.clone());
+    /// # Errors
+    ///
+    /// [`AuthError::External`] when the JWKS cannot be fetched or read.
+    async fn refresh_keys(&self, kid: &str) -> Result<Option<DecodingKey>, AuthError> {
+        let url = self.discover_jwks_url().await?;
+        let jwks: Jwks = self.fetch_json(&url, "JWKS").await?;
+
+        let mut keys = HashMap::new();
+        for value in jwks.keys {
+            let jwk: Jwk = match serde_json::from_value(value) {
+                Ok(jwk) => jwk,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Skipping a JWKS entry that is not a key");
+                    continue;
+                }
+            };
+            if !jwk.is_signing_key() {
+                continue;
+            }
+            match (jwk.decoding_key(), jwk.key_id) {
+                (Ok(key), Some(id)) => {
+                    keys.insert(id, key);
+                }
+                (Ok(_), None) => {
+                    tracing::debug!("Skipping a JWKS key with no kid: no token can name it");
+                }
+                (Err(e), _) => tracing::warn!(error = %e, "Skipping an unusable JWKS key"),
             }
         }
 
-        // Cache miss or expired - fetch new JWKS
-        let jwks = self.fetch_jwks().await?;
-
-        // SECURITY: Clear stale decoding keys when JWKS is refreshed.
-        // This ensures revoked/rotated signing keys are not honored after
-        // the JWKS cache TTL expires. Without this, a compromised key that
-        // has been removed from the provider's JWKS would still be accepted.
-        self.decoding_keys.clear();
-        tracing::debug!(
-            jwks_keys = jwks.keys.len(),
-            "Refreshed JWKS and purged cached decoding keys"
-        );
-
-        // Update cache
-        {
-            let mut cache = self.jwks_cache.write();
-            *cache = Some(CachedJwks {
-                jwks: jwks.clone(),
-                expires_at: SystemTime::now() + self.config.jwks_cache_ttl,
-            });
-        }
-
-        Ok(jwks)
+        let found = keys.get(kid).cloned();
+        *self.keys.write() = Some(CachedKeys {
+            keys,
+            expires_at: Instant::now() + self.config.jwks_cache_ttl,
+        });
+        Ok(found)
     }
 
-    /// Get or create decoding key for a specific key ID.
+    /// The key `kid` names.
     ///
     /// # An unknown key id forces a refetch
     ///
-    /// A provider that rotates its signing key publishes the new one under a new
-    /// `kid` and starts signing with it immediately. Serving the answer from a
-    /// cache keyed on a TTL means every token signed with the new key is rejected
-    /// until that TTL expires — an hour of `401`s by default, for a rotation that
-    /// is routine and gives no notice. The documentation called this "background
-    /// key rotation"; nothing rotated anything.
+    /// A provider that rotates its signing key starts signing with the new one
+    /// immediately, so waiting for the cache to expire would reject every new
+    /// token until then. An unknown `kid` therefore refetches at once, bounded by
+    /// [`Self::MIN_JWKS_REFETCH_INTERVAL`] so that invented key ids cannot turn
+    /// into a flood of requests at the identity provider.
     ///
-    /// So an unknown `kid` refetches once, immediately. The refetch is bounded by
-    /// [`Self::MIN_JWKS_REFETCH_INTERVAL`] so that a flood of tokens bearing
-    /// invented key ids cannot turn into a flood of requests at the identity
-    /// provider — the rejection is cheap, and making it expensive would hand an
-    /// unauthenticated caller an amplifier.
+    /// # Errors
+    ///
+    /// [`AuthError::External`] when the provider cannot be asked;
+    /// [`AuthError::InvalidToken`] when it publishes no such key.
     async fn get_decoding_key(&self, kid: &str) -> Result<DecodingKey, AuthError> {
-        // Check cache first
-        if let Some(key) = self.decoding_keys.get(kid) {
-            return Ok(key.clone());
-        }
-
-        // Fetch JWKS to find the key
-        let jwks = match self.get_jwks(false).await {
-            Ok(jwks) if jwks.keys.iter().any(|k| k.key_id == kid) => jwks,
-            // Either the cached set predates a rotation, or this id was never
-            // real. One refetch distinguishes them, at most once per interval.
-            Ok(stale) => {
-                if self.may_refetch_jwks() {
-                    self.get_jwks(true).await?
-                } else {
-                    stale
-                }
-            }
-            Err(e) => return Err(e),
+        let cached = match self.keys.read().as_ref() {
+            Some(set) if Instant::now() < set.expires_at => Some(set.keys.get(kid).cloned()),
+            _ => None,
         };
-
-        let jwk = jwks
-            .keys
-            .iter()
-            .find(|k| k.key_id == kid && k.is_signing_key())
-            .ok_or_else(|| AuthError::InvalidToken("Key ID not found in JWKS".to_string()))?;
-
-        let decoding_key = jwk.decoding_key()?;
-
-        // Cache the decoding key
-        self.decoding_keys
-            .insert(kid.to_string(), decoding_key.clone());
-
-        Ok(decoding_key)
+        let found = match cached {
+            Some(Some(key)) => Some(key),
+            Some(None) if !self.may_refetch_jwks() => None,
+            // Expired, never fetched, or a `kid` the cached set predates.
+            _ => self.refresh_keys(kid).await?,
+        };
+        found.ok_or_else(|| AuthError::InvalidToken("Key ID not found in JWKS".to_string()))
     }
 
     /// Maximum allowed JWT token size in bytes (16 KB).
@@ -657,8 +629,8 @@ impl JwtAuthenticator {
         // token nominate how it will be verified. It is checked against the
         // configured list here so an unexpected algorithm is refused with a
         // message naming it, and the validation below is built from the
-        // *configuration* regardless, so even if this check were removed the
-        // token could still only be verified as something the operator allowed.
+        // *configuration*, so even if this check were removed the token could
+        // still only be verified as something the operator allowed.
         if !self.config.allowed_algorithms.contains(&header.alg) {
             return Err(AuthError::InvalidToken(format!(
                 "Token is signed with {:?}, which this catalog does not accept. Allowed: {:?}.",
@@ -682,8 +654,18 @@ impl JwtAuthenticator {
         // `validate_nbf` is off by default, so a token issued for later use is
         // accepted before it is valid. Turning it on costs nothing and closes
         // the gap between `nbf` and `exp`.
+        //
+        // `algorithms` holds only the header's family: `jsonwebtoken` refuses a
+        // list containing any algorithm the key does not fit. The key's own type
+        // is still checked against it.
         let mut validation = Validation {
-            algorithms: self.config.allowed_algorithms.clone(),
+            algorithms: self
+                .config
+                .allowed_algorithms
+                .iter()
+                .copied()
+                .filter(|allowed| allowed.family() == header.alg.family())
+                .collect(),
             ..Validation::default()
         };
         validation.set_issuer(&[&self.config.issuer]);
@@ -1218,5 +1200,180 @@ mod tests {
         let auth = JwtAuthenticator::new(config()).unwrap();
         assert!(auth.may_refetch_jwks(), "the first is allowed");
         assert!(!auth.may_refetch_jwks(), "the second is rate limited");
+    }
+
+    // ── Signed tokens, verified against a JWKS served over HTTP ───────────
+
+    // One token per key family, signed once by throwaway keys that were not
+    // kept: `sub` user123, the issuer and audience of `config()`, expiring in
+    // the year 2100.
+    const RSA_N: &str = "pa6X0m0d_wxYQjIML3eipos0U3m_eZ09r85jiftXBk9rf68Cfjb6WShRi20cDQCm2YaD2eCx8qndRBbSP4Eb\
+         n_9Pevk6yAIIjOur6-pGuPJNfsBauwlUFpTDhEeO5OpKIM9ShaAxfuD0qesrnzcuNY3j2RdEjndSzjn-hx49\
+         uUNQmfgNuv64AB_5poiVlb8GAbg4G-X89v7LAwZ-o6S_FOs-iHuztdZoc3HkruUR3yfs34N0SJu9Wixl33zR\
+         mHqW1Kcx8FNreOXgmsQ9vdw1ki60kuSez65uLRWEkHL0-SiZr9zaG2nUcwezgx4IfOasLSwSMzgcSiC-KnB-\
+         qg3kow";
+    const EC_X: &str = "YB9rfChUahbZtUAHPeg0AGgDBm3tSfrV2mSC-muG_z8";
+    const EC_Y: &str = "Z7QAiW0W_0ck18HtKJG39yyS56U934pBayxemD-Eqwk";
+    const ED_X: &str = "uxhA-xa-Inm--hzjoJVq5CPx3tZsWpZMlS68ECcFz6U";
+    const RS256: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYSJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSI\
+         sImF1ZCI6InJ1c3RiZXJnLWFwaSIsInN1YiI6InVzZXIxMjMiLCJleHAiOjQxMDI0NDQ4MDB9.RRxCc9AspX\
+         SZFyDXvLsfs3mxvt-LhsXMDdC3GxdJ4aaeyqDxVvQ1KFQWfYR3Er7B_BCcdsPLxQvtxPSQ-dnLcy5EIskfg2\
+         oDjNoAGByCGAdXSxN7pJH-3VXIvP0fbv0m_jGmY7bq22ZxiesIa1owGmt5VFAAtF0Y5bH0tWTnQocvtphSu6\
+         6RSU3ywxJZ8b1BEmXlkmYtRk4-8X3C57c6jFQDFmSh8EG7UjN1WUqovtYdWjuMP7-COC1Cl8b9DalEw_CTul\
+         3CLNLRICL7LVLjP0ZhkD6gg1u2kgTC_KSTh3Hr9vWMCinKqehxKpxtqpsOzpjD9IyHkjcBd6PbVwAtcg";
+    const ES256: &str = "eyJhbGciOiJFUzI1NiIsImtpZCI6ImVjIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIs\
+         ImF1ZCI6InJ1c3RiZXJnLWFwaSIsInN1YiI6InVzZXIxMjMiLCJleHAiOjQxMDI0NDQ4MDB9.bqwPqwpLtAy\
+         q2gQumEn_-gx3n7bAiknBOLaCsd6wra_-IdeNbpQax_ULA8rhRU8ToLfD69xjDfM97M0oq44ShA";
+    const EDDSA: &str = "eyJhbGciOiJFZERTQSIsImtpZCI6ImVkIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIs\
+         ImF1ZCI6InJ1c3RiZXJnLWFwaSIsInN1YiI6InVzZXIxMjMiLCJleHAiOjQxMDI0NDQ4MDB9.4yQtni33O6p\
+         jJ2ow0cxG4WDKizAAOklK5oUZuwthzZOZkYR_PAOWXbOPu6un38gzxAl8RUHtlERsw4hneJSMCA";
+
+    fn rsa_key() -> serde_json::Value {
+        serde_json::json!({ "kid": "rsa", "kty": "RSA", "use": "sig", "n": RSA_N, "e": "AQAB" })
+    }
+
+    fn ec_key() -> serde_json::Value {
+        serde_json::json!({ "kid": "ec", "kty": "EC", "crv": "P-256", "x": EC_X, "y": EC_Y })
+    }
+
+    fn ed_key() -> serde_json::Value {
+        serde_json::json!({ "kid": "ed", "kty": "OKP", "crv": "Ed25519", "x": ED_X })
+    }
+
+    /// An identity provider's JWKS endpoint, whose keys a test can change.
+    struct Provider {
+        url: String,
+        keys: std::sync::Arc<RwLock<Vec<serde_json::Value>>>,
+    }
+
+    async fn provider(keys: Vec<serde_json::Value>) -> Provider {
+        let keys = std::sync::Arc::new(RwLock::new(keys));
+        let served = keys.clone();
+        let router = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let body = serde_json::json!({ "keys": *served.read() });
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Provider { url, keys }
+    }
+
+    fn trusting(provider: &Provider, jwks_cache_ttl: Duration) -> JwtAuthenticator {
+        JwtAuthenticator::new(JwtConfig {
+            jwks_url: Some(provider.url.clone()),
+            jwks_cache_ttl,
+            ..config()
+        })
+        .unwrap()
+    }
+
+    async fn present(auth: &JwtAuthenticator, token: &str) -> Result<Principal, AuthError> {
+        auth.authenticate(&headers_with(&format!("Bearer {token}")))
+            .await
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    async fn is_accepted_by_default(token: &str) {
+        let provider = provider(vec![rsa_key(), ec_key(), ed_key()]).await;
+        let principal = present(&trusting(&provider, HOUR), token)
+            .await
+            .expect("a genuine token is accepted with the default algorithms");
+        assert_eq!(principal.id(), "user123");
+    }
+
+    #[tokio::test]
+    async fn an_rsa_signed_token_is_accepted_by_default() {
+        is_accepted_by_default(RS256).await;
+    }
+
+    #[tokio::test]
+    async fn an_ec_signed_token_is_accepted_by_default() {
+        is_accepted_by_default(ES256).await;
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_signed_token_is_accepted_by_default() {
+        is_accepted_by_default(EDDSA).await;
+    }
+
+    #[tokio::test]
+    async fn a_token_with_an_altered_signature_is_rejected() {
+        let provider = provider(vec![rsa_key(), ec_key(), ed_key()]).await;
+        let auth = trusting(&provider, HOUR);
+        let (signed, _) = ES256.rsplit_once('.').unwrap();
+        let (_, other) = EDDSA.rsplit_once('.').unwrap();
+        let error = present(&auth, &format!("{signed}.{other}"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AuthError::InvalidToken(_)), "{error}");
+    }
+
+    /// The header names the algorithm and the `kid` names the key; a pair of
+    /// different families is refused, not tried.
+    #[tokio::test]
+    async fn an_algorithm_that_does_not_fit_the_key_is_rejected() {
+        let mut key = rsa_key();
+        key["kid"] = "ec".into();
+        let provider = provider(vec![key]).await;
+        let error = present(&trusting(&provider, HOUR), ES256)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AuthError::InvalidToken(_)), "{error}");
+    }
+
+    /// Only the algorithms the operator allowed, however well it is signed.
+    #[tokio::test]
+    async fn a_genuine_token_in_a_disallowed_algorithm_is_rejected() {
+        let provider = provider(vec![rsa_key(), ec_key()]).await;
+        let auth = JwtAuthenticator::new(JwtConfig {
+            jwks_url: Some(provider.url.clone()),
+            allowed_algorithms: vec![Algorithm::ES256],
+            ..config()
+        })
+        .unwrap();
+        assert!(present(&auth, ES256).await.is_ok());
+        assert!(matches!(
+            present(&auth, RS256).await.unwrap_err(),
+            AuthError::InvalidToken(_)
+        ));
+    }
+
+    /// A provider withdraws a key because it leaked. It stops working within
+    /// one cache lifetime even though no unknown `kid` ever forced a refetch.
+    #[tokio::test]
+    async fn a_withdrawn_key_stops_working_when_the_cache_expires() {
+        let provider = provider(vec![rsa_key(), ec_key()]).await;
+        let auth = trusting(&provider, Duration::from_millis(200));
+        assert!(present(&auth, RS256).await.is_ok());
+
+        provider.keys.write().retain(|key| key["kid"] != "rsa");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert!(
+            present(&auth, RS256).await.is_err(),
+            "the withdrawn key must not outlive the cache"
+        );
+        assert!(present(&auth, ES256).await.is_ok(), "the other key stays");
+    }
+
+    /// RFC 7517 makes `kid` optional and tells a reader to skip keys it cannot
+    /// use, so neither may take the usable keys down with it.
+    #[tokio::test]
+    async fn an_unusable_key_does_not_fail_the_whole_set() {
+        let mut nameless = rsa_key();
+        nameless.as_object_mut().unwrap().remove("kid");
+        let provider = provider(vec![
+            nameless,
+            serde_json::json!({ "kid": "future", "kty": "AKP", "pub": "aaaa" }),
+            serde_json::json!({ "kid": "untyped" }),
+            ec_key(),
+        ])
+        .await;
+        assert!(present(&trusting(&provider, HOUR), ES256).await.is_ok());
     }
 }

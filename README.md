@@ -14,9 +14,9 @@ rule that decided it. Cedar policy on every request; one Rust binary.
 [API reference](https://hupe1980.github.io/rustberg/docs/api/) ·
 [Security](https://hupe1980.github.io/rustberg/docs/security/)
 
-<img src="https://img.shields.io/badge/tests-1254%20%2B%20105%20console%20%2B%2073%20client-brightgreen" alt="1254 Rust tests, 105 console tests, 73 client conformance tests">
+<img src="https://img.shields.io/badge/tests-1330%20%2B%20110%20console%20%2B%2073%20client-brightgreen" alt="1330 Rust tests, 110 console tests, 73 client conformance tests">
 <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden">
-<img src="https://img.shields.io/badge/binary-~24%20MB-blue" alt="~24 MB binary">
+<img src="https://img.shields.io/badge/binary-~25%20MB-blue" alt="~25 MB binary">
 <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="Apache-2.0 OR MIT">
 
 </div>
@@ -54,7 +54,7 @@ A complete Iceberg REST catalog, not a proxy in front of one: `redb` for the
 embedded case and Postgres for the clustered one, both doing the compare-and-swap
 commit themselves and both held to a single conformance suite.
 
-What it is *first* is the policy. Engines connect to one endpoint with one
+Engines connect to one endpoint with one
 identity; Rustberg authenticates the caller, authorizes every operation against
 [Cedar](https://www.cedarpolicy.com/) policy, hands out storage access scoped to
 what that policy allows, and records the decision. Catalogs somebody else runs
@@ -78,10 +78,6 @@ can be mounted behind the same endpoint and the same policy — read-only.
      registry                (Polaris · Lakekeeper
      redb · Postgres          · Unity · Nessie)
 ```
-
-Storing table pointers is solved. Governing who may read, who may write and who
-gets handed storage access is not, and every other subsystem here exists to make
-that decision correct, fast and auditable.
 
 ## 🚀 Quick start
 
@@ -163,8 +159,9 @@ cargo build --release --all-features
 - **Storage access only narrows.** Vended credentials scoped to one table (STS,
   GCS access boundaries, Azure user-delegation SAS), or remote signing, where the
   engine holds no credential at all.
-- **Locations follow names.** A table's files stay under
-  `<warehouse>/<namespace>/<name>`, so the storage boundary is the policy boundary.
+- **No two tables share storage.** A new table's files go under
+  `<warehouse>/<namespace>/<name>`, and a location that touches another table's
+  or view's is refused, so the storage boundary is the policy boundary.
 - **Identity from your provider.** OIDC with discovered keys (RS256, ES256,
   EdDSA); API keys are configuration, named in policy as `ApiKey::"<name>"`.
 - **An audit trail that names the rule.** Every decision records the policy,
@@ -174,7 +171,10 @@ cargo build --release --all-features
   daemon to react to.
 - **A console that shows what you may see**, built in at `/ui`.
 - **Federation, a binary or a crate.** Mount other catalogs under one endpoint,
-  or embed the same operations in-process behind the same guard.
+  or embed the same operations in-process behind the same guard, with a shutdown
+  that frees the catalog file.
+- **A retry is safe.** A change finishes although its client hangs up, and a
+  repeated `Idempotency-Key` runs once, whichever replica gets it.
 
 ```cedar
 // Analysts read anything under one namespace subtree, and nothing else.
@@ -255,15 +255,15 @@ Each is declined with a status code, never a silent partial success.
 
 ## ⚡ Measured
 
-Release build, `--all-features`, asserted on every pull request with ceilings
-that fail the build.
+Release build, `--all-features`, on a busy laptop. CI holds every pull request
+to a ceiling for each.
 
 | | Target | Measured (p99) |
 |---|---|---|
-| Authorization overhead | < 1 ms for point operations | **33 µs** |
-| `loadTable` | < 5 ms native | **420 µs** |
-| Cold start to serving | < 100 ms | **37 ms** |
-| Idle footprint | < 50 MB RSS | **15 MB** |
+| Authorization overhead | < 1 ms for point operations | **55 µs** |
+| `loadTable` | < 5 ms native | **195 µs** |
+| Cold start to serving | < 100 ms | **89 ms** |
+| Idle footprint | < 50 MB RSS | **14–17 MB** |
 
 → [Performance](https://hupe1980.github.io/rustberg/docs/benchmarks/)
 

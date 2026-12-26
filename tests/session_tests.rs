@@ -15,9 +15,10 @@ use std::collections::HashMap;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use iceberg::{NamespaceIdent, TableIdent};
+use iceberg::{NamespaceIdent, TableCreation, TableIdent};
 use rustberg::App;
 use rustberg::auth::{ApiKey, ApiKeyBuilder, Principal};
+use rustberg::catalog::TableCommit;
 use rustberg::catalog::session::page;
 use rustberg::error::AppError;
 use serde_json::json;
@@ -45,6 +46,8 @@ permit(
   action == Rustberg::Action::"List",
   resource == Rustberg::Tenant::"acme"
 );
+
+permit(principal in Rustberg::Group::"loaders", action, resource in Rustberg::Namespace::"acme\u{1F}open");
 "#;
 
 fn key(name: &str, roles: &[&str]) -> (ApiKey, String) {
@@ -75,12 +78,12 @@ async fn seeded() -> (App, String, String) {
     let (admin_key, admin_secret) = key("admin", &["admin"]);
     let (analyst_key, analyst_secret) = key("analyst", &["analysts"]);
 
-    let (app, _keys) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id(TENANT)
         .with_policies(POLICIES)
         .with_api_keys(vec![admin_key, analyst_key])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 
@@ -252,7 +255,7 @@ async fn a_forbidden_write_is_refused_visibly_on_both_paths() {
     let err = session
         .create_table(
             &ns(&["open"]),
-            iceberg::TableCreation::builder()
+            TableCreation::builder()
                 .name("denied".to_string())
                 .schema(
                     iceberg::spec::Schema::builder()
@@ -290,7 +293,7 @@ async fn a_host_drives_the_whole_lifecycle_in_process() {
         .expect("create namespace");
     assert!(session.namespace_exists(&ns(&["lab"])).await.unwrap());
 
-    let creation = iceberg::TableCreation::builder()
+    let creation = TableCreation::builder()
         .name("events".to_string())
         .schema(
             iceberg::spec::Schema::builder()
@@ -467,7 +470,7 @@ async fn a_location_outside_the_warehouse_is_refused_in_process() {
     let (app, _admin, _analyst) = seeded().await;
     let session = app.as_principal(principal("admin", &["admin"]));
 
-    let creation = iceberg::TableCreation::builder()
+    let creation = TableCreation::builder()
         .name("escapee".to_string())
         .schema(
             iceberg::spec::Schema::builder()
@@ -530,12 +533,12 @@ permit(
 "#;
     let policies = format!("{POLICIES}{RESTRICTED}");
 
-    let (app, _keys) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://test")
         .with_default_tenant_id(TENANT)
         .with_policies(&policies)
         .with_api_keys(vec![admin_key])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 
@@ -553,7 +556,7 @@ permit(
     admin
         .create_table(
             &ns(&["data"]),
-            iceberg::TableCreation::builder()
+            TableCreation::builder()
                 .name("people".to_string())
                 .schema(
                     iceberg::spec::Schema::builder()
@@ -619,6 +622,7 @@ async fn the_documented_library_api_still_compiles() {
         .with_catalog_url("memory://")
         .with_warehouse_location("memory://wh")
         .with_default_tenant_id(TENANT)
+        .with_open_access()
         .build()
         .await
         .expect("build");
@@ -658,6 +662,57 @@ async fn the_documented_library_api_still_compiles() {
             .metadata;
         let _ = session.commit_view(&summary, &location, edited).await;
     }
+
+    // Tables: staged together, created together, one adopted elsewhere.
+    session
+        .create_namespace(&namespace, HashMap::new())
+        .await
+        .expect_err("its parent does not exist");
+    let web = ns(&["web"]);
+    session
+        .create_namespace(&web, HashMap::new())
+        .await
+        .unwrap();
+    let creation = TableCreation::builder()
+        .name("orders".to_string())
+        .schema(iceberg::spec::Schema::builder().build().unwrap())
+        .build();
+    let orders = session.stage_table(&web, creation).await.unwrap();
+    session
+        .commit_transaction(vec![TableCommit::create(
+            orders.identifier().clone(),
+            Vec::new(),
+        )])
+        .await
+        .unwrap();
+    let forgotten = session.unregister_table(orders.identifier()).await.unwrap();
+    session
+        .register_table(orders.identifier(), forgotten.metadata_location().unwrap())
+        .await
+        .unwrap();
+    app.shutdown().await;
+}
+
+/// The library page's test recipe: a reader's key is refused a write.
+#[tokio::test]
+async fn an_app_with_only_a_key_configured_enforces_the_shipped_policies() {
+    let (reader, secret) = key("analyst", &["reader"]);
+    let app = App::builder()
+        .with_catalog_url("memory://")
+        .with_warehouse_location("memory://warehouse")
+        .with_default_tenant_id(TENANT)
+        .with_api_keys([reader])
+        .build()
+        .await
+        .expect("build");
+    let request = Request::post("/v1/namespaces")
+        .header("X-API-Key", &secret)
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{"namespace":["analytics"]}"#))
+        .unwrap();
+    let response = app.clone().into_router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    app.shutdown().await;
 }
 
 /// A session is safe to hold across tasks, which a host will do.
@@ -713,4 +768,143 @@ async fn a_protected_namespace_is_refused_on_both_paths() {
         err.to_string().contains("rustberg.protected"),
         "and name the property to clear: {err}"
     );
+}
+
+/// A host creates several tables in one step, each written before it exists:
+/// what an engine does over HTTP with `stage-create` and a transaction.
+#[tokio::test]
+async fn a_host_creates_staged_tables_in_one_transaction() {
+    let (app, _admin, _analyst) = seeded().await;
+    let session = app.as_principal(principal("admin", &["admin"]));
+
+    let mut commits = Vec::new();
+    for name in ["orders", "lines"] {
+        let creation = TableCreation::builder()
+            .name(name.to_string())
+            .schema(iceberg::spec::Schema::builder().build().unwrap())
+            .build();
+        session
+            .stage_table(&ns(&["open"]), creation)
+            .await
+            .expect("stage");
+        let ident = table(&["open"], name);
+        assert!(!session.table_exists(&ident).await.unwrap());
+        commits.push(TableCommit::create(ident, Vec::new()));
+    }
+
+    // Reading is not creating, whichever way the table is made.
+    let analyst = app.as_principal(principal("analyst", &["analysts"]));
+    let refused = analyst.commit_transaction(commits.clone()).await;
+    assert!(
+        matches!(refused, Err(AppError::Forbidden(_))),
+        "{refused:?}"
+    );
+
+    let created = session.commit_transaction(commits).await.expect("commit");
+    assert_eq!(created.len(), 2);
+    assert!(
+        session
+            .table_exists(&table(&["open"], "lines"))
+            .await
+            .unwrap()
+    );
+}
+
+/// A nested namespace belongs to whoever owns its parent, on both paths. The
+/// in-process one decided against the caller's own tenant, which let a caller
+/// plant a namespace inside another tenant's.
+#[tokio::test]
+async fn a_nested_namespace_is_decided_by_its_parents_owner() {
+    let (app, _admin, _analyst) = seeded().await;
+    let outsider = app.as_principal(
+        Principal::embedded("outsider", "other")
+            .with_roles(["admin"])
+            .build(),
+    );
+    let refused = outsider
+        .create_namespace(&ns(&["open", "planted"]), HashMap::new())
+        .await;
+    assert!(
+        matches!(refused, Err(AppError::NoSuchNamespace(_))),
+        "{refused:?}"
+    );
+}
+
+/// One table the caller may not change refuses the whole transaction, and the
+/// table it may change is left as it was. On both paths.
+#[tokio::test]
+async fn a_transaction_with_one_forbidden_table_changes_nothing() {
+    let (app, admin, analyst) = seeded().await;
+    let owner = app.as_principal(principal("admin", &["admin"]));
+    let mine = table(&["open"], "mine");
+    let theirs = table(&["secret"], "theirs");
+    for ident in [&mine, &theirs] {
+        let creation = TableCreation::builder()
+            .name(ident.name().to_string())
+            .schema(iceberg::spec::Schema::builder().build().unwrap())
+            .build();
+        owner
+            .create_table(ident.namespace(), creation)
+            .await
+            .unwrap();
+    }
+    let location = async |ident: &TableIdent| {
+        let table = owner.load_table(ident).await.unwrap();
+        table.metadata_location().unwrap().to_string()
+    };
+    let before = (location(&mine).await, location(&theirs).await);
+
+    let set = || {
+        vec![iceberg::TableUpdate::SetProperties {
+            updates: HashMap::from([("k".to_string(), "v".to_string())]),
+        }]
+    };
+    let commits = [&mine, &theirs].map(|ident| TableCommit {
+        table: ident.clone(),
+        requirements: Vec::new(),
+        updates: set(),
+    });
+    let loader = app.as_principal(principal("loader", &["loaders"]));
+    loader
+        .commit_table(&mine, Vec::new(), set())
+        .await
+        .expect("the loader may change its own table");
+    let before = (location(&mine).await, before.1);
+    let refused = loader.commit_transaction(commits.to_vec()).await;
+    assert!(
+        matches!(refused, Err(AppError::NoSuchTable(_))),
+        "{refused:?}"
+    );
+
+    // Over HTTP the same, with a principal that may see neither.
+    let changes: Vec<_> = [("open", "mine"), ("secret", "theirs")]
+        .map(|(namespace, name)| {
+            json!({
+                "identifier": { "namespace": [namespace], "name": name },
+                "requirements": [],
+                "updates": [{ "action": "set-properties", "updates": { "k": "w" } }]
+            })
+        })
+        .into();
+    let body = json!({ "table-changes": changes });
+    let (status, text) = http(
+        &app,
+        Method::POST,
+        "/v1/transactions/commit",
+        &analyst,
+        Some(body.clone()),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}: {text}");
+    assert_eq!((location(&mine).await, location(&theirs).await), before);
+
+    let (status, text) = http(
+        &app,
+        Method::POST,
+        "/v1/transactions/commit",
+        &admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
 }

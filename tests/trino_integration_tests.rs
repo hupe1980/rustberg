@@ -1,492 +1,302 @@
-//! Integration tests for Trino compatibility using testcontainers.
+//! Trino against this catalog: a real Trino writing to a real S3, and the REST
+//! calls Trino makes, asserted without it.
 //!
-//! These tests verify that Rustberg works correctly as an Iceberg REST catalog
-//! with Trino as the query engine.
-//!
-//! Requirements:
-//! - Docker must be running
-//! - Tests that start a Trino container are `#[ignore]`d; run them with
-//!   `cargo test --test trino_integration_tests -- --ignored`
-//! - The rest exercise the REST surface directly and need no container
+//! The first needs Docker and is `#[ignore]`d so `cargo test` does not; CI and
+//! `just test-trino` run it with `--include-ignored`.
 
-use std::net::TcpListener;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use reqwest::Client;
 use rustberg::server::ServerConfig;
 use rustberg::{App, start_server};
-use testcontainers::core::{ContainerPort, WaitFor};
+use serde_json::{Value, json};
+use testcontainers::core::wait::ExitWaitStrategy;
+use testcontainers::core::{ContainerPort, Host, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
 use tokio::time::sleep;
 
-/// Custom Trino container configuration
-fn trino_image() -> GenericImage {
-    GenericImage::new("trinodb/trino", "latest")
-        .with_exposed_port(ContainerPort::Tcp(8080))
-        // Use healthcheck wait - Trino image has a built-in healthcheck
-        .with_wait_for(WaitFor::healthcheck())
-}
+/// How a container names the machine these tests run on.
+const HOST: &str = "host.docker.internal";
+const S3_KEY: &str = "rustberg-trino";
+const S3_SECRET: &str = "rustberg-trino-secret";
 
-/// Rustberg test server configuration
-struct RustbergTestServer {
+struct Rustberg {
     port: u16,
-    _handle: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<()>,
 }
 
-impl RustbergTestServer {
-    async fn start() -> Self {
-        // Find an available port
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+impl Drop for Rustberg {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Rustberg {
+    /// Without authentication: these tests are about the protocol.
+    async fn start(warehouse: &str) -> Self {
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        // Build the app without authentication for test simplicity
-        let app = App::builder()
-            .with_warehouse_location("/tmp/rustberg-trino-test")
-            .with_default_tenant_id("trino-test")
+        let router = App::builder()
+            .with_catalog_url("memory://")
+            .with_warehouse_location(warehouse)
+            .with_open_access()
             .build()
             .await
-            .expect("build app");
-
-        let router = app.into_router();
-
-        // Configure server (no TLS for testing)
-        let server_config = ServerConfig {
-            host: "127.0.0.1".to_string(),
+            .expect("build app")
+            .into_router();
+        let config = ServerConfig {
+            // Every interface: a container cannot reach the host's loopback.
+            host: "0.0.0.0".to_string(),
             port,
             tls: None,
-            shutdown_delay: std::time::Duration::ZERO,
+            shutdown_delay: Duration::ZERO,
         };
-
-        let handle = tokio::spawn(async move {
-            let _ = start_server(router, server_config).await;
+        let server = tokio::spawn(async move {
+            start_server(router, config).await.expect("serve");
         });
 
-        // Wait for server to be ready
-        let client = Client::new();
-        for _ in 0..50 {
-            if client
-                .get(format!("http://127.0.0.1:{}/health", port))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
+        let this = Self { port, server };
+        for _ in 0..100 {
+            if Client::new().get(this.url("/health")).send().await.is_ok() {
+                return this;
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(50)).await;
         }
-
-        Self {
-            port,
-            _handle: handle,
-        }
+        panic!("Rustberg did not start");
     }
 
-    fn catalog_url(&self) -> String {
-        format!("http://host.docker.internal:{}", self.port)
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
     }
 
-    fn local_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+    /// Sends one request and returns its body, which must be a success.
+    async fn call(&self, request: reqwest::RequestBuilder) -> Value {
+        let response = request.send().await.expect("request");
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+        serde_json::from_str(&body).expect("JSON")
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        self.call(Client::new().get(self.url(path))).await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        self.call(Client::new().post(self.url(path)).json(&body))
+            .await
     }
 }
 
-/// Helper to execute Trino queries
-async fn trino_query(trino_url: &str, query: &str) -> Result<serde_json::Value, String> {
+/// Runs a statement to its end and returns its rows.
+async fn trino(url: &str, sql: &str) -> Result<Vec<Value>, String> {
     let client = Client::new();
-
-    // Submit query
-    let response = client
-        .post(format!("{}/v1/statement", trino_url))
+    let mut page: Value = client
+        .post(format!("{url}/v1/statement"))
         .header("X-Trino-User", "test")
-        .header("X-Trino-Catalog", "iceberg")
-        .header("X-Trino-Schema", "default")
-        .body(query.to_string())
+        .body(sql.to_string())
         .send()
         .await
-        .map_err(|e| format!("Failed to submit query: {}", e))?;
-
-    let mut result: serde_json::Value = response
+        .map_err(|e| e.to_string())?
         .json()
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| e.to_string())?;
 
-    // Poll for results (Trino uses async query execution)
-    while let Some(next_uri) = result.get("nextUri").and_then(|v| v.as_str()) {
-        sleep(Duration::from_millis(100)).await;
-
-        result = client
-            .get(next_uri)
+    let mut rows = Vec::new();
+    loop {
+        if let Some(error) = page.get("error") {
+            return Err(error["message"].to_string());
+        }
+        if let Some(data) = page["data"].as_array() {
+            rows.extend(data.iter().cloned());
+        }
+        let Some(next) = page["nextUri"].as_str().map(str::to_string) else {
+            return Ok(rows);
+        };
+        sleep(Duration::from_millis(50)).await;
+        page = client
+            .get(next)
             .header("X-Trino-User", "test")
             .send()
             .await
-            .map_err(|e| format!("Failed to poll results: {}", e))?
+            .map_err(|e| e.to_string())?
             .json()
             .await
-            .map_err(|e| format!("Failed to parse poll response: {}", e))?;
+            .map_err(|e| e.to_string())?;
     }
-
-    // Check for errors
-    if let Some(error) = result.get("error") {
-        return Err(format!("Query error: {}", error));
-    }
-
-    Ok(result)
 }
 
-/// Test that Trino can connect to Rustberg and list catalogs
-/// Requires Docker: starts a real Trino container.
-///
-/// Ignored by default so `cargo test` works without a container runtime.
-/// Run with `cargo test --test trino_integration_tests -- --ignored`.
+/// Trino creates a schema and a table through the catalog, writes to it twice
+/// and reads it back; the catalog then holds the table Trino described.
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn trino_can_connect_to_rustberg() {
-    // Start Rustberg
-    let rustberg = RustbergTestServer::start().await;
-
-    // Create namespace via REST API first
-    let client = Client::new();
-    let create_ns_response = client
-        .post(format!("{}/v1/namespaces", rustberg.local_url()))
-        .json(&serde_json::json!({
-            "namespace": ["test_db"],
-            "properties": {}
-        }))
-        .send()
+async fn trino_creates_writes_and_reads_a_table() {
+    let s3 = GenericImage::new("rustfs/rustfs", "1.0.6")
+        .with_exposed_port(ContainerPort::Tcp(9000))
+        .with_env_var("RUSTFS_ACCESS_KEY", S3_KEY)
+        .with_env_var("RUSTFS_SECRET_KEY", S3_SECRET)
+        .with_cmd(["/data"])
+        .start()
         .await
-        .expect("Failed to create namespace");
+        .expect("start the S3");
+    let s3_port = s3.get_host_port_ipv4(9000).await.unwrap();
 
-    assert!(
-        create_ns_response.status().is_success(),
-        "Failed to create namespace: {}",
-        create_ns_response.text().await.unwrap()
-    );
-
-    // Verify namespace exists
-    let list_response = client
-        .get(format!("{}/v1/namespaces", rustberg.local_url()))
-        .send()
+    // Waits for the exit, and retries inside: the S3 takes a moment to listen.
+    let bucket = GenericImage::new("amazon/aws-cli", "2.27.0")
+        .with_entrypoint("sh")
+        .with_wait_for(WaitFor::Exit(ExitWaitStrategy::new().with_exit_code(0)))
+        .with_host(HOST, Host::HostGateway)
+        .with_env_var("AWS_ACCESS_KEY_ID", S3_KEY)
+        .with_env_var("AWS_SECRET_ACCESS_KEY", S3_SECRET)
+        .with_env_var("AWS_REGION", "us-east-1")
+        .with_cmd([
+            "-c".to_string(),
+            format!(
+                "for i in $(seq 30); do aws --endpoint-url http://{HOST}:{s3_port} \
+                 s3 mb s3://warehouse && exit 0; sleep 1; done; exit 1"
+            ),
+        ])
+        .start()
         .await
-        .expect("Failed to list namespaces");
+        .expect("create the bucket");
+    drop(bucket);
 
-    assert!(list_response.status().is_success());
-    let namespaces: serde_json::Value = list_response.json().await.unwrap();
-    println!("Namespaces: {:?}", namespaces);
+    // Process-wide and set once, which is why one test holds the whole story.
+    assert!(rustberg::catalog::file_io::set_storage_properties(
+        HashMap::from(
+            [
+                ("s3.endpoint", format!("http://127.0.0.1:{s3_port}")),
+                ("s3.path-style-access", "true".to_string()),
+                ("s3.region", "us-east-1".to_string()),
+                ("s3.access-key-id", S3_KEY.to_string()),
+                ("s3.secret-access-key", S3_SECRET.to_string()),
+            ]
+            .map(|(k, v)| (k.to_string(), v))
+        )
+    ));
+    let catalog = Rustberg::start("s3://warehouse/").await;
 
-    // Now start Trino with Iceberg catalog pointing to Rustberg
-    let trino = trino_image()
+    let engine = GenericImage::new("trinodb/trino", "484")
+        .with_exposed_port(ContainerPort::Tcp(8080))
+        .with_wait_for(WaitFor::healthcheck())
+        .with_host(HOST, Host::HostGateway)
         .with_env_var("CATALOG_MANAGEMENT", "dynamic")
+        .with_startup_timeout(Duration::from_secs(180))
         .start()
         .await
-        .expect("Failed to start Trino container");
+        .expect("start Trino");
+    let url = format!(
+        "http://127.0.0.1:{}",
+        engine.get_host_port_ipv4(8080).await.unwrap()
+    );
+    let run = async |sql: &str| {
+        trino(&url, sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}\n{e}"))
+    };
 
-    let trino_port = trino.get_host_port_ipv4(8080).await.unwrap();
-    let trino_url = format!("http://127.0.0.1:{}", trino_port);
-
-    // Wait for Trino to be fully ready
-    sleep(Duration::from_secs(10)).await;
-
-    // Create Iceberg catalog in Trino pointing to Rustberg
-    let catalog_config = format!(
-        r#"
-        CREATE CATALOG iceberg USING iceberg
-        WITH (
+    run(&format!(
+        r#"CREATE CATALOG lake USING iceberg WITH (
             "iceberg.catalog.type" = 'rest',
-            "iceberg.rest-catalog.uri" = '{}',
-            "iceberg.rest-catalog.warehouse" = 'rustberg'
-        )
-        "#,
-        rustberg.catalog_url()
+            "iceberg.rest-catalog.uri" = 'http://{HOST}:{}',
+            "fs.s3.enabled" = 'true',
+            "s3.endpoint" = 'http://{HOST}:{s3_port}',
+            "s3.path-style-access" = 'true',
+            "s3.region" = 'us-east-1',
+            "s3.aws-access-key" = '{S3_KEY}',
+            "s3.aws-secret-key" = '{S3_SECRET}')"#,
+        catalog.port
+    ))
+    .await;
+    run("CREATE SCHEMA lake.analytics").await;
+    run("CREATE TABLE lake.analytics.events (id BIGINT, name VARCHAR)").await;
+    run("INSERT INTO lake.analytics.events VALUES (1, 'view'), (2, 'click')").await;
+    run("INSERT INTO lake.analytics.events VALUES (3, 'buy')").await;
+    assert_eq!(
+        run("SELECT id, name FROM lake.analytics.events ORDER BY id").await,
+        [json!([1, "view"]), json!([2, "click"]), json!([3, "buy"])]
     );
 
-    let result = trino_query(&trino_url, &catalog_config).await;
-    println!("Create catalog result: {:?}", result);
-
-    // Try to show schemas
-    let schemas_result = trino_query(&trino_url, "SHOW SCHEMAS FROM iceberg").await;
-    println!("Schemas result: {:?}", schemas_result);
-
-    // The test passes if we got this far without panicking
-    // Even if Trino can't fully connect, we've verified:
-    // 1. Rustberg starts and serves requests
-    // 2. Namespaces can be created via REST API
-    // 3. Trino container starts successfully
+    let table = catalog.get("/v1/namespaces/analytics/tables/events").await;
+    let fields: Vec<&str> = table["metadata"]["schemas"][0]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["id", "name"]);
 }
 
-/// Test creating and querying a table through Trino
-/// Requires Docker: starts a real Trino container.
-///
-/// Ignored by default so `cargo test` works without a container runtime.
-/// Run with `cargo test --test trino_integration_tests -- --ignored`.
-#[tokio::test]
-#[ignore = "requires Docker"]
-async fn trino_can_create_and_query_table() {
-    // Start Rustberg
-    let rustberg = RustbergTestServer::start().await;
-
-    // Create namespace via REST API
-    let client = Client::new();
-    client
-        .post(format!("{}/v1/namespaces", rustberg.local_url()))
-        .json(&serde_json::json!({
-            "namespace": ["analytics"],
-            "properties": {}
-        }))
-        .send()
-        .await
-        .expect("Failed to create namespace");
-
-    // Start Trino
-    let trino = trino_image()
-        .start()
-        .await
-        .expect("Failed to start Trino container");
-
-    let trino_port = trino.get_host_port_ipv4(8080).await.unwrap();
-    let trino_url = format!("http://127.0.0.1:{}", trino_port);
-
-    // Wait for Trino
-    sleep(Duration::from_secs(15)).await;
-
-    // Create catalog
-    let catalog_sql = format!(
-        r#"
-        CREATE CATALOG iceberg USING iceberg
-        WITH (
-            "iceberg.catalog.type" = 'rest',
-            "iceberg.rest-catalog.uri" = '{}'
-        )
-        "#,
-        rustberg.catalog_url()
-    );
-    let _ = trino_query(&trino_url, &catalog_sql).await;
-
-    // Create schema
-    let _ = trino_query(&trino_url, "CREATE SCHEMA IF NOT EXISTS iceberg.analytics").await;
-
-    // Create table
-    let create_table_result = trino_query(
-        &trino_url,
-        r#"
-        CREATE TABLE iceberg.analytics.events (
-            event_id BIGINT,
-            event_name VARCHAR,
-            event_time TIMESTAMP
-        )
-        "#,
-    )
-    .await;
-
-    println!("Create table result: {:?}", create_table_result);
-
-    // Insert data
-    let insert_result = trino_query(
-        &trino_url,
-        r#"
-        INSERT INTO iceberg.analytics.events VALUES
-            (1, 'page_view', TIMESTAMP '2026-01-24 10:00:00'),
-            (2, 'click', TIMESTAMP '2026-01-24 10:01:00')
-        "#,
-    )
-    .await;
-
-    println!("Insert result: {:?}", insert_result);
-
-    // Query data
-    let select_result = trino_query(
-        &trino_url,
-        "SELECT * FROM iceberg.analytics.events ORDER BY event_id",
-    )
-    .await;
-
-    println!("Select result: {:?}", select_result);
-
-    // Verify the table exists in Rustberg
-    let tables_response = client
-        .get(format!(
-            "{}/v1/namespaces/analytics/tables",
-            rustberg.local_url()
-        ))
-        .send()
-        .await
-        .expect("Failed to list tables");
-
-    let tables: serde_json::Value = tables_response.json().await.unwrap();
-    println!("Tables in Rustberg: {:?}", tables);
+fn a_table(name: &str) -> Value {
+    json!({
+        "name": name,
+        "schema": {
+            "type": "struct",
+            "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true},
+                {"id": 2, "name": "name", "type": "string", "required": false}
+            ]
+        }
+    })
 }
 
-/// Test that Rustberg correctly handles Trino's metadata operations
+/// The calls Trino makes, in its order: config, namespace, create, load.
 #[tokio::test]
 async fn trino_metadata_operations() {
-    let rustberg = RustbergTestServer::start().await;
-    let client = Client::new();
+    let warehouse = tempfile::tempdir().unwrap();
+    let catalog = Rustberg::start(&rustberg::location::url_from_path(warehouse.path())).await;
 
-    // Test the /v1/config endpoint that Trino calls first
-    let config_response = client
-        .get(format!("{}/v1/config", rustberg.local_url()))
-        .send()
-        .await
-        .expect("Failed to get config");
+    let config = catalog.get("/v1/config").await;
+    assert!(config["defaults"].is_object(), "{config}");
+    assert!(config["overrides"].is_object(), "{config}");
 
-    assert!(config_response.status().is_success());
-    let config: serde_json::Value = config_response.json().await.unwrap();
-    println!("Catalog config: {:?}", config);
-
-    // Verify essential config values
-    assert!(config.get("defaults").is_some() || config.get("overrides").is_some());
-
-    // Create a namespace
-    let ns_response = client
-        .post(format!("{}/v1/namespaces", rustberg.local_url()))
-        .json(&serde_json::json!({
-            "namespace": ["trino_test"],
-            "properties": {
-                "location": "file:///tmp/trino_test"
-            }
-        }))
-        .send()
-        .await
-        .expect("Failed to create namespace");
-
-    assert!(
-        ns_response.status().is_success(),
-        "Create namespace failed: {}",
-        ns_response.text().await.unwrap()
+    catalog
+        .post("/v1/namespaces", json!({"namespace": ["trino_test"]}))
+        .await;
+    let created = catalog
+        .post("/v1/namespaces/trino_test/tables", a_table("test_table"))
+        .await;
+    let loaded = catalog
+        .get("/v1/namespaces/trino_test/tables/test_table")
+        .await;
+    assert!(loaded["metadata"]["table-uuid"].is_string(), "{loaded}");
+    assert_eq!(
+        loaded["metadata"]["table-uuid"],
+        created["metadata"]["table-uuid"]
     );
-
-    // Create a table via REST API (simulating what Trino does)
-    let table_response = client
-        .post(format!(
-            "{}/v1/namespaces/trino_test/tables",
-            rustberg.local_url()
-        ))
-        .json(&serde_json::json!({
-            "name": "test_table",
-            "schema": {
-                "type": "struct",
-                "fields": [
-                    {"id": 1, "name": "id", "type": "long", "required": true},
-                    {"id": 2, "name": "name", "type": "string", "required": false}
-                ]
-            },
-            "properties": {}
-        }))
-        .send()
-        .await
-        .expect("Failed to create table");
-
-    println!(
-        "Create table response: {} - {}",
-        table_response.status(),
-        table_response.text().await.unwrap()
-    );
-
-    // Load the table (this is what Trino does to get metadata)
-    let load_response = client
-        .get(format!(
-            "{}/v1/namespaces/trino_test/tables/test_table",
-            rustberg.local_url()
-        ))
-        .send()
-        .await
-        .expect("Failed to load table");
-
-    if load_response.status().is_success() {
-        let table_metadata: serde_json::Value = load_response.json().await.unwrap();
-        println!("Table metadata: {:?}", table_metadata);
-
-        // Verify essential metadata fields
-        assert!(
-            table_metadata.get("metadata").is_some(),
-            "metadata field missing"
-        );
-    }
 }
 
-/// Verify Rustberg API compatibility with Iceberg REST spec
-/// These are the endpoints Trino calls
-#[tokio::test]
-async fn trino_verify_iceberg_rest_api_compatibility() {
-    use rustberg::App;
-
-    // Verify we can build the app - this validates the public API
-    let app = App::builder()
-        .with_warehouse_location("/tmp/test-warehouse")
-        .with_default_tenant_id("test")
-        .build()
-        .await
-        .expect("build app");
-
-    // Verify the app can be converted to a router
-    let _router = app.into_router();
-
-    println!("Iceberg REST API compatibility verified (app builds successfully)");
-}
-
-/// Test concurrent operations that Trino might perform
+/// Workers creating different tables at once all succeed, and all are listed.
 #[tokio::test]
 async fn trino_concurrent_operations() {
-    let rustberg = RustbergTestServer::start().await;
-    let client = Client::new();
+    let warehouse = tempfile::tempdir().unwrap();
+    let catalog = Rustberg::start(&rustberg::location::url_from_path(warehouse.path())).await;
+    catalog
+        .post("/v1/namespaces", json!({"namespace": ["concurrent"]}))
+        .await;
 
-    // Create namespace
-    client
-        .post(format!("{}/v1/namespaces", rustberg.local_url()))
-        .json(&serde_json::json!({
-            "namespace": ["concurrent_test"],
-            "properties": {}
-        }))
-        .send()
-        .await
-        .expect("Failed to create namespace");
+    let creates = (0..5).map(|i| {
+        catalog.post(
+            "/v1/namespaces/concurrent/tables",
+            a_table(&format!("table_{i}")),
+        )
+    });
+    futures::future::join_all(creates).await;
 
-    // Simulate concurrent table creates (like multiple Trino workers)
-    let mut handles = vec![];
-
-    for i in 0..5 {
-        let url = rustberg.local_url();
-        let handle = tokio::spawn(async move {
-            let client = Client::new();
-            let response = client
-                .post(format!("{}/v1/namespaces/concurrent_test/tables", url))
-                .json(&serde_json::json!({
-                    "name": format!("table_{}", i),
-                    "schema": {
-                        "type": "struct",
-                        "fields": [
-                            {"id": 1, "name": "id", "type": "long", "required": true}
-                        ]
-                    }
-                }))
-                .send()
-                .await;
-
-            (i, response.map(|r| r.status()))
-        });
-        handles.push(handle);
-    }
-
-    // Wait for all operations
-    let results: Vec<_> = futures::future::join_all(handles).await;
-
-    // Verify results
-    for result in results {
-        let (i, status) = result.unwrap();
-        println!("Table {} creation: {:?}", i, status);
-    }
-
-    // List all tables
-    let list_response = client
-        .get(format!(
-            "{}/v1/namespaces/concurrent_test/tables",
-            rustberg.local_url()
-        ))
-        .send()
-        .await
-        .expect("Failed to list tables");
-
-    let tables: serde_json::Value = list_response.json().await.unwrap();
-    println!("All tables after concurrent creation: {:?}", tables);
+    let listed = catalog.get("/v1/namespaces/concurrent/tables").await;
+    let mut names: Vec<&str> = listed["identifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| table["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["table_0", "table_1", "table_2", "table_3", "table_4"]
+    );
 }

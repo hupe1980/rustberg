@@ -1,7 +1,10 @@
 +++
 title = "Configuration"
-description = "Every Rustberg setting: the TOML file, environment variables, and CLI flags, and which wins."
+description = "Every Rustberg setting: TOML sections, environment variables and CLI flags, their defaults, and which one wins."
 weight = 10
+
+[extra]
+seo_title = "Configuration reference: TOML, environment variables, CLI flags"
 +++
 ## Configuration Sources
 
@@ -170,17 +173,12 @@ When nothing is set, credentials may come from the ambient environment
 
 ### Authentication
 
-Under `[server.auth]`. Both mechanisms may be enabled; JWT is tried first, then
-API keys.
+Under `[server.auth]`. Listing API keys accepts them, and a `[server.auth.jwt]`
+section accepts OIDC tokens. With both, JWT is tried first. With neither, the
+server mints one admin key at startup and prints it.
 
 ```toml
 [server.auth]
-# Accept API keys (default: true)
-api_key_enabled = true
-
-# Accept OIDC/JWT bearer tokens (default: false)
-jwt_enabled = false
-
 # Cedar policy file. When unset, the built-in default policies apply. When set,
 # the file REPLACES them — the defaults are not merged in, because silently
 # unioning your policies with grants you did not write is how an authorization
@@ -266,7 +264,7 @@ policy.
 ```toml
 [rate_limit]
 enabled = true
-requests_per_second = 100   # per client IP
+requests_per_second = 100   # per client IP; a tenant gets ten times this
 burst_size = 200
 
 # Lock out an IP after repeated authentication failures
@@ -274,6 +272,8 @@ track_auth_failures = true
 max_auth_failures = 5
 lockout_duration_seconds = 300
 ```
+
+These are the defaults, with or without a configuration file.
 
 The client IP is determined by
 [`[server] trusted_proxies`](#trusted-proxies).
@@ -292,17 +292,17 @@ What counts toward the lockout:
 
 ```toml
 [tls]
-enabled = true
 cert_path = "/etc/rustberg/tls/cert.pem"
 key_path = "/etc/rustberg/tls/key.pem"
 
-# Serve plaintext HTTP. Only behind a proxy that terminates TLS.
-insecure_http = false
+# Or serve plain HTTP, behind a proxy that terminates TLS:
+# insecure_http = true
 ```
 
-- Both paths omitted with `enabled = true`: a self-signed certificate is
-  generated (development only).
-- Only one path supplied: startup error.
+- Neither: the server does not start. With `--dev` it generates a self-signed
+  certificate.
+- Only one path, or a certificate beside `insecure_http`: startup error.
+- `--tls-cert`, `--tls-key` and `--insecure-http` override the section.
 - rustls only; no OpenSSL in the dependency tree (enforced by `cargo deny`).
 
 ### Audit
@@ -408,20 +408,21 @@ account (Reader for read-only). A vended SAS can only narrow those rights.
 | `aws.region` | — | Region for the STS endpoint |
 | `aws.role_arn` | — | Role to assume; needs access to the warehouse |
 | `aws.external_id_env` | none | Variable holding the STS external ID |
-| `aws.duration_seconds` | `3600` | Lifetime of a vended credential |
+| `aws.duration_seconds` | `3600` | Lifetime of a vended credential, 900 to 43200. Past an hour, the role's maximum session duration must allow it |
 | `gcs.service_account_key_path` | — | Service-account JSON used as the exchange input |
 | `azure.account` | — | Storage account name, without the domain |
 | `azure.tenant_id` | — | Entra tenant of the service principal |
 | `azure.client_id` | — | Service principal's application ID |
 | `azure.client_secret_env` | — | Variable holding the principal's secret |
-| `azure.duration_seconds` | `3600` | Lifetime of a vended SAS |
+| `azure.duration_seconds` | `3600` | Lifetime of a vended SAS, 900 to 43200 |
 
 **`allowed_prefixes`:** set it only to *narrow* vending below the warehouse. The
 catalog refuses tables outside the warehouse, so a wider prefix authorizes
 nothing it serves.
 
 **Startup failures:** a provider with no matching section; a named environment
-variable that is unset or empty; a provider whose Cargo feature
+variable that is unset or empty; a lifetime outside its bounds
+(`signing.presign_ttl_seconds` is 1 to 604800); a provider whose Cargo feature
 (`aws-credentials`, `gcp-credentials`, `azure-credentials`) is not compiled in.
 Release binaries include all features.
 
@@ -514,6 +515,7 @@ existing names.
 | `warehouse_location` | for `native` | Where this mount's tables live |
 | `owner` | **yes** | Tenant that owns everything in the mount |
 | `read_only` | no (`false`) | Refuse every mutation (`native` only). Reads, including [scan planning](@/docs/api.md#scan-planning), are unaffected; a `rest` mount has no declared warehouse for scan planning |
+| `warehouse` | no | Warehouse to ask the remote for; its answer may set the path prefix (`rest` only) |
 | `token_env` | no | Variable holding a bearer token (`rest` only) |
 
 #### Backends
@@ -619,7 +621,8 @@ Precedence: CLI flag, environment variable, config file, default.
 | `RUSTBERG_TENANT_ID` | `--tenant-id` | Default tenant. Default `default` |
 | `RUSTBERG_TLS_CERT` | `--tls-cert` | TLS certificate, PEM |
 | `RUSTBERG_TLS_KEY` | `--tls-key` | TLS private key, PEM |
-| `RUSTBERG_INSECURE_HTTP` | `--insecure-http` | Serve plaintext HTTP |
+| `RUSTBERG_INSECURE_HTTP` | `--insecure-http` | Serve plain HTTP, behind a proxy that terminates TLS |
+| `RUSTBERG_SHUTDOWN_DELAY` | `--shutdown-delay` | Seconds to keep serving after `SIGTERM`. Default `0` |
 | `RUSTBERG_DEV` | `--dev` | Development mode |
 | `RUSTBERG_NO_AUTH` | `--no-auth` | Disable authentication — development only |
 | `RUST_LOG` | `--log-level` | Log verbosity. Default `info` |
@@ -666,7 +669,8 @@ OPTIONS:
         --log-level <LEVEL>  Log level [default: info]
         --tls-cert <FILE>    TLS certificate path (PEM format)
         --tls-key <FILE>     TLS private key path (PEM format)
-        --insecure-http      Allow HTTP (no TLS)
+        --insecure-http      Serve plain HTTP, behind a proxy that terminates TLS
+        --shutdown-delay <S> Seconds to keep serving after SIGTERM [default: 0]
     -V, --version            Print version
     -h, --help               Print help
 ```
@@ -677,11 +681,13 @@ backend (stopped-server file copy for redb, `pg_dump` for Postgres; see
 `/health` and `/ready` on the running server.
 
 `healthcheck` is for the distroless image's `HEALTHCHECK` (no shell, no `curl`).
-It reads `/ready` on `127.0.0.1` at the server's port and exits non-zero unless
+It reads `/ready` on `127.0.0.1`, at the port and with the scheme the same
+configuration gives the server, and exits non-zero unless
 the answer is `200`:
 
 ```bash
-rustberg healthcheck                                  # http://127.0.0.1:8000/ready
+rustberg healthcheck                                  # https://127.0.0.1:8000/ready
+rustberg --insecure-http healthcheck                  # http, as the server serves it
 rustberg --port 9000 healthcheck                      # a different port
 rustberg healthcheck --url https://catalog/ready      # anywhere else
 ```
@@ -706,10 +712,10 @@ Kubernetes does not need it: the Helm chart uses kubelet `httpGet` probes.
 
 ```bash
 # Local development with relative path (creates ./warehouse directory)
-./rustberg --no-auth --insecure-http --warehouse file://warehouse
+./rustberg --dev --no-auth --insecure-http --warehouse file://warehouse
 
 # Local development with absolute path
-./rustberg --no-auth --insecure-http --warehouse file:///tmp/rustberg-warehouse
+./rustberg --dev --no-auth --insecure-http --warehouse file:///tmp/rustberg-warehouse
 
 # S3 backend
 ./rustberg --warehouse s3://my-bucket/iceberg-warehouse
@@ -734,7 +740,6 @@ catalog_url = "memory://"
 warehouse_location = "file:///tmp/rustberg-warehouse"
 
 [tls]
-enabled = false
 insecure_http = true
 
 [logging]
@@ -756,7 +761,6 @@ port = 8000
 allowed_origins = ["https://analytics.example.com"]
 
 [server.auth]
-api_key_enabled = true
 policy_file = "/etc/rustberg/policies/catalog.cedar"
 
 [[server.auth.api_keys]]
@@ -770,10 +774,8 @@ catalog_url = "file:///var/lib/rustberg/data"
 warehouse_location = "s3://my-bucket/warehouse"
 
 [tls]
-enabled = true
 cert_path = "/etc/rustberg/tls/cert.pem"
 key_path = "/etc/rustberg/tls/key.pem"
-insecure_http = false
 
 [logging]
 level = "info"
@@ -791,8 +793,6 @@ port = 8000
 allowed_origins = ["https://analytics.example.com"]
 
 [server.auth]
-api_key_enabled = false
-jwt_enabled = true
 policy_file = "/etc/rustberg/policies/catalog.cedar"
 
 [server.auth.jwt]
@@ -806,7 +806,6 @@ catalog_url = "file:///var/lib/rustberg/data"   # a PersistentVolume
 warehouse_location = "s3://my-bucket/warehouse"
 
 [tls]
-enabled = false
 insecure_http = true    # TLS terminated at the ingress
 
 [rate_limit]

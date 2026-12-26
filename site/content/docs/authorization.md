@@ -1,7 +1,10 @@
 +++
 title = "Authorization"
-description = "Cedar policies over a resource hierarchy: path-scoped grants, tenant isolation, row filters, column masks by name or by field label, the purpose a request is made for, and time-boxed grants a data owner approves."
+description = "Write Cedar policies for Iceberg tables: namespace grants, tenant isolation, row filters, column masks by name or label, purposes and approved access."
 weight = 4
+
+[extra]
+seo_title = "Row filters, column masks and Cedar policy for Apache Iceberg"
 +++
 ## Overview
 
@@ -33,7 +36,8 @@ Rustberg::Table::"acme␟analytics␟web␟events"
 
 A policy on `Namespace::"acme␟analytics"` applies to everything beneath it.
 
-The tenant's policy set sits outside that tree, directly under the tenant:
+The policy set sits outside that tree. There is one, governing every tenant, so
+it belongs to the operator's: the default tenant (`--tenant-id`).
 
 ```text
 Rustberg::PolicySet::"acme"
@@ -75,8 +79,9 @@ namespace Rustberg {
   entity Table in [Namespace] { tenant: String } tags String;
   entity View in [Namespace] { tenant: String };
 
-  // The tenant's policy set: read with Read, changed with Manage. Policy is a
-  // protected resource like any other, or the model is circular.
+  // The one policy set, under the operator's tenant: read with Read, changed
+  // with Manage. Policy is a protected resource like any other, or the model is
+  // circular.
   entity PolicySet in [Tenant] { tenant: String };
 
   action Read, List, Create, Update, Delete, Manage
@@ -389,9 +394,12 @@ operand is a reference carrying a name or a **field id**:
   "right": { "type": "literal", "value": "EU" } }
 ```
 
-Prefer field ids in policies. A rename breaks a name reference — Rustberg
-refuses rather than dropping the restriction, but reads fail until the policy is
-edited — while a field id survives it.
+A name follows a rename: it means the live column that carries it now or carried
+it in any earlier schema of the table. If **two** live columns did — `region`
+renamed away and a new `region` added — the name is ambiguous and the filter
+selects no rows until the policy names one by field id. Names match exactly, or
+ignoring case when that leaves one column, whatever `case-sensitive` flag the
+client sends.
 
 **Checked at startup** (a failure stops startup, like a policy that does not
 typecheck) — everything that needs no table:
@@ -406,7 +414,7 @@ A reference **by field id** is accepted at startup; whether the id exists is a
 per-table question.
 
 **Checked per table**, since one policy covers tables that do not exist yet:
-whether each column exists and each literal fits it. **A policy filter that
+whether each name means one column and each literal fits it. **A policy filter that
 cannot be bound to a table selects no rows** — it becomes the constant `false`,
 both in the `read-restrictions` a `loadTable` publishes and in the pruning
 `planTableScan` performs.
@@ -443,22 +451,11 @@ permit(principal in Rustberg::Group::"analysts",
 
 Tables without `ssn` are unaffected.
 
-**A mask naming a column the table *used to have* refuses the request.** If the
-column was renamed or dropped, a scan plan and a table load both answer:
-
-```
-403 Forbidden
-Policy withholds the column 'ssn', which this table had and no longer has — it
-was renamed or dropped. The mask now withholds nothing, so the request is refused
-rather than served with the restriction quietly missing. Update the policy to the
-current name.
-```
-
-The table's **schema history** tells the two cases apart.
-
-**Renaming a masked column breaks reads of that table until the policy is
-updated.** Change the annotation in the same commit as the rename, or mask by
-label.
+**A mask covers every column that ever carried the name.** Rename `ssn` to `x`
+and the mask stays on `x`; add a new `ssn` and both are masked. The table's
+**schema history** decides, so no commit can move data out from under a mask by
+renaming it. To release a column that once had a masked name, mask by label
+instead.
 
 ### Masking by label
 
@@ -756,6 +753,11 @@ of the Iceberg API that `GET /v1/config` describes. The
 [console](@/docs/console.md) drives the same endpoints: its review leads with the
 consequences, and the diff follows.
 
+One policy set governs every tenant, so only the **operator's tenant**, the
+server's default tenant (`--tenant-id`), may read or change it. A caller of any
+other tenant is refused with `403`, whatever its roles and whatever the rules
+say. That covers every endpoint above and `explain`.
+
 ### Changing the rules
 
 ```bash
@@ -768,7 +770,11 @@ curl -X PUT https://rustberg.example.com/management/v1/policies \
       }'
 ```
 
-The submitted text **replaces** the policy set; nothing is merged.
+The submitted text **replaces** the policy set; nothing is merged. Two people
+editing at once would undo each other, so send the `latest_sequence` you started
+from as `"expected_sequence": 7`: if a newer revision exists the answer is `409`
+and nothing changes. The check is made by the replica that takes the request;
+two changes sent to different replicas in the same instant can both pass.
 
 It takes effect immediately on the receiving replica and within a few seconds on
 the others, which poll the store and swap atomically. A request already being
@@ -796,7 +802,7 @@ curl -X POST https://rustberg.example.com/management/v1/policies/impact \
     { "principal": { "kind": "group", "roles": ["marketing"] },
       "resource": "policy set", "action": "Read", "change": "gains" }
   ],
-  "note": "Exact for the principals and tables listed; not a proof for anyone else."
+  "note": "Exact for the principals and tables listed, with no source address, purpose or grant; not a proof for anyone else."
 }
 ```
 
@@ -804,6 +810,8 @@ curl -X POST https://rustberg.example.com/management/v1/policies/impact \
   would install. `change` is `gains`, `loses` or `restriction`.
 - Compared: `Read`, `Update`, `Delete` on every table you may read; `Read`,
   `Manage` on the policy set.
+- A table's labels count, so a rule on a tag or a mask by label shows up on the
+  tables that carry it. No source address, purpose or grant is assumed.
 - Checked principals come from the rules, old and new: each one named exactly,
   one member per named group, and one member of no group. Bounded at 50 000
   evaluations; a cut answer says `truncated`.

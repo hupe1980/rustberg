@@ -25,8 +25,9 @@
 //!
 //! # Changing policy is authorized by policy
 //!
-//! `Manage` on the tenant's [`Resource::policy_set`], evaluated by the policy
-//! set that is currently in force. The model is deliberately circular and that
+//! `Manage` on [`Resource::policy_set`], evaluated by the policy set that is
+//! currently in force. There is one set for every tenant, so only the operator's
+//! tenant administers it. The model is deliberately circular and that
 //! is the point: whoever can write policy can grant themselves anything, so
 //! "may you change the rules" has to be one of the rules. The circle is broken
 //! at startup by a bootstrap administrator supplied out of band.
@@ -111,6 +112,11 @@ pub struct UpdatePolicyRequest {
     /// Why, for the history listing.
     #[serde(default)]
     pub note: Option<String>,
+    /// The revision this change was made against. When it is no longer the
+    /// newest, the change is refused with `409` rather than undoing the one in
+    /// between. Absent means replace whatever is there.
+    #[serde(default)]
+    pub expected_sequence: Option<u64>,
 }
 
 /// Request body for a rollback.
@@ -161,14 +167,7 @@ pub async fn get_policies(
 ) -> Result<AxumJson<PolicyResponse>> {
     let admin = admin(&state)?;
 
-    guard::authorize_new(
-        &state,
-        &principal,
-        &request,
-        Resource::policy_set(principal.tenant_id()),
-        Action::Read,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &principal, &request, Action::Read).await?;
 
     let latest = admin.store.current().await?.ok_or_else(|| {
         AppError::Internal(
@@ -201,16 +200,17 @@ pub async fn update_policies(
     // rather than `403`: the caller's grant is not the problem.
     admin(&state)?;
 
-    guard::authorize_new(
+    guard::authorize_policy_set(&state, &principal, &request, Action::Manage).await?;
+
+    let revision = apply(
         &state,
         &principal,
         &request,
-        Resource::policy_set(principal.tenant_id()),
-        Action::Manage,
+        payload.source,
+        payload.note,
+        payload.expected_sequence,
     )
     .await?;
-
-    let revision = apply(&state, &principal, &request, payload.source, payload.note).await?;
     // The write just installed it here, so what is in force is what was written.
     let sequence = revision.sequence;
     Ok(AxumJson(PolicyResponse::new(revision, sequence)))
@@ -225,14 +225,7 @@ pub async fn rollback_policies(
 ) -> Result<AxumJson<PolicyResponse>> {
     let admin = admin(&state)?;
 
-    guard::authorize_new(
-        &state,
-        &principal,
-        &request,
-        Resource::policy_set(principal.tenant_id()),
-        Action::Manage,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &principal, &request, Action::Manage).await?;
 
     let target = admin.store.get(payload.sequence).await?.ok_or_else(|| {
         // `NoSuchReference` is the catalog's "you named something that is
@@ -251,7 +244,15 @@ pub async fn rollback_policies(
     // Appended as a new revision rather than rewinding the log. The history
     // then says a rollback happened *and* what it restored, and no existing
     // `policy_set_version` stops resolving.
-    let revision = apply(&state, &principal, &request, target.source, Some(note)).await?;
+    let revision = apply(
+        &state,
+        &principal,
+        &request,
+        target.source,
+        Some(note),
+        None,
+    )
+    .await?;
     let sequence = revision.sequence;
     Ok(AxumJson(PolicyResponse::new(revision, sequence)))
 }
@@ -269,14 +270,7 @@ pub async fn get_revision(
 ) -> Result<AxumJson<PolicyResponse>> {
     let admin = admin(&state)?;
 
-    guard::authorize_new(
-        &state,
-        &principal,
-        &request,
-        Resource::policy_set(principal.tenant_id()),
-        Action::Read,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &principal, &request, Action::Read).await?;
 
     let revision = admin.store.get(sequence).await?.ok_or_else(|| {
         AppError::NoSuchReference(format!(
@@ -301,14 +295,7 @@ pub async fn policy_history(
 ) -> Result<AxumJson<HistoryResponse>> {
     let admin = admin(&state)?;
 
-    guard::authorize_new(
-        &state,
-        &principal,
-        &request,
-        Resource::policy_set(principal.tenant_id()),
-        Action::Read,
-    )
-    .await?;
+    guard::authorize_policy_set(&state, &principal, &request, Action::Read).await?;
 
     let limit = query.limit.unwrap_or(DEFAULT_HISTORY).clamp(1, MAX_HISTORY);
     let revisions = admin.store.history(limit).await?;
@@ -328,6 +315,7 @@ async fn apply(
     request: &crate::auth::RequestContext,
     source: String,
     note: Option<String>,
+    expected_sequence: Option<u64>,
 ) -> Result<PolicyRevision> {
     let admin = admin(state)?;
 
@@ -358,7 +346,7 @@ async fn apply(
     //    permitted?
     let self_check = crate::auth::AuthzContext::new(
         principal.clone(),
-        Resource::policy_set(principal.tenant_id()),
+        Resource::policy_set(state.default_tenant_id()),
         Action::Manage,
     )
     .with_request(request.clone());
@@ -372,13 +360,26 @@ async fn apply(
         ));
     }
 
-    // 3. Recorded before it is installed, so a restart cannot lose it.
+    // 3. Made against the revision it says it was. Held until the install, so
+    //    two changes through this replica cannot both pass.
+    let _changing = admin.authorizer.changing.lock().await;
+    if let Some(expected) = expected_sequence {
+        let latest = admin.store.current().await?.map_or(0, |r| r.sequence);
+        if latest != expected {
+            return Err(AppError::CommitConflict(format!(
+                "This change was made against revision {expected}, but revision {latest} is \
+                 the newest. Nothing was changed; review it against the current rules."
+            )));
+        }
+    }
+
+    // 4. Recorded before it is installed, so a restart cannot lose it.
     let revision = admin
         .store
         .append(&source, principal.id(), note.as_deref())
         .await?;
 
-    // 4. Audited, and audited *before* the swap so that failing is honest.
+    // 5. Audited, and audited *before* the swap so that failing is honest.
     //
     //    The guard already recorded the `Manage` decision, fail-closed like
     //    every mutation. What that record cannot carry is which revision the
@@ -393,7 +394,7 @@ async fn apply(
     //    names the revision this replica enforces and the store's latest beside
     //    it, and they simply differ.
     let event =
-        crate::auth::AuditEvent::decision("Manage", "policy_set", principal.tenant_id(), true)
+        crate::auth::AuditEvent::decision("Manage", "policy_set", state.default_tenant_id(), true)
             .with_principal(principal)
             .with_tenant_id(principal.tenant_id())
             // Carried like every other record. This is the one an investigation
@@ -414,7 +415,7 @@ async fn apply(
         )
     })?;
 
-    // 5. Installed. Requests already in flight finish against the previous set.
+    // 6. Installed. Requests already in flight finish against the previous set.
     admin.authorizer.swap(candidate, revision.sequence);
 
     tracing::info!(

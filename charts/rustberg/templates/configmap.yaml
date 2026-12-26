@@ -8,4 +8,8 @@ metadata:
 data:
   rustberg.toml: |
     {{- .Values.rustberg.config | nindent 4 }}
+  {{- with .Values.rustberg.policy }}
+  catalog.cedar: |
+    {{- . | nindent 4 }}
+  {{- end }}
 {{- end }}

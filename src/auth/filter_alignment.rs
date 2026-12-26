@@ -1,57 +1,25 @@
-//! Detecting the moment a row filter stops being enforceable.
+//! Detecting a row filter the catalog cannot enforce by itself.
 //!
-//! # The distinction this exists to surface
+//! A catalog enforces a row filter by *not handing over files*. That is a real
+//! boundary, against any engine, exactly when every column the filter names is a
+//! partition column: another tenant's rows are then in other files.
 //!
-//! A catalog enforces a row filter by *not handing over files*. That works
-//! exactly when the filter's columns are partition columns: if `tenant_id` is a
-//! partition field, the files holding another tenant's rows are a different set
-//! of files, and withholding them is real enforcement that holds against any
-//! engine, hostile or not.
+//! When the filter names any other column, permitted and forbidden rows share
+//! Parquet row groups. The best a catalog can do is deliver the file with a
+//! residual predicate, and enforcement is **cooperative**: it holds because the
+//! engine applies the predicate.
 //!
-//! When the filter references a non-partition column, permitted and forbidden
-//! rows share Parquet row groups. No file-level decision can separate them, and
-//! the best any catalog can do is deliver the file and a residual predicate —
-//! at which point enforcement is **cooperative**: it holds only because the
-//! engine chose to apply the predicate. AWS Lake Formation is explicit about the
-//! same limit; it computes the permitted row set and the engine does the
-//! filtering.
+//! Both look identical in the policy file, so the warning fires at table load,
+//! where the filter and the partition spec are both in hand. It names the table,
+//! the columns, and which kind of enforcement the deployment has.
 //!
-//! Both look identical in the policy file. One is a security boundary and the
-//! other is a request. An operator who cannot tell them apart believes they have
-//! the first while running the second, so Rustberg says which it is.
+//! Columns are read **exactly**, by [`crate::predicate::referenced_columns`]: a
+//! row filter is an Iceberg JSON predicate, whose grammar says where a column can
+//! appear.
 //!
-//! # Why this fires at table load
-//!
-//! Rustberg *does* apply row filters — a scan plan is built from the client's
-//! filter conjoined with what policy permits, and the residual on every task
-//! carries both halves. A restricted table is pinned to server-side planning and
-//! its planned files come back pre-signed, so an excluded **file** is unnamed and
-//! unfetchable.
-//!
-//! That still leaves the rows *inside* a delivered file, and the residual
-//! predicate over them is advice. What makes a filter architectural is that no
-//! delivered file contains a forbidden row, and that only happens when the
-//! boundary is partition-aligned.
-//!
-//! So the warning fires where the filter and the partition spec are both in
-//! hand, names the table and the columns, and says which of the two kinds of
-//! enforcement this deployment actually has.
-//!
-//! # On reading columns out of a filter
-//!
-//! A row filter is an Iceberg JSON predicate, so
-//! [`crate::predicate::referenced_columns`] reads the columns **exactly**: the
-//! grammar says where a column reference can appear, and nothing has to be
-//! guessed. That is what a filter written as JSON buys over one written as an
-//! opaque SQL string, where an identifier scan would have to over-report.
-//!
-//! # Case is compared exactly, on both sides
-//!
-//! Iceberg binds column names case-sensitively by default, and so does the
-//! planner here. Folding either side to lowercase would make a filter on
-//! `region` look aligned with a partition source called `Region` — the dangerous
-//! direction, reporting architectural enforcement for a filter the binder will
-//! not bind at all.
+//! Case is compared exactly, as Iceberg binds names by default and the planner
+//! here does. Folding it would report a filter on `region` as aligned with a
+//! partition source called `Region`, which the binder will not bind at all.
 
 use std::collections::BTreeSet;
 

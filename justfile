@@ -64,7 +64,7 @@ test-postgres:
 
 # Trino against the binary (Docker)
 test-trino:
-    cargo test --test trino_integration_tests --all-features -- --ignored --nocapture
+    cargo test --all-features --test trino_integration_tests -- --include-ignored --test-threads=1
 
 # The performance gate, as CI runs it
 test-perf:
@@ -121,6 +121,10 @@ spec-check:
 spec-pins:
     ./.github/spec-drift.sh --update
 
+# What the Helm chart renders and refuses, documented examples included (needs helm)
+chart:
+    ./.github/chart-test.sh
+
 # ── Site ────────────────────────────────────────────────────────────────────
 
 # Serve the docs site with live reload (zola)
@@ -171,30 +175,10 @@ site-syntax: site-build
 
 # ── Release ─────────────────────────────────────────────────────────────────
 
-# Build the image and check it starts, reports healthy and serves
+# Build the image, then check it starts, serves and yields to a mounted config
 docker-smoke tag="smoke":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # Proves the image starts and serves, not just that the binary links. CI runs this.
     docker build -t rustberg:{{tag}} .
-    docker rm -f rustberg-smoke >/dev/null 2>&1 || true
-    docker run -d --name rustberg-smoke -p 8000:8000 \
-      -e RUSTBERG_INSECURE_HTTP=true rustberg:{{tag}}
-    trap 'docker rm -f rustberg-smoke >/dev/null 2>&1 || true' EXIT
-    for _ in $(seq 1 30); do
-      state=$(docker inspect -f '{{{{.State.Health.Status}}' rustberg-smoke)
-      [ "$state" = healthy ] && break
-      [ "$state" = unhealthy ] && break
-      sleep 2
-    done
-    docker logs rustberg-smoke
-    test "$(docker inspect -f '{{{{.State.Health.Status}}' rustberg-smoke)" = healthy
-    # Authentication is on by default, so 401 is the proof that the router is
-    # serving — a connection refused or a 500 would not be.
-    code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/v1/config)
-    echo "GET /v1/config -> $code"
-    test "$code" = 401
-    echo "✅ the image starts, reports healthy, and serves"
+    ./.github/image-test.sh rustberg:{{tag}}
 
 # Verify the crate package
 publish-dry:

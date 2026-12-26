@@ -45,12 +45,12 @@ async fn fixture() -> Fixture {
     let (admin_key, admin) = key("admin", "admin");
     let (loader_key, loader) = key("loader", "loader");
     let (reviewer_key, reviewer) = key("reviewer", "reviewer");
-    let (app, _) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://impact")
         .with_default_tenant_id("acme")
         .with_policies(IN_FORCE)
         .with_api_keys(vec![admin_key, loader_key, reviewer_key])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
     let f = Fixture {
@@ -316,5 +316,84 @@ async fn the_review_lists_only_tables_the_asker_may_read() {
     assert!(
         !body.contains("orders") && !body.contains("leads"),
         "{body}"
+    );
+}
+
+async fn label(f: &Fixture, table: &str, labels: Value) {
+    let (status, body) = send(
+        &f.app,
+        Method::PUT,
+        &format!("/management/v1/namespaces/sales/tables/{table}/labels"),
+        &f.admin,
+        Some(labels),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn rows(answer: &Value) -> Vec<(String, String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    answer["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                text(&c["principal"]["id"]),
+                text(&c["resource"]),
+                text(&c["change"]),
+            )
+        })
+        .collect()
+}
+
+/// A rule that reads a table's tags is reviewed against the tags the table has,
+/// as a load would be decided.
+#[tokio::test]
+async fn a_forbid_by_tag_lists_exactly_the_tagged_table() {
+    let f = fixture().await;
+    label(
+        &f,
+        "orders",
+        json!({ "object-labels": { "tier": "secret" } }),
+    )
+    .await;
+    let candidate = format!(
+        "{IN_FORCE}\nforbid(principal in Rustberg::Group::\"loader\", \
+         action == Rustberg::Action::\"Read\", resource is Rustberg::Table) \
+         when {{ resource.hasTag(\"tier\") && resource.getTag(\"tier\") == \"secret\" }};"
+    );
+    let (status, answer) = impact(&f, &f.admin, &candidate).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let expected = ("member of loader", "sales.orders", "loses");
+    assert_eq!(
+        rows(&answer),
+        [(expected.0.into(), expected.1.into(), expected.2.into())],
+        "{answer}"
+    );
+}
+
+/// A mask by label withholds only labelled fields, so it changes only the
+/// tables that carry the label.
+#[tokio::test]
+async fn a_mask_by_label_changes_only_tables_carrying_the_label() {
+    let f = fixture().await;
+    label(
+        &f,
+        "orders",
+        json!({ "fields": [{ "field-id": 2, "labels": { "classification": "pii" } }] }),
+    )
+    .await;
+    let candidate = IN_FORCE.replace(
+        "// Tables only, and no rule.",
+        "@mask_label(\"classification=pii\")",
+    );
+    let (status, answer) = impact(&f, &f.admin, &candidate).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let expected = ("member of loader", "sales.orders", "restriction");
+    assert_eq!(
+        rows(&answer),
+        [(expected.0.into(), expected.1.into(), expected.2.into())],
+        "{answer}"
     );
 }

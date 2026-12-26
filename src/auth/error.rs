@@ -26,17 +26,9 @@ pub enum AuthError {
     #[error("Token expired")]
     TokenExpired,
 
-    /// Token is malformed or cannot be parsed.
-    #[error("Malformed token: {0}")]
-    MalformedToken(String),
-
     /// Principal does not have permission for the requested action.
     #[error("Access denied: {0}")]
     Forbidden(String),
-
-    /// The requested resource was not found (for authz context).
-    #[error("Resource not found: {0}")]
-    ResourceNotFound(String),
 
     /// API key not found or revoked.
     #[error("API key not found or revoked")]
@@ -45,18 +37,6 @@ pub enum AuthError {
     /// API key has been disabled.
     #[error("API key is disabled")]
     ApiKeyDisabled,
-
-    /// Credentials have expired.
-    #[error("Credentials expired")]
-    ExpiredCredentials,
-
-    /// Rate limit exceeded.
-    #[error("Rate limit exceeded")]
-    RateLimitExceeded,
-
-    /// Storage backend error.
-    #[error("Storage error: {0}")]
-    StorageError(String),
 
     /// External service error (OIDC provider, etc.).
     #[error("External service error: {0}")]
@@ -82,14 +62,9 @@ impl AuthError {
             AuthError::Unauthenticated => StatusCode::UNAUTHORIZED,
             AuthError::InvalidCredentials(_) => StatusCode::UNAUTHORIZED,
             AuthError::TokenExpired => StatusCode::UNAUTHORIZED,
-            AuthError::MalformedToken(_) => StatusCode::UNAUTHORIZED,
             AuthError::Forbidden(_) => StatusCode::FORBIDDEN,
-            AuthError::ResourceNotFound(_) => StatusCode::NOT_FOUND,
             AuthError::ApiKeyNotFound => StatusCode::UNAUTHORIZED,
             AuthError::ApiKeyDisabled => StatusCode::UNAUTHORIZED,
-            AuthError::ExpiredCredentials => StatusCode::UNAUTHORIZED,
-            AuthError::RateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
-            AuthError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AuthError::External(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AuthError::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             AuthError::Configuration(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -120,29 +95,23 @@ impl AuthError {
     /// counting it lets a stray health checker exhaust the budget of everyone
     /// behind its address.
     ///
-    /// The four server-fault variants: an unreachable identity provider is this
+    /// The three server-fault variants: an unreachable identity provider is this
     /// server's problem, and turning it into a rate limit answers an outage by
     /// locking out every client that noticed. They are not authentication
     /// decisions either, so recording them would put a fiction in the trail.
     ///
-    /// [`Forbidden`](Self::Forbidden), [`ResourceNotFound`](Self::ResourceNotFound)
-    /// and [`RateLimitExceeded`](Self::RateLimitExceeded) are decided after a
-    /// caller is identified, and recorded by the guard and the limiter.
+    /// [`Forbidden`](Self::Forbidden) is decided after a caller is identified,
+    /// and recorded by the guard.
     pub const fn credential_was_rejected(&self) -> bool {
         match self {
             AuthError::InvalidCredentials(_)
             | AuthError::InvalidToken(_)
-            | AuthError::MalformedToken(_)
             | AuthError::TokenExpired
-            | AuthError::ExpiredCredentials
             | AuthError::ApiKeyNotFound
             | AuthError::ApiKeyDisabled => true,
 
             AuthError::Unauthenticated
             | AuthError::Forbidden(_)
-            | AuthError::ResourceNotFound(_)
-            | AuthError::RateLimitExceeded
-            | AuthError::StorageError(_)
             | AuthError::External(_)
             | AuthError::Configuration(_)
             | AuthError::Internal(_) => false,
@@ -166,23 +135,18 @@ impl AuthError {
             AuthError::Unauthenticated
             | AuthError::InvalidCredentials(_)
             | AuthError::TokenExpired
-            | AuthError::MalformedToken(_)
             | AuthError::ApiKeyNotFound
             | AuthError::ApiKeyDisabled
-            | AuthError::ExpiredCredentials
             | AuthError::InvalidToken(_) => crate::error::UNAUTHORIZED_TYPE,
 
             AuthError::Forbidden(_) => "ForbiddenException",
-            AuthError::ResourceNotFound(_) => crate::error::NOT_FOUND_TYPE,
-            AuthError::RateLimitExceeded => crate::error::RATE_LIMITED_TYPE,
 
             // Nothing about the caller's credential, so nothing to conceal — and
             // all three are this server's fault, which is why they share the one
             // type `AppError` uses for the same condition.
-            AuthError::StorageError(_)
-            | AuthError::External(_)
-            | AuthError::Configuration(_)
-            | AuthError::Internal(_) => "InternalServerError",
+            AuthError::External(_) | AuthError::Configuration(_) | AuthError::Internal(_) => {
+                "InternalServerError"
+            }
         }
     }
 
@@ -211,13 +175,9 @@ impl AuthError {
             // One sentence for every way a credential can be refused, and for a
             // request that carried none.
             //
-            // The message used to name the reason — "API key not found or
-            // revoked", "Token expired" — and that was the same oracle the type
-            // string was. `ApiKeyDisabled` and `ExpiredCredentials` are reachable
-            // only *after* the constant-time hash comparison succeeds, so each
-            // one confirmed that the key presented is real. The API key path goes
-            // out of its way to be constant-time against exactly that question;
-            // answering it in prose gave it away.
+            // `ApiKeyDisabled` and `TokenExpired` are reachable only *after* the
+            // constant-time hash comparison succeeds, so naming either would
+            // confirm that the key presented is real.
             //
             // It names the two mechanisms because that is configuration, not a
             // secret, and a client with a JWT pointed at a key-only deployment
@@ -225,25 +185,19 @@ impl AuthError {
             AuthError::Unauthenticated
             | AuthError::InvalidCredentials(_)
             | AuthError::TokenExpired
-            | AuthError::MalformedToken(_)
             | AuthError::ApiKeyNotFound
             | AuthError::ApiKeyDisabled
-            | AuthError::ExpiredCredentials
             | AuthError::InvalidToken(_) => "This request needs a valid credential: an \
                  `X-API-Key` header, or a bearer token this catalog's identity provider \
                  issued. The server log and the audit trail name which check failed."
                 .to_string(),
 
-            AuthError::RateLimitExceeded => self.to_string(),
-
-            // Authorization: show resource type but not full path
+            // Authorization: say so, without naming the resource.
             AuthError::Forbidden(_) => "Access denied".to_string(),
-            AuthError::ResourceNotFound(_) => "Resource not found".to_string(),
 
             // Internal errors: never expose details, and log them so the
             // redaction costs the operator nothing.
-            AuthError::StorageError(detail)
-            | AuthError::External(detail)
+            AuthError::External(detail)
             | AuthError::Configuration(detail)
             | AuthError::Internal(detail) => {
                 tracing::error!(
@@ -315,9 +269,7 @@ mod tests {
         for error in [
             AuthError::InvalidCredentials("wrong".into()),
             AuthError::InvalidToken("bad signature".into()),
-            AuthError::MalformedToken("not three segments".into()),
             AuthError::TokenExpired,
-            AuthError::ExpiredCredentials,
             AuthError::ApiKeyNotFound,
             AuthError::ApiKeyDisabled,
         ] {
@@ -343,14 +295,11 @@ mod tests {
             // the failure budget of everyone behind its address.
             AuthError::Unauthenticated,
             // Decided after the caller is already identified, and recorded by
-            // the guard and the limiter respectively.
+            // the guard.
             AuthError::Forbidden("no".into()),
-            AuthError::ResourceNotFound("no".into()),
-            AuthError::RateLimitExceeded,
             // This server's problem. Turning an identity-provider outage into a
             // rate limit would answer it by locking out every client that
             // noticed.
-            AuthError::StorageError("down".into()),
             AuthError::External("jwks unreachable".into()),
             AuthError::Configuration("bad".into()),
             AuthError::Internal("oops".into()),
@@ -372,10 +321,6 @@ mod tests {
             AuthError::Forbidden("test".into()).status_code(),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(
-            AuthError::RateLimitExceeded.status_code(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
     }
 
     #[test]
@@ -388,7 +333,7 @@ mod tests {
     /// the type and the message.
     ///
     /// This is the whole point of the constant-time comparison in the API key
-    /// path. `ApiKeyDisabled` and `ExpiredCredentials` are reachable only after
+    /// path. `ApiKeyDisabled` and `TokenExpired` are reachable only after
     /// that comparison *succeeds*, so an answer that named either confirmed the
     /// key presented is real — which is what somebody working through a dump of
     /// leaked credentials is trying to find out. `Unauthenticated` is in the set
@@ -400,10 +345,8 @@ mod tests {
             AuthError::Unauthenticated,
             AuthError::InvalidCredentials("bad key".into()),
             AuthError::TokenExpired,
-            AuthError::MalformedToken("not three segments".into()),
             AuthError::ApiKeyNotFound,
             AuthError::ApiKeyDisabled,
-            AuthError::ExpiredCredentials,
             AuthError::InvalidToken("bad signature".into()),
         ];
 
@@ -441,11 +384,6 @@ mod tests {
 
     #[test]
     fn test_sanitized_messages() {
-        assert_eq!(
-            AuthError::RateLimitExceeded.sanitized_message(),
-            "Rate limit exceeded"
-        );
-
         // Sensitive detail never reaches the wire, in any build — which is what
         // makes the assertion below writable at all. Keyed on
         // `cfg!(debug_assertions)`, this test would exercise the *unredacted*
@@ -454,10 +392,6 @@ mod tests {
             (
                 AuthError::Internal("secret database error".into()),
                 "secret database error",
-            ),
-            (
-                AuthError::StorageError("connection refused to db.internal".into()),
-                "db.internal",
             ),
             (
                 AuthError::External("https://idp.internal/jwks?key=hunter2".into()),
@@ -487,10 +421,6 @@ mod tests {
             (
                 AuthError::InvalidToken("signature verification failed for kid=abc".into()),
                 "kid=abc",
-            ),
-            (
-                AuthError::MalformedToken("expected 3 segments, found 2".into()),
-                "3 segments",
             ),
         ] {
             let message = error.sanitized_message();

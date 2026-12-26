@@ -52,12 +52,12 @@ async fn fixture() -> Fixture {
     let (auditor_key, auditor) = key("auditor", "auditor");
     let (loader_key, loader) = key("loader", "loader");
 
-    let (app, _) = App::builder()
+    let app = App::builder()
         .with_warehouse_location("memory://explain")
         .with_default_tenant_id("acme")
         .with_policies(POLICIES)
         .with_api_keys(vec![admin_key, analyst_key, auditor_key, loader_key])
-        .build_with_api_keys()
+        .build()
         .await
         .expect("build app");
 

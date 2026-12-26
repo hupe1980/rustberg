@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
@@ -23,11 +26,12 @@ jobs:
     name: Quick Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           # Shared cache key for all ubuntu jobs
@@ -49,8 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [quick-checks]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -62,8 +66,10 @@ jobs:
           npx svelte-check --tsconfig ./tsconfig.json --fail-on-warnings
           npm test
           npm run build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false
@@ -78,16 +84,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: [quick-checks]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           shared-key: ubuntu-cargo
       - name: Build debug binary
         run: cargo build --all-features
       - name: Upload debug binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rustberg-debug
           path: target/debug/rustberg
@@ -120,9 +128,11 @@ jobs:
           - remote-signing
           - ui
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false
@@ -136,7 +146,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [quick-checks]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Read rust-version from Cargo.toml
         id: msrv
         run: |
@@ -161,7 +171,7 @@ jobs:
             exit 1
           fi
           echo "checking against rustc $have"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv-${{ steps.msrv.outputs.version }}
       - run: cargo check --all-features --all-targets
@@ -171,9 +181,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false  # Don't save, build job already did
@@ -200,9 +212,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false
@@ -214,29 +228,34 @@ jobs:
       - name: Clustered tests (two replicas)
         run: cargo test --features catalog-postgres --test clustered_tests -- --ignored
 
-  # Trino integration tests - runs once using pre-built binary
+  # A real Trino against a real S3 (Docker). The container tests are #[ignore]d
+  # so `cargo test` needs no Docker; here they are the point.
   test-trino-integration:
     name: Trino Integration
     runs-on: ubuntu-latest
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false
       - name: Run Trino integration tests
-        run: cargo test --all-features trino_
+        run: cargo test --all-features --test trino_integration_tests -- --include-ignored --test-threads=1
 
   test-macos:
     name: Test (macOS)
     runs-on: macos-latest
     needs: [quick-checks]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: macos-cargo
       - name: Run tests
@@ -248,8 +267,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: rustberg-debug
           path: target/debug
@@ -259,7 +278,7 @@ jobs:
           ls -la target/debug/
           ./target/debug/rustberg --version
           ./target/debug/rustberg --help | head -5
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
         with:
           version: "latest"
       - name: Install Python dependencies
@@ -297,11 +316,12 @@ jobs:
             target: aarch64-apple-darwin
             artifact: rustberg
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ matrix.os }}-release-${{ matrix.target }}
       - name: Install musl-tools
@@ -309,12 +329,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Install Zig
         if: matrix.zigbuild
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@53fc45b17fe98b52f92ee5ea08ff48a85a3e7eb7 # v1.2.2
         with:
           version: 0.13.0
       - name: Install cargo-zigbuild
         if: matrix.zigbuild
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-zigbuild
       - name: Build release (zigbuild)
@@ -324,7 +344,7 @@ jobs:
         if: ${{ !matrix.zigbuild }}
         run: cargo build --release --all-features --target ${{ matrix.target }}
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rustberg-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.artifact }}
@@ -334,13 +354,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [test-linux, test-trino-integration]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build Docker image (multi-arch)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false
@@ -348,34 +368,10 @@ jobs:
           tags: rustberg:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # Start the image the way the README does and wait for it to report
-      # healthy — proving it starts, not just that the binary links.
       - name: Test Docker image
         run: |
-          set -euo pipefail
           docker buildx build --platform linux/amd64 --load -t rustberg:test-amd64 .
-          docker run --rm rustberg:test-amd64 --version
-          docker run --rm rustberg:test-amd64 --help
-
-          docker run -d --name rustberg-smoke -p 8000:8000 \
-            -e RUSTBERG_INSECURE_HTTP=true rustberg:test-amd64
-          # The image's own HEALTHCHECK is what a compose file and a swarm read,
-          # so waiting on it tests the probe as well as the server.
-          for _ in $(seq 1 30); do
-            state=$(docker inspect -f '{{.State.Health.Status}}' rustberg-smoke)
-            [ "$state" = "healthy" ] && break
-            [ "$state" = "unhealthy" ] && break
-            sleep 2
-          done
-          docker logs rustberg-smoke
-          test "$(docker inspect -f '{{.State.Health.Status}}' rustberg-smoke)" = healthy
-          # Authentication is on by default, so the catalog API answers 401 to
-          # an anonymous caller. That is the assertion: a *401* proves the
-          # router is serving, where a connection refused or a 500 would not.
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/v1/config)
-          echo "GET /v1/config -> $code"
-          test "$code" = 401
-          docker rm -f rustberg-smoke
+          .github/image-test.sh rustberg:test-amd64
 
   # Apache's REST Compatibility Kit against the built binary, on both backends,
   # so "passes the RCK" holds for both deployment shapes. The pinned tag, the
@@ -399,10 +395,12 @@ jobs:
           --health-cmd "pg_isready -U rustberg" --health-interval 5s
           --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "21"
@@ -430,16 +428,17 @@ jobs:
   policy-analysis:
     name: Policy analysis (cvc5)
     runs-on: ubuntu-latest
-    # Advisory until it has run green once; then it gates like the rest.
-    continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install cvc5 1.3.1
         run: |
           set -euo pipefail
           curl -sSL -o cvc5.zip https://github.com/cvc5/cvc5/releases/download/cvc5-1.3.1/cvc5-Linux-x86_64-static.zip
+          echo "1a1cda20d2df4938fa4944a69f33ddc9172e319ece0eed0aa09c4d7abede3ed1  cvc5.zip" | sha256sum -c -
           unzip -q cvc5.zip -d cvc5
           echo "CVC5=$(find "$PWD/cvc5" -type f -name cvc5 | head -1)" >> "$GITHUB_ENV"
       - name: Prove the policies never error
@@ -453,7 +452,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [test-linux]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Run the demo
         run: docker compose --profile demo run --build --rm demo
       - name: Logs on failure
@@ -470,8 +469,8 @@ jobs:
     name: Dependency Policy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           # Explicit rather than relying on the action's default, because the
           # `bans` list in deny.toml is what enforces "no OpenSSL under any
@@ -484,70 +483,24 @@ jobs:
     name: Helm Chart Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
           version: 'v3.14.0'
-      - name: Lint Helm chart
-        run: helm lint charts/rustberg
-      # Rendered per backend with valid values (the chart refuses invalid ones),
-      # then the expected objects are asserted. `helm template` parses what it
-      # renders; `kubectl --dry-run` would need a cluster this runner lacks.
-      - name: Template each backend
-        run: |
-          set -euo pipefail
-          render() {
-            name=$1; shift
-            echo "── $name ──"
-            out=$(helm template rustberg charts/rustberg "$@")
-            for kind in Deployment Service ServiceAccount; do
-              if ! grep -q "^kind: $kind$" <<<"$out"; then
-                echo "::error::$name rendered no $kind"
-                exit 1
-              fi
-            done
-            echo "ok"
-          }
-          render postgres \
-            --set rustberg.catalog.backend=postgres \
-            --set rustberg.catalog.postgres.dsn=postgres://u:p@db:5432/rustberg
-          render redb \
-            --set rustberg.catalog.backend=redb \
-            --set replicaCount=1 \
-            --set persistence.enabled=true
-      # The guard rails are load-bearing, so each one is asserted rather than
-      # assumed: a chart that silently rendered these would produce a deployment
-      # that cannot start.
-      - name: Refuse configurations that cannot work
-        run: |
-          set -uo pipefail
-          refuses() {
-            name=$1; shift
-            if helm template rustberg charts/rustberg "$@" > /dev/null 2>&1; then
-              echo "::error::the chart rendered $name, which cannot start"
-              exit 1
-            fi
-            echo "refused: $name"
-          }
-          refuses "postgres without a database" \
-            --set rustberg.catalog.backend=postgres
-          refuses "redb with two replicas" \
-            --set rustberg.catalog.backend=redb \
-            --set persistence.enabled=true \
-            --set replicaCount=2
-          refuses "redb without persistence" \
-            --set rustberg.catalog.backend=redb \
-            --set replicaCount=1
+      - name: Lint, render, and refuse what cannot work
+        run: .github/chart-test.sh
 
   benchmarks:
     name: Benchmarks
     runs-on: ubuntu-latest
     needs: [test-linux, test-trino-integration]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false
@@ -581,15 +534,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: [quick-checks]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ubuntu-cargo
           save-if: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: grcov
       - name: Run tests with coverage
@@ -599,7 +553,7 @@ jobs:
         run: |
           grcov . --binary-path ./target/debug/ -s . -t lcov --branch --ignore-not-existing --ignore '../*' --ignore "/*" -o coverage.lcov
       - name: Upload coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           files: coverage.lcov
           fail_ci_if_error: false

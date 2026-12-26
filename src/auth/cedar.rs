@@ -89,8 +89,9 @@ namespace Rustberg {
   entity Table in [Namespace] { tenant: String } tags String;
   entity View in [Namespace] { tenant: String };
 
-  // The tenant's policy set: read with Read, changed with Manage. Policy is a
-  // protected resource like any other, or the model is circular.
+  // The one policy set, under the operator's tenant: read with Read, changed
+  // with Manage. Policy is a protected resource like any other, or the model is
+  // circular.
   entity PolicySet in [Tenant] { tenant: String };
 
   action Read, List, Create, Update, Delete, Manage
@@ -156,7 +157,6 @@ pub const COLUMN_MASK_ANNOTATION: &str = "column_mask";
 /// a permit carrying either is a masking permit.
 pub const MASK_LABEL_ANNOTATION: &str = "mask_label";
 
-/// Authorizer backed by a Cedar policy set.
 /// How deep a policy's expressions may nest. Generous for anything a person
 /// writes, and far below the depth at which Cedar's recursive parser,
 /// validator and evaluator would exhaust the stack — the management API takes
@@ -175,6 +175,7 @@ pub struct NamedPrincipals {
     pub groups: std::collections::BTreeSet<String>,
 }
 
+/// Authorizer backed by a Cedar policy set.
 pub struct CedarAuthorizer {
     engine: CedarEngine,
     policies: PolicySet,
@@ -182,6 +183,8 @@ pub struct CedarAuthorizer {
     /// Content-derived identifier for this policy set, recorded with every
     /// audited decision. Computed once; read on every request.
     policy_set_version: String,
+    /// Whether any policy reads a table's tags. See [`Authorizer::reads_tags`].
+    reads_tags: bool,
 }
 
 impl std::fmt::Debug for CedarAuthorizer {
@@ -237,6 +240,9 @@ impl CedarAuthorizer {
             policies,
             schema,
             policy_set_version: Self::compute_policy_set_version(policy_src),
+            // The two operators that read a tag are identifiers, which Cedar
+            // cannot spell any other way. A mention in a comment costs a read.
+            reads_tags: policy_src.contains("hasTag") || policy_src.contains("getTag"),
         };
         authorizer.warn_broad_permits();
         Ok(authorizer)
@@ -368,10 +374,6 @@ impl CedarAuthorizer {
             .collect()
     }
 
-    /// Whether the policy set contains no policies at all.
-    ///
-    /// Such a set denies everything, which is correct for a *fixed-answer*
-    /// authorizer and a startup failure for a real deployment: it accepts
     /// The principals this policy set scopes to by name, read from Cedar's own
     /// policy AST — never by matching text.
     ///
@@ -407,7 +409,10 @@ impl CedarAuthorizer {
         named
     }
 
-    /// nobody, including anyone trying to repair it.
+    /// Whether the policy set contains no policies at all.
+    ///
+    /// Such a set denies everything, which is a startup failure for a real
+    /// deployment: it accepts nobody, including anyone trying to repair it.
     pub fn is_empty(&self) -> bool {
         self.policies.policies().count() == 0
     }
@@ -934,6 +939,10 @@ impl Authorizer for CedarAuthorizer {
     fn policy_set_version(&self) -> Option<String> {
         Some(self.policy_set_version.clone())
     }
+
+    fn reads_tags(&self) -> bool {
+        self.reads_tags
+    }
 }
 
 #[cfg(test)]
@@ -963,6 +972,22 @@ mod tests {
             CedarAuthorizer::new(&shallow).is_ok(),
             "ordinary nesting loads"
         );
+    }
+
+    /// Labels cost a catalog read per listed table, so a policy set that never
+    /// looks at one must say so — and one that does must never be missed.
+    #[test]
+    fn a_policy_set_knows_whether_it_reads_tags() {
+        let reads = |source: &str| CedarAuthorizer::new(source).unwrap().reads_tags();
+        assert!(!reads(DEFAULT_POLICIES));
+        assert!(reads(
+            r#"forbid(principal, action, resource is Rustberg::Table)
+                 when { resource . hasTag ("tier") };"#
+        ));
+        assert!(reads(
+            r#"forbid(principal, action, resource is Rustberg::Table)
+                 unless { resource.hasTag("a") && resource.getTag("a") == "b" };"#
+        ));
     }
 
     #[test]

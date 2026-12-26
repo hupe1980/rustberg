@@ -1,73 +1,34 @@
 //! Conditional table loading: `ETag`, `If-None-Match`, and `304 Not Modified`.
 //!
-//! # What this buys
-//!
-//! `loadTable` is the single most repeated call an engine makes — every query
-//! plan starts with one — and the response is the entire table metadata
-//! document. On a table with a long snapshot history that is megabytes, resent
-//! in full each time, almost always unchanged.
-//!
-//! The Iceberg REST spec closes that with ordinary HTTP conditional requests: a
-//! server returns an `ETag` identifying the metadata version, the client echoes
-//! it back in `If-None-Match`, and an unchanged table answers `304 Not
-//! Modified` with no body at all.
+//! `loadTable` is the call an engine repeats most, and its answer is the whole
+//! metadata document: megabytes on a table with a long history, almost always
+//! unchanged. A client that echoes the `ETag` in `If-None-Match` gets a `304`
+//! with no body instead.
 //!
 //! # What the tag is derived from
 //!
-//! The metadata location, because it already *is* the version identifier: every
-//! commit writes a new file under a fresh UUID and swaps the pointer, so two
-//! reads share a location exactly when they share the metadata.
+//! A hash over everything that decides the document's content:
 //!
-//! It is hashed rather than sent literally. A location is a storage path — a
-//! bucket name and layout the client has no business learning from a cache
-//! header, and one that would be echoed back through proxies and logs.
+//! - **The metadata location.** Every commit writes a new file and swaps the
+//!   pointer, so two reads share a location exactly when they share the metadata.
+//!   It is hashed because it is a storage path, which a client need not learn from
+//!   a cache header.
+//! - **The snapshot scope.** A client holding the pruned `?snapshots=refs`
+//!   document must not be told the full one is "not modified".
+//! - **Whether remote signing was asked for.** The signer block is stable, but a
+//!   response carrying it is a different document. The tag follows the *request*,
+//!   not the outcome, so it stays correct when signing is configured later.
+//! - **The caller's restrictions**, by [`crate::auth::Obligations::fingerprint`].
+//!   Two callers restricted differently receive different documents. Obligations
+//!   are known from the policy decision, before the metadata is fetched, so a
+//!   `304` still costs one pointer lookup.
 //!
-//! The snapshot scope is folded into the hash as well, and it has to be. A
-//! client that fetched `?snapshots=refs` holds a *pruned* document; if it then
-//! asked for the full one while echoing that tag, a location-only tag would
-//! match and it would be told "not modified" — leaving it with the pruned copy
-//! and no way to discover the difference. Different content, different tag.
+//! # Vended credentials have no tag
 //!
-//! # Delegation decides whether there is a tag at all
+//! A credential is minted per request and expires, and a `304` has no body to
+//! carry one. So [`etag_for`] returns `None` and the load is unconditional.
 //!
-//! `loadTable` does not always return only metadata. When the client asks for
-//! `X-Iceberg-Access-Delegation`, the same response carries storage access, and
-//! that changes the question this module answers.
-//!
-//! **Vended credentials make the response uncacheable.** A credential is minted
-//! per request and expires; a `304` carries no body, so a client that echoed a
-//! tag and asked for credentials in the same breath would be told "unchanged"
-//! and handed nothing to read the table with. There is no tag that fixes this,
-//! because the correct answer is that this representation has no stable
-//! identity — so [`etag_for`] returns `None` and the load is unconditional.
-//!
-//! **Remote signing is stable, and therefore folded in.** The signer block is
-//! derived from the table's identity, not from a secret, so it caches — but a
-//! response carrying it is a *different document* from one that does not, and a
-//! shared tag would let a client that switched on signing be told its unsigned
-//! copy was still current. Same hazard as the snapshot scope, same fix.
-//!
-//! It is folded in on the strength of what the client *asked for*, not what the
-//! response turned out to contain. A deployment that does not offer signing
-//! returns the same bytes either way, so the two tags name identical documents
-//! — which costs one extra full load in a case nobody hits, and buys a rule that
-//! does not silently start colliding the day signing is configured.
-//!
-//! **And so are the restrictions — which ones, not merely whether.** A table
-//! carrying a `@row_filter` or a `@column_mask` drops the signer block *and*
-//! carries `read-restrictions`, so the filter and the masks are in the document.
-//! Two callers restricted differently receive two different documents, and a tag
-//! naming only *restricted* would collide them.
-//!
-//! So [`crate::auth::Obligations::fingerprint`] is folded in. It digests the
-//! obligations rather than the resolved restrictions, which is what keeps the
-//! cheap path: obligations are known from the policy decision, before the
-//! metadata document is fetched, so a `304` still costs one pointer lookup.
-//!
-//! `Cache-Control: private` keeps a shared proxy out of it, so this is not a
-//! poisoning the server can be talked into. The case it costs is a client
-//! multiplexing identities against one cache — a query engine's coordinator is
-//! exactly that.
+//! `Cache-Control: private` keeps shared proxies out of all of this.
 
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
@@ -322,8 +283,7 @@ mod tests {
     }
 
     /// A restricted caller is refused delegation, so its response drops the
-    /// signer block a permitted one receives — two documents, and before this
-    /// they shared a validator.
+    /// signer block a permitted one receives: two documents, so two validators.
     #[test]
     fn a_restricted_caller_does_not_share_a_tag_with_an_unrestricted_one() {
         let signing = AccessDelegation {
