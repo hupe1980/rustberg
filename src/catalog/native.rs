@@ -218,29 +218,19 @@ impl Prepared {
     }
 }
 
-pub(super) fn not_found(kind: Kind, ident: &TableIdent) -> Error {
-    let what = match kind {
-        Kind::Table => "Table",
-        Kind::View => "View",
-    };
-    Error::new(
-        ErrorKind::TableNotFound,
-        format!("{what} not found: {ident}"),
-    )
+// The message of a not-found or already-exists error is the name alone: the
+// REST error adds the sentence clients match on ("Table does not exist: …").
+
+pub(super) fn not_found(ident: &TableIdent) -> Error {
+    Error::new(ErrorKind::TableNotFound, ident.to_string())
 }
 
 pub(super) fn name_taken(ident: &TableIdent) -> Error {
-    Error::new(
-        ErrorKind::TableAlreadyExists,
-        format!("A table or view named {ident} already exists"),
-    )
+    Error::new(ErrorKind::TableAlreadyExists, ident.to_string())
 }
 
 pub(super) fn namespace_not_found(ns: &NamespaceIdent) -> Error {
-    Error::new(
-        ErrorKind::NamespaceNotFound,
-        format!("Namespace not found: {}", ns.join(".")),
-    )
+    Error::new(ErrorKind::NamespaceNotFound, ns.join("."))
 }
 
 /// Runs `attempt` until it does not lose a race, for a bounded number of tries.
@@ -304,7 +294,7 @@ trait Protocol: Registry {
         let location = self
             .pointer(Kind::Table, table)
             .await?
-            .ok_or_else(|| not_found(Kind::Table, table))?;
+            .ok_or_else(|| not_found(table))?;
         let metadata = self.read_table(&location).await?;
         self.table(table.clone(), metadata, location)
     }
@@ -358,7 +348,7 @@ trait Protocol: Registry {
     async fn require_entry(&self, kind: Kind, ident: &TableIdent) -> Result<()> {
         match self.pointer(kind, ident).await? {
             Some(_) => Ok(()),
-            None => Err(not_found(kind, ident)),
+            None => Err(not_found(ident)),
         }
     }
 
@@ -500,7 +490,7 @@ trait Protocol: Registry {
                     ));
                 }
             },
-            None => return Err(not_found(Kind::Table, ident)),
+            None => return Err(not_found(ident)),
         };
 
         let base = match self.read_table(&base_location).await {
@@ -844,7 +834,7 @@ impl<R: Registry> CatalogStore for R {
         let location = self
             .pointer(Kind::View, view)
             .await?
-            .ok_or_else(|| not_found(Kind::View, view))?;
+            .ok_or_else(|| not_found(view))?;
         let metadata = self.read_view(&location).await?;
         Ok((location, metadata))
     }
@@ -918,7 +908,7 @@ impl<R: Registry> CatalogStore for R {
         // Asked here as well as in the swap, so a commit that already lost
         // writes no file.
         match self.pointer(Kind::View, view).await? {
-            None => return Err(not_found(Kind::View, view)),
+            None => return Err(not_found(view)),
             Some(current) if current != expected_metadata_location => {
                 return Err(lost_race(view));
             }

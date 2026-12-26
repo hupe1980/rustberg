@@ -2651,6 +2651,100 @@ async fn test_commit_to_missing_table_is_404() {
     assert!(body.contains("NoSuchTableException"), "{body}");
 }
 
+/// Clients match on the sentence an error starts with, so it is the spec
+/// implementation's sentence and then the name, once.
+#[tokio::test]
+async fn test_error_messages_are_the_sentence_and_the_name() {
+    let (app, _state) = create_test_app_no_auth().await;
+    let commit = serde_json::json!({
+        "requirements": [],
+        "updates": [{ "action": "set-properties", "updates": { "a": "b" } }]
+    });
+    let table = serde_json::json!({
+        "name": "t",
+        "schema": { "type": "struct", "fields": [
+            { "id": 1, "name": "id", "type": "long", "required": true }
+        ] }
+    });
+    let rename = serde_json::json!({
+        "source": { "namespace": ["msg"], "name": "gone" },
+        "destination": { "namespace": ["msg"], "name": "new" }
+    });
+    let namespace = serde_json::json!({ "namespace": ["msg"] });
+
+    for (method, uri, body, expected) in [
+        (Method::POST, "/v1/namespaces", Some(&namespace), None),
+        (
+            Method::POST,
+            "/v1/namespaces/msg/tables",
+            Some(&table),
+            None,
+        ),
+        (
+            Method::POST,
+            "/v1/namespaces",
+            Some(&namespace),
+            Some("Namespace already exists: msg"),
+        ),
+        (
+            Method::POST,
+            "/v1/namespaces/msg/tables",
+            Some(&table),
+            Some("Table already exists: msg.t"),
+        ),
+        (
+            Method::POST,
+            "/v1/namespaces/nowhere/tables",
+            Some(&table),
+            Some("Namespace does not exist: nowhere"),
+        ),
+        (
+            Method::GET,
+            "/v1/namespaces/nowhere",
+            None,
+            Some("Namespace does not exist: nowhere"),
+        ),
+        (
+            Method::POST,
+            "/v1/namespaces/msg/tables/gone",
+            Some(&commit),
+            Some("Table does not exist: msg.gone"),
+        ),
+        (
+            Method::GET,
+            "/v1/namespaces/msg/tables/gone",
+            None,
+            Some("Table does not exist: msg.gone"),
+        ),
+        (
+            Method::DELETE,
+            "/v1/namespaces/msg/tables/gone",
+            None,
+            Some("Table does not exist: msg.gone"),
+        ),
+        (
+            Method::POST,
+            "/v1/tables/rename",
+            Some(&rename),
+            Some("Table does not exist: msg.gone"),
+        ),
+        (
+            Method::GET,
+            "/v1/namespaces/msg/views/gone",
+            None,
+            Some("View does not exist: msg.gone"),
+        ),
+    ] {
+        let (status, answer) = make_request(&app, method.clone(), uri, None, body.cloned()).await;
+        let Some(expected) = expected else {
+            assert!(status.is_success(), "{method} {uri}: {answer}");
+            continue;
+        };
+        let answer: serde_json::Value = serde_json::from_str(&answer).expect("a JSON error");
+        assert_eq!(answer["error"]["message"], expected, "{method} {uri}");
+    }
+}
+
 /// `parent` is a unit-separator-encoded multi-level namespace, not one level.
 #[tokio::test]
 async fn test_list_namespaces_parent_is_multi_level() {

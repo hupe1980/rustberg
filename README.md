@@ -14,7 +14,7 @@ rule that decided it. Cedar policy on every request; one Rust binary.
 [API reference](https://hupe1980.github.io/rustberg/docs/api/) ·
 [Security](https://hupe1980.github.io/rustberg/docs/security/)
 
-<img src="https://img.shields.io/badge/tests-1330%20%2B%20110%20console%20%2B%2073%20client-brightgreen" alt="1330 Rust tests, 110 console tests, 73 client conformance tests">
+<img src="https://img.shields.io/badge/tests-1331%20%2B%20110%20console%20%2B%2073%20client-brightgreen" alt="1331 Rust tests, 110 console tests, 73 client conformance tests">
 <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden">
 <img src="https://img.shields.io/badge/binary-~25%20MB-blue" alt="~25 MB binary">
 <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="Apache-2.0 OR MIT">

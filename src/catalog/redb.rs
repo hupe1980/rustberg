@@ -605,7 +605,7 @@ impl Registry for RedbCatalog {
                 {
                     return Err(Error::new(
                         ErrorKind::NamespaceNotFound,
-                        format!("Parent namespace not found: {parent_display}"),
+                        parent_display.clone(),
                     ));
                 }
 
@@ -834,8 +834,7 @@ impl Registry for RedbCatalog {
                 }
 
                 let mut table = txn.open_table(entries(kind)).map_err(db_err)?;
-                let mut record =
-                    read_record(&table, &src_key)?.ok_or_else(|| not_found(kind, &src))?;
+                let mut record = read_record(&table, &src_key)?.ok_or_else(|| not_found(&src))?;
                 record.namespace = dest.namespace().as_ref().clone();
                 record.name = dest.name().to_string();
 
@@ -866,7 +865,7 @@ impl Registry for RedbCatalog {
             let txn = db.begin_write().map_err(db_err)?;
             {
                 let mut table = txn.open_table(entries(kind)).map_err(db_err)?;
-                let record = read_record(&table, &key)?.ok_or_else(|| not_found(kind, &ident))?;
+                let record = read_record(&table, &key)?.ok_or_else(|| not_found(&ident))?;
                 if expected.is_some_and(|expected| expected != record.metadata_location) {
                     return Err(lost_race(&ident));
                 }

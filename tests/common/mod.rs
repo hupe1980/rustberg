@@ -9,14 +9,8 @@
 //! handles `409 Conflict` from the embedded catalog gets `500` from the
 //! clustered one and treats a routine refusal as a server fault.
 //!
-//! That is not hypothetical: `drop_namespace` on a non-empty namespace returned
-//! `PreconditionFailed` (409) from redb and `Unexpected` (500) from Postgres.
-//! Each backend had its own test, each asserted only that *an* error came back,
-//! and the divergence sat between them where no single test could see it.
-//!
 //! So the contract lives here once, and both backends run it. Assertions are on
-//! [`ErrorKind`] rather than message text, because the kind is what becomes a
-//! status code — a message can be reworded freely, a kind cannot.
+//! [`ErrorKind`], because the kind is what becomes a status code.
 //!
 //! # Adding a backend
 //!

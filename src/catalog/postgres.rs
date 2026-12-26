@@ -678,12 +678,9 @@ impl Registry for PostgresCatalog {
             if is_foreign_key_violation(&e) {
                 Error::new(
                     ErrorKind::NamespaceNotFound,
-                    format!(
-                        "Parent namespace not found: {}",
-                        parent
-                            .as_deref()
-                            .map_or_else(String::new, Self::key_to_display)
-                    ),
+                    parent
+                        .as_deref()
+                        .map_or_else(String::new, Self::key_to_display),
                 )
             } else {
                 sql_err(e)
@@ -892,7 +889,7 @@ impl Registry for PostgresCatalog {
             .await
             .map_err(sql_err)?;
             if moved.rows_affected() == 0 {
-                return Err(not_found(kind, src));
+                return Err(not_found(src));
             }
         }
 
@@ -922,7 +919,7 @@ impl Registry for PostgresCatalog {
         .await
         .map_err(sql_err)?;
         let Some((current,)) = current else {
-            return Err(not_found(kind, ident));
+            return Err(not_found(ident));
         };
         if expected.is_some_and(|expected| expected != current) {
             return Err(lost_race(ident));
