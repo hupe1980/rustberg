@@ -51,9 +51,10 @@ struct Cli {
     #[arg(long, env = "RUSTBERG_CATALOG_URL")]
     catalog_url: Option<String>,
 
-    /// Default tenant ID
-    #[arg(short, long, env = "RUSTBERG_TENANT_ID", default_value = "default")]
-    tenant_id: String,
+    /// The operator's tenant: whose callers administer policy, and where a
+    /// credential that names no tenant belongs (default: "default")
+    #[arg(short, long, env = "RUSTBERG_TENANT_ID")]
+    tenant_id: Option<String>,
 
     /// Disable authentication (NOT RECOMMENDED - for development only)
     /// Authentication is enabled by default for security.
@@ -66,9 +67,10 @@ struct Cli {
     #[arg(long, env = "RUSTBERG_DEV")]
     dev: bool,
 
-    /// Log level
-    #[arg(long, env = "RUST_LOG", default_value = DEFAULT_LOG_LEVEL)]
-    log_level: String,
+    /// Log level, or a full filter such as `rustberg=debug,hyper=warn`
+    /// (default: info)
+    #[arg(long, env = "RUST_LOG")]
+    log_level: Option<String>,
 
     // =========================================================================
     // TLS Configuration
@@ -135,7 +137,7 @@ enum Commands {
 
     /// Generate a sample configuration file
     GenerateConfig {
-        /// Output file path (default: stdout)
+        /// Output file path, which must not exist yet (default: stdout)
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -161,8 +163,34 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() {
+/// Stack of the thread everything but a request runs on.
+const STACK: usize = 8 * 1024 * 1024;
+
+/// Runs [`run`] on a thread of its own rather than the process's first one.
+///
+/// Cedar asks how much stack is left before it checks or evaluates a policy. In
+/// a musl build, which the image and the Linux releases are, the first thread
+/// reports only what it has touched so far, and a policy read at startup is
+/// refused for want of a stack that is there.
+fn main() {
+    let program = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("start the async runtime")
+                .block_on(run());
+        })
+        .expect("start the main thread");
+    // The panic hook has already said what happened.
+    if program.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+async fn run() {
     let mut cli = Cli::parse();
 
     // The configuration file is read *before* logging is initialised, because
@@ -188,9 +216,10 @@ async fn main() {
     // level that buries the table the command exists to print under several
     // hundred lines of its own scaffolding. `--log-level` still wins, for
     // debugging the harness itself.
-    let level = match (&cli.command, std::env::var_os("RUST_LOG")) {
-        (Some(Commands::Bench { .. }), None) => "error",
-        _ => cli.log_level.as_str(),
+    let level = match (&cli.log_level, &cli.command) {
+        (Some(level), _) => level.as_str(),
+        (None, Some(Commands::Bench { .. })) => "error",
+        (None, _) => logging.level.as_str(),
     };
     init_logging(&logging, level);
 
@@ -250,14 +279,15 @@ async fn main() {
                 return;
             }
             Commands::Healthcheck { url } => {
-                let (_, port) = bind_address(cli.host.as_deref(), cli.port, file_config.as_ref());
+                let (host, port) =
+                    bind_address(cli.host.as_deref(), cli.port, file_config.as_ref());
                 // Whatever this server was told to serve is what is probed, so
                 // the check cannot disagree with the server it is checking.
                 let plain = matches!(
                     transport(&cli.tls(), file_config.as_ref().map(|c| &c.tls), cli.dev),
                     Ok(Transport::Plain)
                 );
-                run_healthcheck(url.as_deref(), port, plain).await;
+                run_healthcheck(url.as_deref(), &quickstart_base_url(&host, port, !plain)).await;
                 return;
             }
             Commands::Bench { iterations } => {
@@ -267,80 +297,36 @@ async fn main() {
         }
     }
 
-    // Security validation (secure by default)
-    let cors_config = file_config.as_ref().map(|c| &c.server.cors);
-    // Only an explicit `*` counts. With no config file there is no CORS policy
-    // at all, which permits no origin — so the default configuration starts in
-    // the default mode.
-    let has_wildcard_cors = cors_config
-        .map(|c| c.allowed_origins.iter().any(|o| o == "*"))
-        .unwrap_or(false);
-
+    let settings = match settings(&cli, file_config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => {
+            tracing::error!("❌ Failed to start: {e}");
+            std::process::exit(1);
+        }
+    };
     if cli.dev {
-        tracing::warn!("⚠️  Running in DEVELOPMENT mode - security requirements relaxed");
-
-        if has_wildcard_cors {
-            tracing::warn!("   CORS allows all origins (\"*\")");
+        tracing::warn!("⚠️  Development mode: security requirements relaxed");
+        if settings.catalog_url.is_none() {
+            tracing::warn!("⚠️  Ephemeral catalog: discarded on shutdown");
         }
-        if cli.no_auth {
-            tracing::warn!("   Authentication DISABLED");
-        }
-    } else {
-        // Production mode (default) - enforce security
-        tracing::info!("🔒 Running in PRODUCTION mode (default) - enforcing security requirements");
-
-        // Check CORS configuration
-        if has_wildcard_cors {
-            tracing::error!("❌ CORS allows all origins (\"*\") - not allowed in production");
-            tracing::error!("   Configure server.cors.allowed_origins in your config file");
-            tracing::error!("   Example: allowed_origins = [\"https://your-domain.com\"]");
-            tracing::error!("   Use --dev to bypass this check for local development");
-            std::process::exit(1);
-        }
-
-        // Check authentication
-        if cli.no_auth {
-            tracing::error!("❌ --no-auth is not allowed in production mode");
-            tracing::error!("   Use --dev to bypass this check for local development");
-            std::process::exit(1);
-        }
-
-        tracing::info!("✅ Security checks passed");
     }
-
-    // Resolve where the catalog lives. CLI wins over the config file; if neither
-    // names a location the server has nowhere durable to write, which is a
-    // startup error rather than a silent temp directory that discards every
-    // table on restart. --dev opts into the ephemeral catalog explicitly.
-    let catalog_url: Option<String> = cli
-        .catalog_url
-        .clone()
-        .or_else(|| file_config.as_ref().map(|c| c.storage.catalog_url.clone()));
-
-    if catalog_url.is_none() && !cli.dev {
-        tracing::error!("❌ No catalog location configured");
-        tracing::error!(
-            "   Set --catalog-url file:///var/lib/rustberg/data (or RUSTBERG_CATALOG_URL),"
-        );
-        tracing::error!("   or storage.catalog_url in a config file.");
-        tracing::error!("   Use --dev for an ephemeral catalog discarded on shutdown.");
-        std::process::exit(1);
-    }
-
-    let tls_config = match transport(&cli.tls(), file_config.as_ref().map(|c| &c.tls), cli.dev) {
-        Ok(Transport::Plain) => {
+    let Settings {
+        host,
+        port,
+        tenant_id,
+        catalog_url,
+        transport,
+    } = settings;
+    let tls_config = match transport {
+        Transport::Plain => {
             tracing::warn!(
                 "⚠️  Serving plain HTTP: credentials cross the network in the clear unless \
                  something in front of this server terminates TLS."
             );
             None
         }
-        Ok(Transport::Certificate(config)) => Some(config),
-        Ok(Transport::SelfSigned) => Some(self_signed(cli.host.as_deref(), file_config.as_ref())),
-        Err(e) => {
-            tracing::error!("❌ Failed to start: {e}");
-            std::process::exit(1);
-        }
+        Transport::Certificate(config) => Some(config),
+        Transport::SelfSigned => Some(self_signed(&host)),
     };
 
     // A CloudEvent per table change, when `[events]` is configured. Started
@@ -360,7 +346,7 @@ async fn main() {
     };
 
     let mut builder = App::builder()
-        .with_default_tenant_id(&cli.tenant_id)
+        .with_default_tenant_id(&tenant_id)
         .with_auditor(build_auditor(file_config.as_ref().map(|c| &c.audit)))
         // `[rate_limit]`'s defaults hold with or without a file to write it in.
         .with_rate_limit_config(
@@ -379,7 +365,6 @@ async fn main() {
     }
     builder = apply_config(builder, file_config.as_ref(), cli.warehouse.as_deref());
 
-    let (host, port) = bind_address(cli.host.as_deref(), cli.port, file_config.as_ref());
     if cli.no_auth {
         tracing::warn!("⚠️  Authentication DISABLED via --no-auth - NOT SUITABLE FOR PRODUCTION!");
         tracing::warn!("⚠️  Any client can read and change everything without credentials.");
@@ -395,7 +380,7 @@ async fn main() {
             let persistent = catalog_url.as_deref().is_some_and(|url| url != "memory://");
             // The address about to be served, so the printed `curl` can be pasted.
             let base = quickstart_base_url(&host, port, tls_config.is_some());
-            keys.push(bootstrap_admin_key(&cli.tenant_id, persistent, &base));
+            keys.push(bootstrap_admin_key(&tenant_id, persistent, &base));
         }
         builder = builder.with_api_keys(keys);
     }
@@ -448,6 +433,80 @@ impl Cli {
             insecure_http: self.insecure_http,
         }
     }
+}
+
+/// Everything that decides whether this server may start, and where it listens:
+/// the flags, then the file, then the defaults.
+#[derive(Debug)]
+struct Settings {
+    host: String,
+    port: u16,
+    tenant_id: String,
+    /// `None` only under `--dev`: an ephemeral catalog.
+    catalog_url: Option<String>,
+    transport: Transport,
+}
+
+/// Resolves [`Settings`], or says what has to be written down first.
+///
+/// One function without side effects, so the commands and configuration files
+/// in the documentation are tested against the refusals an operator meets.
+fn settings(
+    cli: &Cli,
+    file: Option<&rustberg::config::RustbergConfig>,
+) -> Result<Settings, String> {
+    if !cli.dev {
+        if file.is_some_and(|f| f.server.cors.allowed_origins.iter().any(|o| o == "*")) {
+            return Err(
+                "server.cors.allowed_origins = [\"*\"] is allowed only with --dev. Name the \
+                 origins, for example [\"https://dashboard.example.com\"]."
+                    .to_string(),
+            );
+        }
+        if cli.no_auth {
+            return Err("--no-auth is allowed only with --dev".to_string());
+        }
+    }
+
+    let catalog_url = cli
+        .catalog_url
+        .clone()
+        .or_else(|| file.and_then(|f| f.storage.catalog_url.clone()));
+    let warehouse = cli
+        .warehouse
+        .as_ref()
+        .or_else(|| file.and_then(|f| f.storage.warehouse_location.as_ref()));
+    // Defaulting either to a temporary directory would lose the operator's
+    // tables on the next restart, so only `--dev` may.
+    if !cli.dev {
+        if catalog_url.is_none() {
+            return Err(
+                "no catalog location. Set --catalog-url or [storage] catalog_url, for \
+                 example file:///var/lib/rustberg/data. --dev uses one that is discarded on \
+                 shutdown."
+                    .to_string(),
+            );
+        }
+        if warehouse.is_none() {
+            return Err("no warehouse location. Set --warehouse or [storage] \
+                 warehouse_location, for example s3://my-bucket/warehouse. --dev uses a \
+                 temporary directory."
+                .to_string());
+        }
+    }
+
+    let (host, port) = bind_address(cli.host.as_deref(), cli.port, file);
+    Ok(Settings {
+        host,
+        port,
+        tenant_id: cli
+            .tenant_id
+            .clone()
+            .or_else(|| file.and_then(|f| f.server.tenant_id.clone()))
+            .unwrap_or_else(|| DEFAULT_TENANT.to_string()),
+        catalog_url,
+        transport: transport(&cli.tls(), file.map(|f| &f.tls), cli.dev)?,
+    })
 }
 
 /// How this server is reached.
@@ -506,15 +565,12 @@ fn transport(
 }
 
 /// The certificate `--dev` serves when none was given.
-fn self_signed(
-    cli_host: Option<&str>,
-    file: Option<&rustberg::config::RustbergConfig>,
-) -> TlsConfig {
+fn self_signed(host: &str) -> TlsConfig {
     #[cfg(feature = "tls")]
-    let generated = generate_dev_certificate(&bind_host(cli_host, file));
+    let generated = generate_dev_certificate(host);
     #[cfg(not(feature = "tls"))]
     let generated: Result<TlsConfig, String> = {
-        let _ = (cli_host, file);
+        let _ = host;
         Err("this binary was built without the `tls` feature".to_string())
     };
 
@@ -589,19 +645,14 @@ fn bind_address(
     cli_port: Option<u16>,
     file: Option<&rustberg::config::RustbergConfig>,
 ) -> (String, u16) {
-    let host = bind_host(cli_host, file);
+    let host = cli_host
+        .map(str::to_string)
+        .or_else(|| file.map(|config| config.server.host.clone()))
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let port = cli_port
         .or_else(|| file.map(|config| config.server.port))
         .unwrap_or(DEFAULT_PORT);
     (host, port)
-}
-
-/// The host half, which the TLS certificate generator also needs.
-fn bind_host(cli_host: Option<&str>, file: Option<&rustberg::config::RustbergConfig>) -> String {
-    cli_host
-        .map(str::to_string)
-        .or_else(|| file.map(|config| config.server.host.clone()))
-        .unwrap_or_else(|| DEFAULT_HOST.to_string())
 }
 
 /// Applies the settings that do not depend on how a caller is identified.
@@ -730,7 +781,7 @@ fn build_auditor(config: Option<&rustberg::config::AuditConfig>) -> Arc<Auditor>
     Arc::new(auditor)
 }
 
-/// Installs the tracing subscriber from `[logging]`, with `--log-level` on top.
+/// Installs the tracing subscriber from `[logging]`, at the level `directive`.
 ///
 /// # Application logs go to stderr
 ///
@@ -739,21 +790,8 @@ fn build_auditor(config: Option<&rustberg::config::AuditConfig>) -> Arc<Auditor>
 /// stdout, so the subscriber is pointed at stderr explicitly — where a
 /// diagnostic belongs anyway. Getting it wrong is invisible from inside the
 /// server and shows up only in whatever consumes the trail.
-///
-/// # Precedence
-///
-/// `--log-level`/`RUST_LOG` wins over the file when it was actually supplied,
-/// and the file wins over the built-in default. Clap cannot distinguish "not
-/// passed" from "passed the default value", so the comparison against the
-/// default is what makes the file's setting reachable at all.
-fn init_logging(config: &rustberg::config::LoggingConfig, cli_level: &str) {
+fn init_logging(config: &rustberg::config::LoggingConfig, directive: &str) {
     use tracing_subscriber::{EnvFilter, fmt};
-
-    let directive = if cli_level == DEFAULT_LOG_LEVEL {
-        config.level.as_str()
-    } else {
-        cli_level
-    };
 
     // `EnvFilter` rather than a bare level, so `RUST_LOG=rustberg=debug,hyper=warn`
     // — the syntax every Rust operator already knows — works. A directive that
@@ -761,7 +799,7 @@ fn init_logging(config: &rustberg::config::LoggingConfig, cli_level: &str) {
     // at the wrong verbosity is how a diagnostic session goes in circles.
     let filter = EnvFilter::try_new(directive).unwrap_or_else(|e| {
         eprintln!("Invalid log filter '{directive}' ({e}); falling back to 'info'");
-        EnvFilter::new(DEFAULT_LOG_LEVEL)
+        EnvFilter::new("info")
     });
 
     let span_events = if config.with_span_events {
@@ -782,26 +820,20 @@ fn init_logging(config: &rustberg::config::LoggingConfig, cli_level: &str) {
     }
 }
 
-/// The `--log-level` default, and the fallback for an unparseable filter.
 /// Bind address when neither a flag nor the configuration file names one.
 const DEFAULT_HOST: &str = "0.0.0.0";
 
 /// Bind port when neither a flag nor the configuration file names one.
 const DEFAULT_PORT: u16 = 8000;
 
-const DEFAULT_LOG_LEVEL: &str = "info";
+/// The operator's tenant when neither a flag nor the file names one.
+const DEFAULT_TENANT: &str = "default";
 
 /// Generates a new API key and prints it.
 fn generate_api_key(name: &str, tenant: &str, roles_str: &str, description: Option<&str>) {
     let roles: Vec<String> = roles_str.split(',').map(|s| s.trim().to_string()).collect();
 
-    let mut builder = ApiKeyBuilder::new(name, tenant).with_roles(roles);
-
-    if let Some(desc) = description {
-        builder = builder.with_description(desc);
-    }
-
-    let (key, plaintext) = builder.build();
+    let (key, plaintext) = ApiKeyBuilder::new(name, tenant).with_roles(roles).build();
     let env: String = std::iter::once("RUSTBERG_KEY_".to_string())
         .chain(key.name.chars().map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -816,7 +848,7 @@ fn generate_api_key(name: &str, tenant: &str, roles_str: &str, description: Opti
     println!("\n✅ API key `{}` — shown once, store it now:\n", key.name);
     println!("export {env}=\"{}\"\n", plaintext.as_str());
     println!("Then add it to the configuration:\n");
-    if let Some(desc) = &key.description {
+    if let Some(desc) = description {
         println!("# {desc}");
     }
     println!("[[server.auth.api_keys]]");
@@ -890,26 +922,27 @@ fn generate_dev_certificate(host: &str) -> Result<TlsConfig, String> {
     })
 }
 
-/// Generates a sample configuration file.
+/// The commented example this repository ships, which is also what the
+/// documentation and its tests read.
+const EXAMPLE_CONFIG: &str = include_str!("../config.example.toml");
+
+/// Writes the example configuration, never over a file that exists.
 fn generate_config(output: Option<&std::path::Path>) {
-    use rustberg::config::RustbergConfig;
+    use std::io::Write as _;
 
-    let sample = RustbergConfig::sample();
-
-    match output {
-        Some(path) => {
-            if let Err(e) = std::fs::write(path, &sample) {
-                eprintln!("❌ Failed to write config: {}", e);
-                std::process::exit(1);
-            }
-            println!("✅ Sample configuration written to: {}", path.display());
-            println!("\nEdit the file and start with:");
-            println!("   rustberg --config {}", path.display());
-        }
-        None => {
-            println!("{}", sample);
-        }
+    let Some(path) = output else {
+        print!("{EXAMPLE_CONFIG}");
+        return;
+    };
+    let written = std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(EXAMPLE_CONFIG.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("❌ Could not write {}: {e}", path.display());
+        std::process::exit(1);
     }
+    println!("✅ Configuration written to {}", path.display());
+    println!("\nEdit the file and start with:");
+    println!("   rustberg --config {}", path.display());
 }
 
 /// The base URL a reader can paste, given what this process is about to serve.
@@ -955,7 +988,6 @@ fn bootstrap_admin_key(
 ) -> rustberg::auth::ApiKey {
     let (key, plaintext) = ApiKeyBuilder::new("bootstrap-admin", tenant_id)
         .with_role("admin")
-        .with_description("Auto-generated because no credentials were configured")
         .build();
 
     tracing::warn!("No API keys or OIDC configured — minted a temporary admin key.");
@@ -1003,22 +1035,16 @@ fn bootstrap_admin_key(
 /// check running at all. `/ready` reports that the catalog store and the policy
 /// set are actually usable, which is what "may this container receive traffic"
 /// means.
-async fn run_healthcheck(url: Option<&str>, port: u16, plain: bool) {
-    // Always loopback when the URL is not given. `--host` is a *bind* address,
-    // and the common value — `0.0.0.0` — is not one anything can connect to.
-    let own_address = url.is_none();
-    let scheme = if plain { "http" } else { "https" };
-    let url = url.map_or_else(
-        || format!("{scheme}://127.0.0.1:{port}/ready"),
-        str::to_string,
-    );
+async fn run_healthcheck(url: Option<&str>, own_address: &str) {
+    let own = url.is_none();
+    let url = url.map_or_else(|| format!("{own_address}/ready"), str::to_string);
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         // The certificate names the host clients use, not the loopback address
         // this asks. Nothing is sent, and nothing leaves the machine. A URL
         // somebody passed in is verified like any other.
-        .tls_danger_accept_invalid_certs(own_address)
+        .tls_danger_accept_invalid_certs(own)
         .build()
     {
         Ok(client) => client,
@@ -1113,6 +1139,160 @@ mod tests {
         rustberg::config::RustbergConfig::parse_str(toml)
             .unwrap()
             .tls
+    }
+
+    fn cli(line: &str) -> Cli {
+        Cli::try_parse_from(line.split_whitespace()).unwrap_or_else(|e| panic!("{line}: {e}"))
+    }
+
+    fn parse(toml: &str) -> rustberg::config::RustbergConfig {
+        rustberg::config::RustbergConfig::parse_str(toml).unwrap()
+    }
+
+    /// Tables written to a temporary directory are gone after a restart, so
+    /// that is never what a server does for having been told nothing.
+    #[test]
+    fn a_server_that_would_lose_its_tables_does_not_start() {
+        let refused = |line: &str| settings(&cli(line), None).unwrap_err();
+        assert!(refused("rustberg --insecure-http --warehouse s3://b/w").contains("--catalog-url"));
+        assert!(
+            refused("rustberg --insecure-http --catalog-url file:///var/lib/r")
+                .contains("--warehouse")
+        );
+        let file = parse("[storage]\nwarehouse_location = \"s3://b/w\"\n");
+        let named = cli("rustberg --insecure-http --catalog-url file:///var/lib/r");
+        assert!(settings(&named, Some(&file)).is_ok());
+        assert!(settings(&cli("rustberg --insecure-http"), Some(&file)).is_err());
+    }
+
+    /// `--dev` promises an ephemeral catalog, with a configuration file too —
+    /// unless that file names one.
+    #[test]
+    fn a_development_server_is_ephemeral_with_a_file_too() {
+        let dev = cli("rustberg --dev");
+        let logging = parse("[logging]\nlevel = \"debug\"\n");
+        assert_eq!(settings(&dev, Some(&logging)).unwrap().catalog_url, None);
+        let named = parse("[storage]\ncatalog_url = \"file:///c\"\n");
+        assert_eq!(
+            settings(&dev, Some(&named)).unwrap().catalog_url.as_deref(),
+            Some("file:///c")
+        );
+    }
+
+    /// Whoever administers policy is a property of the deployment, so it can be
+    /// written where the rest of the deployment is.
+    #[test]
+    fn the_operators_tenant_prefers_the_flag_then_the_file() {
+        let file = parse("[server]\ntenant_id = \"acme\"\n");
+        let tenant = |line: &str, file| settings(&cli(line), file).unwrap().tenant_id;
+        assert_eq!(tenant("rustberg --dev", None), "default");
+        assert_eq!(tenant("rustberg --dev", Some(&file)), "acme");
+        assert_eq!(tenant("rustberg --dev -t ops", Some(&file)), "ops");
+    }
+
+    #[test]
+    fn a_wildcard_origin_and_open_access_need_dev() {
+        let start = "rustberg --insecure-http --catalog-url file:///c --warehouse file:///w";
+        let origins = parse("[server.cors]\nallowed_origins = [\"*\"]\n");
+        assert!(settings(&cli(start), None).is_ok());
+        assert!(settings(&cli(start), Some(&origins)).is_err());
+        assert!(settings(&cli(&format!("{start} --no-auth")), None).is_err());
+        assert!(settings(&cli(&format!("{start} --no-auth --dev")), Some(&origins)).is_ok());
+    }
+
+    /// Every `rustberg …` a reader can copy parses and starts, and so does every
+    /// complete configuration file.
+    #[test]
+    fn what_the_documentation_tells_you_to_run_starts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pages = vec![
+            root.join("README.md"),
+            root.join("config.example.toml"),
+            root.join("packaging/docker/config.toml"),
+        ];
+        pages.extend(
+            std::fs::read_dir(root.join("site/content/docs"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "md")),
+        );
+
+        let (mut commands, mut files) = (0, 0);
+        let mut refused = Vec::new();
+        for path in pages {
+            // Git may check a page out with CRLF line endings.
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let text = text.replace("\r\n", "\n");
+            let page = path.display();
+            let blocks: Vec<(&str, String)> = if path.extension().is_some_and(|e| e == "toml") {
+                // The image leaves the transport to whoever runs it.
+                vec![("toml", text.clone())]
+            } else {
+                text.split("```")
+                    .skip(1)
+                    .step_by(2)
+                    .filter_map(|block| block.split_once('\n'))
+                    .map(|(language, body)| (language, body.replace("\\\n", " ")))
+                    .collect()
+            };
+            for (language, body) in blocks {
+                if language.trim() == "toml" {
+                    // One that names a server and its storage is a whole file.
+                    let whole = |section: &str| body.lines().any(|line| line == section);
+                    if !(whole("[server]") && whole("[storage]")) {
+                        continue;
+                    }
+                    let starts = settings(&cli("rustberg --insecure-http"), Some(&parse(&body)))
+                        .and_then(|_| {
+                            // Its own transport, unless it says why it has none.
+                            if page.to_string().contains("packaging") {
+                                return Ok(());
+                            }
+                            settings(&cli("rustberg"), Some(&parse(&body))).map(|_| ())
+                        });
+                    if let Err(e) = starts {
+                        refused.push(format!(
+                            "{page}: {e}
+{body}"
+                        ));
+                    }
+                    files += 1;
+                    continue;
+                }
+                for line in body.lines() {
+                    let line = line.trim().trim_start_matches("$ ");
+                    let line = line.split(" #").next().unwrap_or(line);
+                    let line = line.split(['>', '|', '&']).next().unwrap_or(line).trim();
+                    let line = line.trim_end_matches(" 2").trim_end();
+                    let program = line.split_whitespace().next().unwrap_or("");
+                    let usage = line.contains('[');
+                    if usage || (program != "rustberg" && !program.ends_with("/rustberg")) {
+                        continue;
+                    }
+                    let parsed = match Cli::try_parse_from(line.split_whitespace()) {
+                        Ok(parsed) => parsed,
+                        // `--help` and `--version` are reported this way.
+                        Err(e) if !e.use_stderr() => continue,
+                        Err(e) => panic!("{page}: `{line}`: {e}"),
+                    };
+                    commands += 1;
+                    // A named file may hold whatever the line does not say.
+                    if parsed.command.is_none()
+                        && parsed.config.is_none()
+                        && let Err(e) = settings(&parsed, None)
+                    {
+                        refused.push(format!("{page}: `{line}`: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+        assert!(
+            commands > 10 && files > 3,
+            "{commands} commands, {files} files"
+        );
     }
 
     /// Neither plaintext nor an unverifiable certificate is what an operator

@@ -4,9 +4,8 @@ description = "The built-in web console: browse the Iceberg catalog as yourself,
 weight = 13
 
 [extra]
-seo_title = "Web console for an Iceberg catalog: browse, preview access, review policy"
+seo_title = "Web console for an Iceberg catalog"
 +++
-
 The web console is built into the binary. Open **`/ui/`** on your server
 (`http://localhost:8000/ui/` by default): no install, extra port or second
 process.
@@ -67,14 +66,15 @@ format version and the table's labels.
 - **Edit** → **Review** leads with **who gains, who loses** — *Members of
   marketing gains Read on sales.orders (restricted — holds only in an engine that
   applies it)* — computed by the server for the people your rules name, then the
-  line diff and a note; **Save** installs a new revision. The server validates the text and refuses a change that would
-  lock you out of changing policy; the draft is kept.
+  line diff and a note; **Save** installs a new revision. The server refuses text
+  that does not validate or would lock you out. Your draft is kept, also when you
+  leave the page or your credential expires, until you sign out.
 - **Versions** lists revisions and shows what restoring one would change — the
   same consequences first, then the diff.
   **Restore** asks no question: it creates a new revision, and **Undo** in the
   confirmation brings the previous rules back.
-- Reading policy takes `Read` on the policy set; changing it takes `Manage`; both
-  take a credential of the server's default tenant.
+- Reading policy takes an unrestricted `Read` on the policy set; changing it takes
+  `Manage`; both take a credential of the operator's tenant.
   Without `Manage` the console turns read-only after the first refused attempt.
 
 {{ <shot name="review" alt="The Review changes sheet: a one-line diff of the policy set and a note, before Save." caption="Review: the diff and a note, before anything is installed." /> }}

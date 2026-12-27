@@ -70,12 +70,13 @@ use iceberg::{
 
 use super::v1::guard::{self, Target};
 use super::v1::ownership::{self, reject_if_protected, set_owner, strip_reserved};
-use super::v1::pagination::{FilteredPage, collect_page};
+use super::v1::pagination::{Extent, FilteredPage, collect_listing};
 use super::v1::transaction;
-use super::{MAX_PAGE_SIZE, PageRequest, TableCommit};
+use super::{PageRequest, TableCommit};
 use crate::app::AppState;
 use crate::auth::{Action, Obligations, Principal, RequestContext};
 use crate::error::{AppError, Result};
+use crate::labels::Labels;
 use crate::names::{validate_namespace, validate_properties, validate_table_name};
 
 /// One caller's authorized view of the catalog.
@@ -95,7 +96,8 @@ use crate::names::{validate_namespace, validate_properties, validate_table_name}
 pub struct Session {
     state: AppState,
     principal: Principal,
-    facts: RequestContext,
+    /// What a policy may read about the call, or why it may not be made.
+    facts: std::result::Result<RequestContext, String>,
 }
 
 impl std::fmt::Debug for Session {
@@ -118,8 +120,9 @@ impl Session {
         Self {
             state,
             principal,
-            facts: RequestContext::default(),
+            facts: Ok(RequestContext::default()),
         }
+        .with_request_context(RequestContext::default())
     }
 
     /// Attaches the request facts a policy may read.
@@ -129,9 +132,27 @@ impl Session {
     /// in-process call, where there is genuinely no connection behind the
     /// request. Supply it when the host is itself serving a remote caller and is
     /// forwarding that caller's address.
-    pub fn with_request_context(mut self, facts: RequestContext) -> Self {
-        self.facts = facts;
+    ///
+    /// The purpose is one the principal attests, as over HTTP: a principal with
+    /// one acts for it unasked, and one with several needs `facts.purpose` to
+    /// say which. Until it does, every call is [`AppError::Forbidden`].
+    pub fn with_request_context(mut self, mut facts: RequestContext) -> Self {
+        self.facts = crate::auth::middleware::resolve_purpose(
+            facts.purpose.as_deref(),
+            self.principal.purposes(),
+        )
+        .map(|purpose| {
+            facts.purpose = purpose;
+            facts
+        })
+        .map_err(|refused| refused.to_string());
         self
+    }
+
+    fn facts(&self) -> Result<&RequestContext> {
+        self.facts
+            .as_ref()
+            .map_err(|why| AppError::Forbidden(why.clone()))
     }
 
     /// The principal this session acts as.
@@ -141,60 +162,64 @@ impl Session {
 
     // ── Namespaces ──────────────────────────────────────────────────────
 
-    /// Lists namespaces under `parent`, or the catalog root when `None`.
+    /// Lists the namespaces under `parent`, or at the catalog root when `None`.
     ///
-    /// **Filters rather than denies:** the caller sees exactly the subset it may
-    /// read and never learns the rest exists. Filtering happens before the page
-    /// is cut, so a page is never short merely because rows were removed from it.
+    /// **Filters rather than denies:** the caller sees exactly what it may read
+    /// and never learns the rest exists.
     ///
-    /// A short page carrying a token is normal and means *keep going* — a caller
-    /// must page until the token is absent, not until a page looks small.
+    /// The answer is complete. A listing past the ceiling the endpoint has
+    /// (100 000 entries) is refused rather than cut; take it in pages with
+    /// [`list_namespaces_page`](Self::list_namespaces_page).
     pub async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> Result<Vec<NamespaceIdent>> {
+        Ok(self.namespaces(parent, Extent::All).await?.items)
+    }
+
+    /// One page of [`list_namespaces`](Self::list_namespaces). Its
+    /// [`next`](FilteredPage::next) is the request for the following one.
+    pub async fn list_namespaces_page(
         &self,
         parent: Option<&NamespaceIdent>,
         page: PageRequest,
     ) -> Result<FilteredPage<NamespaceIdent>> {
+        self.namespaces(parent, Extent::Page(page)).await
+    }
+
+    pub(crate) async fn namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+        extent: Extent,
+    ) -> Result<FilteredPage<NamespaceIdent>> {
         // `parent` names a resource, so it is authorized like one: the backend
-        // would otherwise tell "not there" from "not yours".
+        // would otherwise tell "not there" from "not yours", and a caller could
+        // walk a foreign tree with that, one guess at a time.
         match parent {
             Some(parent) => {
                 self.authorize(parent, Target::Namespace, Action::List)
                     .await?;
             }
+            // The root, where there is nothing to name: may you enumerate your
+            // own catalog. Each namespace found is decided on its own below.
             None => {
-                guard::authorize_catalog(&self.state, &self.principal, &self.facts, Action::List)
+                guard::authorize_catalog(&self.state, &self.principal, self.facts()?, Action::List)
                     .await?;
             }
         }
 
-        let page = collect_page(
-            page,
-            |request| {
-                let state = self.state.clone();
-                let parent = parent.cloned();
-                async move {
-                    state
-                        .catalog
-                        .list_namespaces(parent.as_ref(), &request)
-                        .await
-                        .map_err(AppError::from)
-                }
-            },
+        let page = collect_listing(
+            extent,
+            |request| async move { Ok(self.state.catalog.list_namespaces(parent, &request).await?) },
             |namespace: Namespace| async move {
                 // A namespace with no recorded owner is shown to nobody: it
                 // cannot be attributed to a tenant, so no policy can decide it.
                 let Some(owner) = ownership::owner_of(namespace.properties()) else {
                     return (false, namespace);
                 };
-                let visible = guard::can_see(
-                    &self.state,
-                    &self.principal,
-                    &self.facts,
-                    owner,
-                    namespace.name(),
-                    Target::Namespace,
-                )
-                .await;
+                let visible = self
+                    .can_see(owner, namespace.name(), Target::Namespace, &Labels::default())
+                    .await;
                 (visible, namespace)
             },
         )
@@ -202,7 +227,7 @@ impl Session {
 
         Ok(FilteredPage {
             items: page.items.iter().map(|ns| ns.name().clone()).collect(),
-            next_page_token: page.next_page_token,
+            next: page.next,
         })
     }
 
@@ -252,7 +277,7 @@ impl Session {
         let owner = super::v1::namespace::authorize_create(
             &self.state,
             &self.principal,
-            &self.facts,
+            self.facts()?,
             namespace,
         )
         .await?;
@@ -286,48 +311,56 @@ impl Session {
 
     // ── Tables ──────────────────────────────────────────────────────────
 
-    /// Lists tables in `namespace`, filtered to what the caller may read.
+    /// Lists the tables in `namespace` that the caller may read, all of them.
     ///
-    /// See [`list_namespaces`](Self::list_namespaces) on short pages and tokens.
-    pub async fn list_tables(
+    /// See [`list_namespaces`](Self::list_namespaces) on filtering and size.
+    pub async fn list_tables(&self, namespace: &NamespaceIdent) -> Result<Vec<TableIdent>> {
+        Ok(self.tables(namespace, Extent::All).await?.items)
+    }
+
+    /// One page of [`list_tables`](Self::list_tables). Its
+    /// [`next`](FilteredPage::next) is the request for the following one.
+    pub async fn list_tables_page(
         &self,
         namespace: &NamespaceIdent,
         page: PageRequest,
     ) -> Result<FilteredPage<TableIdent>> {
+        self.tables(namespace, Extent::Page(page)).await
+    }
+
+    pub(crate) async fn tables(
+        &self,
+        namespace: &NamespaceIdent,
+        extent: Extent,
+    ) -> Result<FilteredPage<TableIdent>> {
         let authorized = self
             .authorize(namespace, Target::Namespace, Action::List)
             .await?;
+        let owner = &authorized.owner;
 
-        collect_page(
-            page,
-            |request| {
-                let state = self.state.clone();
-                let namespace = namespace.clone();
-                async move {
-                    state
-                        .catalog
-                        .list_tables(&namespace, &request)
-                        .await
-                        .map_err(AppError::from)
+        let page = collect_listing(
+            extent,
+            |request| async move {
+                let page = self.state.catalog.list_tables(namespace, &request).await?;
+                if self.state.authorizer.reads_tags() {
+                    guard::labelled(&self.state, namespace, page).await
+                } else {
+                    Ok(page.map(|table| (table, Labels::default())))
                 }
             },
-            |ident: TableIdent| {
-                let owner = authorized.owner.clone();
-                async move {
-                    let visible = guard::can_see(
-                        &self.state,
-                        &self.principal,
-                        &self.facts,
-                        &owner,
-                        ident.namespace(),
-                        Target::Table(ident.name()),
-                    )
+            |(ident, labels): (TableIdent, Labels)| async move {
+                let target = Target::Table(ident.name());
+                let visible = self
+                    .can_see(owner, ident.namespace(), target, &labels)
                     .await;
-                    (visible, ident)
-                }
+                (visible, (ident, labels))
             },
         )
-        .await
+        .await?;
+        Ok(FilteredPage {
+            items: page.items.into_iter().map(|(ident, _)| ident).collect(),
+            next: page.next,
+        })
     }
 
     /// Loads a table's current metadata.
@@ -435,14 +468,14 @@ impl Session {
     /// [`AppError::CommitConflict`], and then nothing was applied.
     ///
     /// ```no_run
-    /// # use iceberg::{TableIdent, TableUpdate};
+    /// # use iceberg::{TableIdent, TableUpdate, table::Table};
     /// # use rustberg::catalog::{Session, TableCommit};
-    /// # async fn example(session: Session, orders: TableIdent, lines: TableIdent,
+    /// # async fn example(session: Session, orders: TableIdent, lines: Table,
     /// #     updates: Vec<TableUpdate>, more: Vec<TableUpdate>) -> rustberg::error::Result<()> {
     /// let tables = session
     ///     .commit_transaction(vec![
     ///         TableCommit::new(orders, vec![], updates),
-    ///         TableCommit::create(lines, more), // staged earlier
+    ///         TableCommit::create(&lines, more), // from `stage_table`
     ///     ])
     ///     .await?;
     /// # Ok(())
@@ -450,7 +483,7 @@ impl Session {
     /// ```
     pub async fn commit_transaction(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>> {
         let authorized =
-            transaction::authorize(&self.state, &self.principal, &self.facts, &commits).await?;
+            transaction::authorize(&self.state, &self.principal, self.facts()?, &commits).await?;
         transaction::apply(&self.state, commits, &authorized).await
     }
 
@@ -512,41 +545,29 @@ impl Session {
 
     /// Renames a table, possibly across namespaces.
     ///
-    /// Needs `Update` on the source and `Create` on the destination: a rename
-    /// removes a table from one name and creates it at another, and a caller
-    /// permitted only to write the destination must not be able to move somebody
-    /// else's table into it.
-    ///
-    /// Refused when the two namespaces belong to different tenants. Both checks
-    /// above can pass for a principal holding grants in two tenants, and the
-    /// result would be a table sitting in one tenant's namespace with its files
-    /// under another's warehouse prefix. A rename is not a mechanism for moving
-    /// data between tenants.
+    /// Needs `Update` on the source and `Create` on the destination, and `Manage`
+    /// on the source when the new name changes which policies govern the table:
+    /// always across namespaces, and within one when it changes what the caller
+    /// itself may read. Refused between namespaces of different tenants.
     pub async fn rename_table(&self, source: &TableIdent, destination: &TableIdent) -> Result<()> {
         validate_table_name(destination.name())?;
         validate_namespace(source.namespace())?;
         validate_namespace(destination.namespace())?;
 
-        let src = self.authorize_table(source, Action::Update).await?;
-        let dst = self
-            .authorize(
-                destination.namespace(),
-                Target::Table(destination.name()),
-                Action::Create,
-            )
-            .await?;
-
-        if src.owner != dst.owner {
-            return Err(AppError::Forbidden(
-                "Cannot move tables between namespaces owned by different tenants".to_string(),
-            ));
-        }
+        let owner = guard::authorize_rename(
+            &self.state,
+            &self.principal,
+            self.facts()?,
+            (source.namespace(), Target::Table(source.name())),
+            (destination.namespace(), Target::Table(destination.name())),
+        )
+        .await?;
 
         self.state.catalog.rename_table(source, destination).await?;
         let pointer = self.state.catalog.metadata_pointer(destination).await;
         self.state.table_changed(
             "renameTable",
-            &dst.owner,
+            &owner,
             destination,
             pointer.ok().flatten().as_deref(),
         );
@@ -555,43 +576,46 @@ impl Session {
 
     // ── Views ───────────────────────────────────────────────────────────
 
-    /// Lists views in `namespace`, filtered to what the caller may read.
-    pub async fn list_views(
+    /// Lists the views in `namespace` that the caller may read, all of them.
+    ///
+    /// See [`list_namespaces`](Self::list_namespaces) on filtering and size.
+    pub async fn list_views(&self, namespace: &NamespaceIdent) -> Result<Vec<TableIdent>> {
+        Ok(self.views(namespace, Extent::All).await?.items)
+    }
+
+    /// One page of [`list_views`](Self::list_views). Its
+    /// [`next`](FilteredPage::next) is the request for the following one.
+    pub async fn list_views_page(
         &self,
         namespace: &NamespaceIdent,
         page: PageRequest,
     ) -> Result<FilteredPage<TableIdent>> {
+        self.views(namespace, Extent::Page(page)).await
+    }
+
+    pub(crate) async fn views(
+        &self,
+        namespace: &NamespaceIdent,
+        extent: Extent,
+    ) -> Result<FilteredPage<TableIdent>> {
         let authorized = self
             .authorize(namespace, Target::Namespace, Action::List)
             .await?;
+        let owner = &authorized.owner;
 
-        collect_page(
-            page,
-            |request| {
-                let state = self.state.clone();
-                let namespace = namespace.clone();
-                async move {
-                    state
-                        .catalog
-                        .list_views(&namespace, &request)
-                        .await
-                        .map_err(AppError::from)
-                }
-            },
-            |ident: TableIdent| {
-                let owner = authorized.owner.clone();
-                async move {
-                    let visible = guard::can_see(
-                        &self.state,
-                        &self.principal,
-                        &self.facts,
-                        &owner,
+        collect_listing(
+            extent,
+            |request| async move { Ok(self.state.catalog.list_views(namespace, &request).await?) },
+            |ident: TableIdent| async move {
+                let visible = self
+                    .can_see(
+                        owner,
                         ident.namespace(),
                         Target::View(ident.name()),
+                        &Labels::default(),
                     )
                     .await;
-                    (visible, ident)
-                }
+                (visible, ident)
             },
         )
         .await
@@ -699,7 +723,7 @@ impl Session {
         guard::authorize(
             &self.state,
             &self.principal,
-            &self.facts,
+            self.facts()?,
             namespace,
             target,
             action,
@@ -736,26 +760,30 @@ impl Session {
             .owner)
     }
 
+    async fn can_see(
+        &self,
+        owner: &str,
+        namespace: &NamespaceIdent,
+        target: Target<'_>,
+        labels: &Labels,
+    ) -> bool {
+        let Ok(facts) = self.facts() else {
+            return false;
+        };
+        guard::can_see(
+            &self.state,
+            &self.principal,
+            facts,
+            owner,
+            namespace,
+            target,
+            labels,
+        )
+        .await
+    }
+
     fn announce(&self, kind: &'static str, owner: &str, table: &Table) {
         self.state
             .table_changed(kind, owner, table.identifier(), table.metadata_location());
     }
-}
-
-/// A page request for `limit` items, clamped to what a backend will answer.
-///
-/// Re-exported convenience so a host does not have to import the paging module
-/// to ask for a page.
-pub fn page(limit: usize) -> PageRequest {
-    PageRequest::first(limit.clamp(1, MAX_PAGE_SIZE))
-}
-
-/// Resumes a listing after `cursor`.
-///
-/// `cursor` is the `next_page_token` of a previous [`FilteredPage`]. It is opaque
-/// and must not be constructed by hand: a token that did not come from Rustberg
-/// restarts the listing rather than seeking, so a hand-built one silently repeats
-/// work instead of doing what it looks like it does.
-pub fn page_after(cursor: impl Into<String>, limit: usize) -> PageRequest {
-    PageRequest::after(cursor, limit.clamp(1, MAX_PAGE_SIZE))
 }

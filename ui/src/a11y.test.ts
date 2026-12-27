@@ -238,7 +238,7 @@ describe("accessibility (axe, every place and sheet)", () => {
     await open("#/policies");
     expect(await violations()).toEqual([]);
     await open("#/policies/versions");
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Restoring revision 1");
+    expect(document.querySelector('dialog')?.textContent).toContain("Restoring revision 1");
     expect(await violations()).toEqual([]);
     await click("Done");
 
@@ -295,7 +295,7 @@ describe("enforcement, seen", () => {
     eye.click();
     await settle();
     expect(await violations()).toEqual([]);
-    const field = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    const field = document.querySelector<HTMLInputElement>('dialog input')!;
     field.value = "carol";
     field.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
@@ -439,4 +439,124 @@ describe("access", () => {
     expect(document.body.textContent).toContain("another owner decides");
     expect(() => button(/Approve/)).toThrow();
   });
+});
+
+describe("nothing outlives what it was about", () => {
+  const write = (line: string) => {
+    const text = document.querySelector("textarea")!;
+    text.value += line;
+    text.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  };
+  const signIn = async (as: ReturnType<typeof identity>) => {
+    who = as;
+    const field = document.querySelector<HTMLInputElement>("#credential")!;
+    field.value = "rb_another_key";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    document.querySelector("form")!.requestSubmit();
+    await settle();
+  };
+  /** The server stops accepting the credential: the next request ends the session. */
+  const expire = async () => {
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 401 }));
+    await open("#/access");
+    vi.stubGlobal("fetch", real);
+    expect(document.querySelector("#credential")).not.toBeNull();
+  };
+
+  it("a draft survives leaving the page and signing in again, and only for who wrote it", async () => {
+    await start(identity("alice", ["admin"]));
+    await open("#/policies");
+    await click("Edit");
+    write("// unfinished\n");
+    await open("#/catalog");
+    await open("#/policies");
+    expect(document.querySelector("textarea")?.value).toContain("// unfinished");
+
+    await expire();
+    await signIn(identity("alice", ["admin"]));
+    await open("#/policies");
+    expect(document.querySelector("textarea")?.value).toContain("// unfinished");
+
+    await expire();
+    await signIn(identity("bob", ["admin"]));
+    await open("#/policies");
+    expect(document.querySelector("textarea")).toBeNull();
+  });
+
+  it("a draft is saved against the revision it was written on", async () => {
+    await start(identity("alice", ["admin"]));
+    await open("#/policies");
+    await click("Edit");
+    write("// mine\n");
+    await open("#/catalog");
+    current = policy(current.sequence + 1, "// theirs\n", "meanwhile");
+    await open("#/policies");
+    await click("Review…");
+    await click("Save");
+    expect(puts).toHaveLength(0);
+    expect(document.body.textContent).toContain("was installed while you were editing");
+  });
+
+  it("an ended session takes its preview and its badge with it", async () => {
+    review = [pendingGrant()];
+    await start(identity("alice", ["admin"]));
+    expect(document.querySelector(".badge")).not.toBeNull();
+    document.querySelector<HTMLButtonElement>('button[aria-label^="View as"]')!.click();
+    await settle();
+    const field = document.querySelector<HTMLInputElement>("dialog input")!;
+    field.value = "carol";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    await click("Preview");
+    expect(document.body.textContent).toContain("Previewing as carol");
+
+    await expire();
+    review = [];
+    await signIn(identity("bob", ["analyst"]));
+    expect(document.body.textContent).toContain("Viewing as bob");
+    expect(document.querySelector(".badge")).toBeNull();
+  });
+
+  it("a namespace that failed to load is asked again, and shows what it holds", async () => {
+    await start(identity("bob", ["analyst"]));
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: "Try again later." } }), { status: 503 }));
+    await click("sales");
+    expect(document.body.textContent).toContain("Try again later.");
+    vi.stubGlobal("fetch", real);
+    await click("sales");
+    await click("sales");
+    expect(document.body.textContent).not.toContain("Try again later.");
+    expect(document.body.textContent).toContain("orders");
+  });
+});
+
+it("a term left blank approves nothing", async () => {
+  review = [pendingGrant()];
+  await start(identity("bob", ["steward"], ["model-training"]));
+  await open("#/access");
+  const term = document.querySelector<HTMLInputElement>(".term input")!;
+  for (const wrong of ["", "0", "15", "1.5"]) {
+    term.value = wrong;
+    term.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(button(/Approve/).disabled, `term ${wrong}`).toBe(true);
+  }
+});
+
+it("a sheet is a modal dialog: Escape closes it and focus goes back", async () => {
+  await start(identity("bob", ["analyst"]));
+  const eye = document.querySelector<HTMLButtonElement>('button[aria-label^="View as"]')!;
+  eye.focus();
+  eye.click();
+  await settle();
+  const dialog = document.querySelector("dialog")!;
+  expect(dialog.open).toBe(true);
+  dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+  await settle();
+  expect(document.querySelector("dialog")).toBeNull();
+  expect(document.activeElement).toBe(eye);
 });

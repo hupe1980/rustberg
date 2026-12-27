@@ -1,7 +1,7 @@
 <script lang="ts">
-  // A sheet: modal, one at a time, glass, Esc to close. Focus moves in on open and back on close.
+  // A sheet: one at a time, glass. A native modal dialog, so the browser keeps focus inside it, closes it
+  // on Esc and takes the page behind it out of reach.
   import type { Snippet } from "svelte";
-  import { tick } from "svelte";
   let {
     title,
     onclose,
@@ -10,65 +10,62 @@
     actions,
   }: { title: string; onclose: () => void; wide?: boolean; children: Snippet; actions?: Snippet } = $props();
 
-  let panel: HTMLElement | undefined = $state();
+  let dialog: HTMLDialogElement | undefined = $state();
   const previous = document.activeElement as HTMLElement | null;
 
   $effect(() => {
-    void tick().then(() => {
-      const first = panel?.querySelector<HTMLElement>("input, textarea, button, [tabindex='0']");
-      (first ?? panel)?.focus();
-    });
+    dialog?.showModal();
     return () => previous?.focus?.();
   });
 
-  function key(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.stopPropagation();
-      onclose();
-    }
+  function cancel(e: Event) {
+    e.preventDefault();
+    onclose();
   }
 </script>
 
-<div class="scrim" role="presentation" onclick={onclose}></div>
-<div
-  class="sheet glass"
+<!-- The dialog itself is hit only outside its panel. Pressed, not clicked: selecting text and letting go
+     outside must not close it. Esc is the keyboard's way to do the same. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<dialog
+  class="glass"
   class:wide
-  role="dialog"
-  aria-modal="true"
   aria-labelledby="sheet-title"
-  tabindex="-1"
-  bind:this={panel}
-  onkeydown={key}
+  bind:this={dialog}
+  oncancel={cancel}
+  onmousedown={(e) => e.target === dialog && onclose()}
 >
-  <h2 id="sheet-title">{title}</h2>
-  <div class="body">{@render children()}</div>
-  {#if actions}<footer>{@render actions()}</footer>{/if}
-</div>
+  <div class="panel">
+    <h2 id="sheet-title">{title}</h2>
+    <div class="body">{@render children()}</div>
+    {#if actions}<footer>{@render actions()}</footer>{/if}
+  </div>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
-    background: rgba(0, 0, 0, 0.18);
-  }
-  .sheet {
-    position: fixed;
-    z-index: 61;
-    left: 50%;
-    top: 8vh;
-    transform: translateX(-50%);
+  dialog {
+    margin: 8vh auto 0;
+    padding: 0;
     width: min(560px, calc(100vw - 32px));
+    max-width: none;
     max-height: 84vh;
-    display: flex;
-    flex-direction: column;
+    overflow: hidden;
+    color: var(--text);
     border-radius: var(--r-xl);
     border: 0.5px solid var(--separator);
     box-shadow: var(--shadow-sheet);
     outline: none;
     animation: rise 180ms var(--ease);
   }
-  .sheet.wide {
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.18);
+  }
+  .panel {
+    display: flex;
+    flex-direction: column;
+    max-height: 84vh;
+  }
+  dialog.wide {
     width: min(1040px, calc(100vw - 32px));
   }
   h2 {
@@ -90,7 +87,7 @@
   @keyframes rise {
     from {
       opacity: 0;
-      transform: translate(-50%, 8px);
+      transform: translateY(8px);
     }
   }
 </style>

@@ -68,6 +68,7 @@ writeFileSync(
   `[server]
 host = "127.0.0.1"
 port = ${port}
+tenant_id = "acme"
 
 [server.auth]
 policy_file = "${dir}/policies.cedar"
@@ -207,9 +208,9 @@ try {
     // View as bob: the what-if answers, with alice's own credential.
     await alice.evaluate(() => document.querySelector('button[aria-label^="View as"]')?.click());
     await pause(300);
-    await alice.type("[role=dialog] input", "bob");
+    await alice.type("dialog input", "bob");
     await alice.evaluate(() => {
-      const roles = [...document.querySelectorAll("[role=dialog] input")].find((i) => i.placeholder?.startsWith("analyst"));
+      const roles = [...document.querySelectorAll("dialog input")].find((i) => i.placeholder?.startsWith("analyst"));
       roles.value = "analyst";
       roles.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -236,7 +237,7 @@ try {
       t.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await click(alice, "Review");
-    await alice.type("[role=dialog] input", "Marketing may read what it lists");
+    await alice.type("dialog input", "Marketing may read what it lists");
     await shot(alice, "review", true);
     await alice.close();
 

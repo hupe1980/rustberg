@@ -26,7 +26,7 @@ use iceberg::spec::{
     ViewRepresentations,
 };
 use iceberg::{ErrorKind, NamespaceIdent, TableCreation, TableIdent, ViewCreation};
-use rustberg::catalog::{CatalogStore, PageRequest};
+use rustberg::catalog::{CatalogStore, PageRequest, TableCommit};
 
 /// A schema with one column; the shape is irrelevant to every test here.
 pub fn simple_schema() -> Schema {
@@ -47,6 +47,23 @@ pub async fn given_namespace(catalog: &dyn CatalogStore, parts: &[&str]) -> Name
         .await
         .expect("namespace setup");
     ns
+}
+
+/// Stages a table.
+pub async fn given_stage(
+    catalog: &dyn CatalogStore,
+    ns: &NamespaceIdent,
+    name: &str,
+    schema: Schema,
+) -> iceberg::table::Table {
+    let creation = TableCreation::builder()
+        .name(name.to_string())
+        .schema(schema)
+        .build();
+    catalog
+        .stage_create_table(ns, creation)
+        .await
+        .expect("staging succeeds")
 }
 
 /// Creates a table, failing loudly if setup itself broke.
@@ -845,6 +862,80 @@ pub async fn a_rename_cannot_land_on_the_other_kinds_name(
     );
 }
 
+/// A metadata file never changes, so one version of a table is read from the
+/// warehouse once and then shared, and a commit's result needs no reading at all.
+pub async fn a_version_of_a_table_is_read_once(catalog: &dyn CatalogStore) {
+    let ns = given_namespace(catalog, &["read_once"]).await;
+    let table = given_table(catalog, &ns, "t").await;
+
+    let first = catalog.load_table(&table).await.expect("load");
+    let again = catalog.load_table(&table).await.expect("load");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.metadata_ref(),
+        &again.metadata_ref()
+    ));
+
+    let committed = catalog
+        .commit_table(&table, vec![], vec![set("k", "v")])
+        .await
+        .expect("commit");
+    let loaded = catalog.load_table(&table).await.expect("load");
+    assert!(std::sync::Arc::ptr_eq(
+        &committed.metadata_ref(),
+        &loaded.metadata_ref()
+    ));
+    assert_eq!(loaded.metadata().properties()["k"], "v");
+}
+
+/// A name may start with any character, including one outside the Basic
+/// Multilingual Plane, and nothing about it is special.
+///
+/// Such a character sorts after U+FFFF in UTF-8, so a scan that ends its range
+/// there loses the name: a table missing from listings, a namespace dropped
+/// with a table still in it, a listing that never ends.
+pub async fn a_name_beyond_the_basic_plane_is_an_ordinary_name(catalog: &dyn CatalogStore) {
+    let parent = given_namespace(catalog, &["astral"]).await;
+    given_namespace(catalog, &["astral", "\u{1F600}"]).await;
+    given_namespace(catalog, &["\u{20000}root"]).await;
+    given_namespace(catalog, &["\u{20000}root", "child"]).await;
+
+    let bound = std::time::Duration::from_secs(20);
+    for (of, expected) in [(None, "\u{20000}root"), (Some(&parent), "astral.\u{1F600}")] {
+        let first = PageRequest::first(100);
+        let listed = tokio::time::timeout(bound, catalog.list_namespaces(of, &first))
+            .await
+            .expect("a listing ends")
+            .expect("list namespaces");
+        let names: Vec<String> = (listed.into_items().iter())
+            .map(|ns| ns.name().join("."))
+            .collect();
+        assert_eq!(
+            names.iter().filter(|name| *name == expected).count(),
+            1,
+            "{expected} in {names:?}"
+        );
+    }
+
+    let holder = given_namespace(catalog, &["astral_tables"]).await;
+    let table = given_table(catalog, &holder, "\u{1F600}").await;
+    let listed = catalog
+        .list_tables(&holder, &PageRequest::first(100))
+        .await
+        .expect("list tables")
+        .into_items();
+    assert_eq!(listed, vec![table]);
+    assert_kind(
+        catalog.drop_namespace(&holder).await,
+        ErrorKind::PreconditionFailed,
+        "dropping a namespace that still holds that table",
+    );
+    assert_kind(
+        catalog.drop_namespace(&parent).await,
+        ErrorKind::PreconditionFailed,
+        "dropping a namespace that still holds that child",
+    );
+}
+
 // ── Commits ─────────────────────────────────────────────────────────────────
 
 /// A commit advances the metadata pointer, and the old file is left in place.
@@ -1037,8 +1128,8 @@ pub async fn a_staged_table_is_not_visible(catalog: &dyn CatalogStore) {
         .await
         .expect("staging succeeds");
     assert!(
-        staged.metadata_location().is_some(),
-        "a staged table names the metadata the client will build on"
+        staged.metadata_location().is_none(),
+        "nothing was written, so there is no file to name"
     );
 
     let ident = TableIdent::new(ns.clone(), "pending".to_string());
@@ -1065,30 +1156,23 @@ pub async fn a_staged_table_is_not_visible(catalog: &dyn CatalogStore) {
 /// The whole point: staging then committing with `assert-create` produces a
 /// real table carrying the committed snapshot.
 pub async fn a_staged_table_becomes_real_on_commit(catalog: &dyn CatalogStore) {
-    use iceberg::{TableRequirement, TableUpdate};
-
     let ns = given_namespace(catalog, &["staged_commit"]).await;
-    let creation = TableCreation::builder()
-        .name("events".to_string())
-        .schema(simple_schema())
-        .build();
+    let staged = given_stage(catalog, &ns, "events", simple_schema()).await;
+    let ident = staged.identifier().clone();
 
-    catalog
-        .stage_create_table(&ns, creation)
-        .await
-        .expect("staging succeeds");
-
-    let ident = TableIdent::new(ns.clone(), "events".to_string());
     let committed = catalog
-        .commit_table(
-            &ident,
-            vec![TableRequirement::NotExist],
-            vec![TableUpdate::SetProperties {
-                updates: HashMap::from([("written-by".to_string(), "ctas".to_string())]),
-            }],
-        )
+        .commit_tables_atomic(vec![TableCommit::create(
+            &staged,
+            vec![set("written-by", "ctas")],
+        )])
         .await
-        .expect("committing a staged table succeeds");
+        .expect("committing a staged table succeeds")
+        .remove(0);
+    assert_eq!(committed.metadata().uuid(), staged.metadata().uuid());
+    assert_eq!(
+        committed.metadata().location(),
+        staged.metadata().location()
+    );
 
     assert_eq!(
         committed
@@ -1124,35 +1208,177 @@ pub async fn a_staged_table_becomes_real_on_commit(catalog: &dyn CatalogStore) {
 /// `assert-create` against a name that is already a real table is a conflict —
 /// the client re-reads and decides, rather than clobbering.
 pub async fn committing_a_stage_over_an_existing_table_conflicts(catalog: &dyn CatalogStore) {
-    use iceberg::{TableRequirement, TableUpdate};
-
     let ns = given_namespace(catalog, &["staged_conflict"]).await;
-    let creation = TableCreation::builder()
-        .name("events".to_string())
-        .schema(simple_schema())
-        .build();
-    catalog
-        .stage_create_table(&ns, creation)
-        .await
-        .expect("staging succeeds");
+    let staged = given_stage(catalog, &ns, "events", simple_schema()).await;
 
     // Somebody else creates the table for real in the meantime.
     given_table(catalog, &ns, "events").await;
 
-    let ident = TableIdent::new(ns, "events".to_string());
     assert_kind(
         catalog
-            .commit_table(
-                &ident,
-                vec![TableRequirement::NotExist],
-                vec![TableUpdate::SetProperties {
-                    updates: HashMap::new(),
-                }],
-            )
+            .commit_tables_atomic(vec![TableCommit::create(&staged, vec![])])
             .await,
         ErrorKind::CatalogCommitConflicts,
         "committing a staged table onto a name that was taken meanwhile",
     );
+}
+
+/// Two clients stage one name with different schemas. Each writes data files
+/// against the ids it was given, so whichever commits first gets its own table
+/// and nothing of the other's.
+pub async fn a_commit_creates_the_table_its_own_client_staged(catalog: &dyn CatalogStore) {
+    let ns = given_namespace(catalog, &["staged_twice"]).await;
+    let mine = given_stage(catalog, &ns, "events", simple_schema()).await;
+    let other = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "unrelated", Type::Primitive(PrimitiveType::String)).into(),
+        ])
+        .build()
+        .expect("schema builds");
+    let theirs = given_stage(catalog, &ns, "events", other).await;
+
+    let created = catalog
+        .commit_tables_atomic(vec![TableCommit::create(&mine, vec![])])
+        .await
+        .expect("the first commit wins")
+        .remove(0);
+    let metadata = created.metadata();
+    assert_eq!(metadata.uuid(), mine.metadata().uuid());
+    assert_eq!(metadata.schemas_iter().count(), 1);
+    assert_eq!(metadata.current_schema(), mine.metadata().current_schema());
+
+    assert_kind(
+        catalog
+            .commit_tables_atomic(vec![TableCommit::create(&theirs, vec![])])
+            .await,
+        ErrorKind::CatalogCommitConflicts,
+        "the second commit finds the name taken",
+    );
+}
+
+/// A commit that creates a table describes all of it, so nothing has to be
+/// staged first, and the ids it was written with are kept.
+pub async fn a_table_is_created_by_a_commit_alone(catalog: &dyn CatalogStore) {
+    use iceberg::{TableRequirement, TableUpdate};
+
+    let ns = given_namespace(catalog, &["unstaged"]).await;
+    let ident = TableIdent::new(ns, "events".to_string());
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(7, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(9, "day", Type::Primitive(PrimitiveType::Date)).into(),
+        ])
+        .build()
+        .expect("schema builds");
+    let spec = iceberg::spec::UnboundPartitionSpec::builder()
+        .with_spec_id(0)
+        .add_partition_field(9, "day_part", iceberg::spec::Transform::Identity)
+        .expect("spec builds")
+        .build();
+    let created = catalog
+        .commit_table(
+            &ident,
+            vec![TableRequirement::NotExist],
+            vec![
+                TableUpdate::AddSchema {
+                    schema: schema.clone(),
+                },
+                TableUpdate::SetCurrentSchema { schema_id: -1 },
+                TableUpdate::AddSpec { spec },
+                TableUpdate::SetDefaultSpec { spec_id: -1 },
+            ],
+        )
+        .await
+        .expect("the commit creates the table");
+    let metadata = created.metadata();
+    assert_eq!(metadata.current_schema().as_ref(), &schema);
+    assert_eq!(metadata.partition_specs_iter().count(), 1);
+    assert_eq!(metadata.default_partition_spec_id(), 0);
+    assert_eq!(metadata.default_partition_spec().fields()[0].source_id, 9);
+    catalog.load_table(&ident).await.expect("and it loads");
+
+    // One that describes nothing is refused, and says what is missing.
+    let absent = TableIdent::new(ident.namespace().clone(), "absent".to_string());
+    let refused = catalog
+        .commit_table(&absent, vec![TableRequirement::NotExist], vec![])
+        .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.message().contains("carries no schema")),
+        "{refused:?}"
+    );
+    assert_kind(refused, ErrorKind::DataInvalid, "a create without a schema");
+}
+
+/// A created table's storage is where its name puts it, whatever the commit
+/// says, or where the catalog itself moved it.
+pub async fn a_commit_cannot_create_a_table_in_foreign_storage(
+    catalog: &dyn CatalogStore,
+    warehouse: &str,
+) {
+    use iceberg::TableUpdate;
+
+    let ns = given_namespace(catalog, &["placed"]).await;
+    let staged = given_stage(catalog, &ns, "events", simple_schema()).await;
+    for elsewhere in [
+        format!("{warehouse}/placed/other"),
+        format!("{warehouse}/placed/events-2"),
+        format!("{warehouse}/placed/events-{}/../x", uuid::Uuid::new_v4()),
+        "file:///elsewhere".to_string(),
+    ] {
+        let mut commit = TableCommit::create(&staged, vec![]);
+        for update in &mut commit.updates {
+            if let TableUpdate::SetLocation { location } = update {
+                *location = elsewhere.clone();
+            }
+        }
+        assert_kind(
+            catalog.commit_tables_atomic(vec![commit]).await,
+            ErrorKind::DataInvalid,
+            &elsewhere,
+        );
+    }
+
+    // While the ordinary location is in use, staging answers with another one,
+    // and the commit that repeats it is accepted.
+    let table = given_table(catalog, &ns, "events").await;
+    let moved = TableIdent::new(ns.clone(), "archive".to_string());
+    catalog.rename_table(&table, &moved).await.expect("rename");
+    let staged = given_stage(catalog, &ns, "events", simple_schema()).await;
+    let created = catalog
+        .commit_tables_atomic(vec![TableCommit::create(&staged, vec![])])
+        .await
+        .expect("the location the catalog chose")
+        .remove(0);
+    assert_eq!(created.metadata().location(), staged.metadata().location());
+}
+
+/// A client tells by the UUID that a name still means the table it loaded.
+pub async fn a_commit_cannot_change_a_tables_uuid(catalog: &dyn CatalogStore) {
+    use iceberg::TableUpdate;
+
+    let ns = given_namespace(catalog, &["same_uuid"]).await;
+    let table = given_table(catalog, &ns, "events").await;
+    let uuid = catalog
+        .load_table(&table)
+        .await
+        .expect("loads")
+        .metadata()
+        .uuid();
+    let assign = |uuid| vec![TableUpdate::AssignUuid { uuid }, set("k", "v")];
+    assert_kind(
+        catalog
+            .commit_table(&table, vec![], assign(uuid::Uuid::new_v4()))
+            .await,
+        ErrorKind::CatalogCommitConflicts,
+        "assigning another UUID",
+    );
+    catalog
+        .commit_table(&table, vec![], assign(uuid))
+        .await
+        .expect("repeating the current one changes nothing");
 }
 
 /// Staging onto a name that is already a real table fails immediately, rather
@@ -1176,17 +1402,8 @@ pub async fn staging_over_an_existing_table_is_already_exists(catalog: &dyn Cata
 /// A staged table holds no claim on its namespace, and cannot be promoted into
 /// one that no longer exists.
 pub async fn a_staged_table_does_not_block_or_outlive_its_namespace(catalog: &dyn CatalogStore) {
-    use iceberg::{TableRequirement, TableUpdate};
-
     let ns = given_namespace(catalog, &["staged_ns"]).await;
-    let creation = TableCreation::builder()
-        .name("pending".to_string())
-        .schema(simple_schema())
-        .build();
-    catalog
-        .stage_create_table(&ns, creation)
-        .await
-        .expect("staging succeeds");
+    let staged = given_stage(catalog, &ns, "pending", simple_schema()).await;
 
     // A staged table is not a table, so it must not keep the namespace alive.
     catalog
@@ -1196,19 +1413,12 @@ pub async fn a_staged_table_does_not_block_or_outlive_its_namespace(catalog: &dy
 
     // And it must not be promotable afterwards, which would create a table
     // inside a namespace that does not exist.
-    let ident = TableIdent::new(ns, "pending".to_string());
-    let result = catalog
-        .commit_table(
-            &ident,
-            vec![TableRequirement::NotExist],
-            vec![TableUpdate::SetProperties {
-                updates: HashMap::new(),
-            }],
-        )
-        .await;
-    assert!(
-        result.is_err(),
-        "a staged table must not be promotable into a dropped namespace"
+    assert_kind(
+        catalog
+            .commit_tables_atomic(vec![TableCommit::create(&staged, vec![])])
+            .await,
+        ErrorKind::NamespaceNotFound,
+        "creating a table in a dropped namespace",
     );
 }
 
@@ -1609,28 +1819,16 @@ pub async fn an_unreadable_gc_setting_refuses_the_purge_and_keeps_the_table(
     assert!(catalog.table_exists(&table).await.expect("exists succeeds"));
 }
 
-/// One transaction creates several staged tables, and leaves neither staged
-/// metadata nor a half-applied result.
+/// One transaction creates several staged tables, and never half of them.
 pub async fn one_transaction_creates_several_tables(catalog: &dyn CatalogStore, warehouse: &str) {
-    use rustberg::catalog::TableCommit;
-
     let ns = given_namespace(catalog, &["several"]).await;
     let mut commits = Vec::new();
     for name in ["orders", "lines"] {
-        let creation = TableCreation::builder()
-            .name(name.to_string())
-            .schema(simple_schema())
-            .build();
-        catalog
-            .stage_create_table(&ns, creation)
-            .await
-            .expect("staging succeeds");
-        let table = TableIdent::new(ns.clone(), name.to_string());
-        commits.push(TableCommit::create(table, vec![set("by", "tx")]));
+        let staged = given_stage(catalog, &ns, name, simple_schema()).await;
+        commits.push(TableCommit::create(&staged, vec![set("by", "tx")]));
     }
 
-    // One entry that cannot hold: nothing may exist afterwards, and no file but
-    // the two staged ones.
+    // One entry that cannot hold: nothing may exist afterwards, not even a file.
     let mut doomed = commits.clone();
     doomed.push(TableCommit::new(
         TableIdent::new(ns.clone(), "absent".to_string()),
@@ -1642,7 +1840,7 @@ pub async fn one_transaction_creates_several_tables(catalog: &dyn CatalogStore, 
         ErrorKind::TableNotFound,
         "a transaction naming a missing table",
     );
-    assert_eq!(files_under(&format!("{warehouse}/several")).len(), 2);
+    assert_eq!(files_under(&format!("{warehouse}/several")).len(), 0);
 
     let created = catalog
         .commit_tables_atomic(commits)
@@ -1653,7 +1851,7 @@ pub async fn one_transaction_creates_several_tables(catalog: &dyn CatalogStore, 
     assert_eq!(
         files_under(&format!("{warehouse}/several")).len(),
         2,
-        "each table's one metadata file; the staged documents are gone"
+        "each table's one metadata file"
     );
 }
 
@@ -1826,6 +2024,8 @@ where
         write_metadata_path_does_not_move_the_catalogs_write,
         paging_visits_every_table_exactly_once,
         listing_returns_direct_children_only,
+        a_name_beyond_the_basic_plane_is_an_ordinary_name,
+        a_version_of_a_table_is_read_once,
         // Views that need no warehouse
         load_missing_view_is_not_found,
         drop_missing_view_is_not_found,
@@ -1839,6 +2039,9 @@ where
         a_staged_table_becomes_real_on_commit,
         committing_a_stage_over_an_existing_table_conflicts,
         staging_over_an_existing_table_is_already_exists,
+        a_commit_creates_the_table_its_own_client_staged,
+        a_table_is_created_by_a_commit_alone,
+        a_commit_cannot_change_a_tables_uuid,
         a_staged_table_does_not_block_or_outlive_its_namespace,
         // Storage
         an_unreadable_gc_setting_refuses_the_purge_and_keeps_the_table,
@@ -1851,6 +2054,7 @@ where
     );
 
     check_in_warehouse!(
+        a_commit_cannot_create_a_table_in_foreign_storage,
         a_view_round_trips,
         a_second_view_commit_from_one_read_is_refused,
         duplicate_view_is_already_exists,

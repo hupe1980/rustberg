@@ -37,12 +37,10 @@ services:
     volumes:
       - rustberg-dev-data:/var/lib/rustberg
 
-  # A self-hosted S3 (RustFS). MinIO's community images are no longer on
-  # Docker Hub; any S3-compatible store works the same way.
+  # A self-hosted S3 (RustFS). Any S3-compatible store works the same way.
   s3:
     image: rustfs/rustfs:1.0.6
-    profiles:
-      - storage
+    profiles: [storage, demo]
     ports:
       - "9000:9000"
     environment:
@@ -54,8 +52,7 @@ services:
 
   s3-init:
     image: amazon/aws-cli:2.27.0
-    profiles:
-      - storage
+    profiles: [storage, demo]
     depends_on: [s3]
     environment:
       AWS_ACCESS_KEY_ID: rustberg-local
@@ -93,52 +90,18 @@ services:
   # ── The five-minute proof ────────────────────────────────────────────────
   #   docker compose --profile demo run --build --rm demo
   # Two people, one table: what the catalog withholds, plans and records.
-  demo-s3:
-    image: rustfs/rustfs:1.0.6
-    profiles: [demo]
-    environment:
-      RUSTFS_ACCESS_KEY: rustberg-demo
-      RUSTFS_SECRET_KEY: rustberg-demo-secret
-    command: /data
-    networks:
-      default:
-        aliases: [s3]
-
-  demo-s3-init:
-    image: amazon/aws-cli:2.27.0
-    profiles: [demo]
-    depends_on: [demo-s3]
-    environment:
-      AWS_ACCESS_KEY_ID: rustberg-demo
-      AWS_SECRET_ACCESS_KEY: rustberg-demo-secret
-      AWS_REGION: us-east-1
-    entrypoint:
-      - sh
-      - -c
-      - |
-        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-          aws --endpoint-url http://s3:9000 s3 mb s3://warehouse 2>/dev/null && exit 0
-          aws --endpoint-url http://s3:9000 s3 ls s3://warehouse >/dev/null 2>&1 && exit 0
-          sleep 1
-        done
-        exit 1
-
   demo-rustberg:
     build: .
     profiles: [demo]
     ports:
       - "8000:8000"
     depends_on:
-      demo-s3-init:
+      s3-init:
         condition: service_completed_successfully
     environment:
       RUSTBERG_INSECURE_HTTP: "true"
-      # The signer uses the AWS credential chain; storage.properties configure FileIO.
-      AWS_ACCESS_KEY_ID: rustberg-demo
-      AWS_SECRET_ACCESS_KEY: rustberg-demo-secret
-      AWS_REGION: us-east-1
-      S3_ACCESS_KEY: rustberg-demo
-      S3_SECRET_KEY: rustberg-demo-secret
+      S3_ACCESS_KEY: rustberg-local
+      S3_SECRET_KEY: rustberg-local-secret
       DEMO_ALICE_KEY: rb_demo_alice_admin_key_000000000000000000
       DEMO_BOB_KEY: rb_demo_bob_analyst_key_0000000000000000000
     volumes:
@@ -165,8 +128,8 @@ services:
       RUSTBERG_URL: "http://rustberg:8000"
       CONSOLE_URL: "http://localhost:8000/ui/"
       S3_URL: "http://s3:9000"
-      S3_ACCESS_KEY: rustberg-demo
-      S3_SECRET_KEY: rustberg-demo-secret
+      S3_ACCESS_KEY: rustberg-local
+      S3_SECRET_KEY: rustberg-local-secret
       DEMO_ALICE_KEY: rb_demo_alice_admin_key_000000000000000000
       DEMO_BOB_KEY: rb_demo_bob_analyst_key_0000000000000000000
       AUDIT_FILE: /var/lib/rustberg/audit.jsonl

@@ -3,19 +3,20 @@ use axum::{
     http::StatusCode,
     response::{Json as AxumJson, Response},
 };
-use iceberg::{Namespace, NamespaceIdent};
+use iceberg::NamespaceIdent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::extract::NamespacePath;
 use super::guard::{self, Target};
 use super::idempotency::{Idempotency, Keyed};
-use super::ownership::{owner_of, reject_if_protected, reject_reserved, set_owner, strip_reserved};
-use super::pagination::{PaginationQuery, collect_listing};
+use super::ownership::{reject_if_protected, reject_reserved, set_owner, strip_reserved};
+use super::pagination::PaginationQuery;
 use crate::app::AppState;
 use crate::auth::{
     Action, AuthenticatedPrincipal, Principal, RequestContext, RequestFacts, Resource,
 };
+use crate::catalog::Session;
 use crate::error::{AppError, Result};
 use crate::names::{validate_namespace, validate_properties};
 
@@ -110,72 +111,18 @@ pub async fn list_namespaces(
         })
         .transpose()?;
 
-    match maybe_parent.as_ref() {
-        // `?parent=X` names a resource, so it is authorized like one — the same
-        // guard `listTables` puts in front of its namespace, and for the same
-        // reason.
-        //
-        // Without it this parameter is the enumeration oracle every path-based
-        // handler closes, reached through a query string: the backend answers
-        // `NoSuchNamespace` for a parent that does not exist and an empty page
-        // for one that exists and belongs to somebody else. The page reveals
-        // nothing — every child is filtered below — but the *status code*
-        // separates "not there" from "not yours", and a caller can walk a whole
-        // foreign tree with it one guess at a time.
-        Some(parent) => {
-            guard::authorize(
-                &state,
-                &principal,
-                &request,
-                parent,
-                Target::Namespace,
-                Action::List,
-            )
-            .await?;
-        }
-        // The root, where there is nothing to name. The decision is "may you
-        // enumerate your own catalog", and each namespace found is authorized on
-        // its own merits below.
-        None => {
-            guard::authorize_catalog(&state, &principal, &request, Action::List).await?;
-        }
-    }
-
-    // Record metric
+    let page = Session::new(state.clone(), principal)
+        .with_request_context(request)
+        .namespaces(
+            maybe_parent.as_ref(),
+            PaginationQuery::new(query.page_token, query.page_size).extent()?,
+        )
+        .await?;
     state.metrics.catalog_list_namespaces.inc();
 
-    let page = collect_listing(
-        &PaginationQuery::new(query.page_token, query.page_size),
-        |page| {
-            let (state, parent) = (&state, maybe_parent.as_ref());
-            async move { Ok(state.catalog.list_namespaces(parent, &page).await?) }
-        },
-        |namespace: Namespace| {
-            let (state, principal, facts) = (&state, &principal, &request);
-            async move {
-                // A namespace with no recorded owner is shown to nobody: it
-                // cannot be attributed to a tenant, so no policy can decide it.
-                let Some(owner) = owner_of(namespace.properties()) else {
-                    return (false, namespace);
-                };
-                let visible = guard::can_see(
-                    state,
-                    principal,
-                    facts,
-                    owner,
-                    namespace.name(),
-                    Target::Namespace,
-                )
-                .await;
-                (visible, namespace)
-            }
-        },
-    )
-    .await?;
-
     Ok(AxumJson(ListNamespaceResponse {
-        namespaces: page.items.iter().map(|ns| ns.name().to_vec()).collect(),
-        next_page_token: page.next_page_token,
+        namespaces: page.items.iter().map(|ns| ns.to_vec()).collect(),
+        next_page_token: page.next_page_token(),
     }))
 }
 

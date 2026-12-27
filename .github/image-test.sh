@@ -33,6 +33,9 @@ start() {
 }
 
 docker run --rm "$image" --version
+# Policy is decided on the program's own thread here, whose stack a musl build
+# has to be told; requests run on others and would not show it.
+docker run --rm "$image" bench --iterations 5
 
 start 8000
 echo "ok    healthy and serving with its defaults"

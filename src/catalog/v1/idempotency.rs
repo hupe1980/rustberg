@@ -76,12 +76,15 @@ const MAX_KEY_LENGTH: usize = 256;
 /// scopes render to the same string.
 const SCOPE_SEPARATOR: &str = "\u{1F}";
 
-/// Most entries the in-process cache holds.
+/// Most bytes of receipts the in-process cache holds.
 ///
-/// Bounded because the key is client-chosen: without a ceiling a caller could
-/// mint receipts until the process ran out of memory. Eviction costs the evicted
-/// key its idempotency, which is the same outcome as never having sent one.
-const MAX_CACHE_SIZE: u64 = 100_000;
+/// Bytes and not entries: the key is client-chosen, and the receipt of a commit
+/// holds the table's whole metadata. Beyond it the receipts used longest ago go,
+/// which costs their keys what not sending one would have.
+const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// What an entry occupies beside its key and its receipt.
+const ENTRY_BYTES: usize = 256;
 
 /// How long a replica holds a key for an attempt it has not finished.
 ///
@@ -453,6 +456,15 @@ enum Progress {
 }
 
 impl Slot {
+    /// What this entry occupies, by its receipt as it stands.
+    fn weight(&self, key: &str) -> u32 {
+        let receipt = match &*self.progress.borrow() {
+            Progress::Settled(receipt) => receipt.body.len(),
+            Progress::Running | Progress::Released => 0,
+        };
+        u32::try_from(ENTRY_BYTES + key.len() + receipt).unwrap_or(u32::MAX)
+    }
+
     /// Waits for the attempt to end. `None` when it left no receipt.
     async fn receipt(&self) -> Option<Receipt> {
         let mut progress = self.progress.subscribe();
@@ -479,9 +491,17 @@ impl std::fmt::Debug for IdempotencyCache {
 impl IdempotencyCache {
     /// An in-process cache with the given TTL.
     pub fn new(ttl: Duration) -> Self {
+        Self::bounded(ttl, MAX_CACHE_BYTES)
+    }
+
+    fn bounded(ttl: Duration, bytes: u64) -> Self {
         Self {
             slots: Cache::builder()
-                .max_capacity(MAX_CACHE_SIZE)
+                .max_capacity(bytes)
+                .weigher(|key: &String, slot: &Arc<Slot>| slot.weight(key))
+                // The newest key is the one a retry will name, so it is never
+                // the one refused.
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .time_to_live(ttl)
                 .build(),
             shared: None,
@@ -577,6 +597,9 @@ impl Attempt {
             let result = work.await;
             if let Some(receipt) = Receipt::of(&result) {
                 self.slot.progress.send_replace(Progress::Settled(receipt));
+                // Weighed when it is inserted, and only now does it have a size.
+                let slot = self.slot.clone();
+                self.cache.slots.insert(self.key.clone(), slot);
             }
             return done(result);
         };
@@ -774,21 +797,23 @@ mod tests {
         assert!(!attempt(&cache, Ok(1)).await.unwrap());
     }
 
-    /// The cache is bounded, so a caller cannot exhaust memory by sending keys.
+    /// A commit's receipt holds the table's metadata, so entries are bounded by
+    /// what they weigh, and the newest key is the one that keeps its receipt.
     #[tokio::test]
-    async fn the_cache_is_bounded() {
-        let cache = cache();
-        for i in 0..MAX_CACHE_SIZE + 1_000 {
-            cache.slots.insert(
-                format!("key-{i}"),
-                Arc::new(Slot {
-                    fingerprint: REQUEST,
-                    progress: watch::Sender::new(Progress::Released),
-                }),
-            );
+    async fn receipts_are_bounded_by_their_size() {
+        let cache = IdempotencyCache::bounded(Duration::from_secs(60), 100_000);
+        let body = "x".repeat(10_000);
+        for i in 0..50 {
+            let body = body.clone();
+            cache
+                .run(format!("k{i}"), REQUEST, async move { Ok(body) })
+                .await
+                .unwrap();
         }
         cache.slots.run_pending_tasks();
-        assert!(cache.slots.entry_count() <= MAX_CACHE_SIZE);
+        assert!(cache.slots.weighted_size() <= 100_000);
+        assert!(cache.slots.contains_key("k49"));
+        assert!(!cache.slots.contains_key("k0"));
     }
 
     /// A shared store in memory: fingerprint, and the receipt once there is one.

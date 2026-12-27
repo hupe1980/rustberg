@@ -2,8 +2,8 @@ apiVersion: v2
 name: rustberg
 description: A Helm chart for Rustberg - Apache Iceberg REST Catalog
 type: application
-version: 0.8.0
-appVersion: "0.8.0"
+version: 0.9.0
+appVersion: "0.9.0"
 home: https://github.com/hupe1980/rustberg
 sources:
   - https://github.com/hupe1980/rustberg
@@ -16,7 +16,7 @@ keywords:
   - data-lake
   - lakehouse
   - rust
-icon: https://raw.githubusercontent.com/hupe1980/rustberg/main/docs/assets/logo.png
+icon: https://raw.githubusercontent.com/hupe1980/rustberg/main/site/static/favicon.svg
 annotations:
   artifacthub.io/license: Apache-2.0 OR MIT
   artifacthub.io/category: data-processing

@@ -14,8 +14,6 @@ Rustberg encrypts one thing:
 |------|-----|
 | Everything in transit | TLS 1.2 and 1.3, via rustls |
 
-Everything else is deliberately out of scope — see below.
-
 ### Why the catalog does not encrypt table metadata
 
 Catalog-side encryption would protect the wrong layer:
@@ -58,6 +56,9 @@ key_path = "/etc/rustberg/tls/key.pem"
 - Supplying one path without the other is a startup error.
 - `insecure_http = true` serves plain HTTP; use it only behind a proxy that
   terminates TLS. Setting it beside a certificate is a startup error.
+- A renewed certificate is picked up within a minute, without a restart, so
+  certbot and cert-manager need no hook. Files that do not hold a valid pair are
+  reported in the log and the current certificate stays.
 
 ---
 
@@ -70,9 +71,6 @@ key_path = "/etc/rustberg/tls/key.pem"
 | Stolen warehouse objects | Object-store encryption (SSE-KMS/CMEK) — configured on the bucket |
 | Unauthorised column access | Parquet modular encryption — a table-level concern |
 | Unauthorised catalog access | [Cedar policies](@/docs/authorization.md) |
-
-Rustberg owns the first two rows; the rest belong to the storage layer and the
-table format.
 
 ---
 

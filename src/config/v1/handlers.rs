@@ -38,12 +38,6 @@ fn endpoints_for(
     if !capabilities.views {
         endpoints.retain(|e| !e.contains("/views") && !e.contains("register-view"));
     }
-    if !capabilities.multi_table_commit {
-        endpoints.retain(|e| !e.ends_with("/transactions/commit"));
-    }
-    if !capabilities.register {
-        endpoints.retain(|e| !e.ends_with("/register") && !e.ends_with("register-view"));
-    }
     if !capabilities.scan_planning {
         endpoints.retain(|e| !is_planning(e));
     }
@@ -409,7 +403,7 @@ mod tests {
     /// catalog promises, because the list cannot say "except over there".
     #[test]
     fn a_read_only_catalog_advertises_no_mutations() {
-        let endpoints = endpoints_for(&crate::catalog::Capabilities::read_only(), false, false);
+        let endpoints = endpoints_for(&crate::catalog::Capabilities::remote(true), false, false);
 
         assert!(!endpoints.is_empty(), "reads are still advertised");
         for endpoint in &endpoints {
@@ -427,7 +421,7 @@ mod tests {
     /// endpoint that works everywhere, which is a lie in the other direction.
     #[test]
     fn a_read_only_catalog_still_advertises_metrics_reporting() {
-        let endpoints = endpoints_for(&crate::catalog::Capabilities::read_only(), false, false);
+        let endpoints = endpoints_for(&crate::catalog::Capabilities::remote(true), false, false);
         assert!(endpoints.iter().any(|e| e.ends_with("/metrics")));
     }
 
@@ -446,21 +440,6 @@ mod tests {
                 .any(|e| e.contains("/tables") && e.starts_with("POST ")),
             "table writes are unaffected"
         );
-    }
-
-    #[test]
-    fn losing_multi_table_commit_removes_the_transaction_endpoint() {
-        let capabilities = crate::catalog::Capabilities {
-            multi_table_commit: false,
-            ..crate::catalog::Capabilities::full()
-        };
-        let endpoints = endpoints_for(&capabilities, false, false);
-        assert!(
-            endpoints
-                .iter()
-                .all(|e| !e.ends_with("/transactions/commit"))
-        );
-        assert!(endpoints.iter().any(|e| e.contains("/tables")));
     }
 
     #[test]

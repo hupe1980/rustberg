@@ -40,14 +40,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result, TableIdent};
 use parking_lot::RwLock;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    TableError,
+};
 use serde::{Deserialize, Serialize};
 
 use super::native::{
     Kind, Registry, Shared, Swap, SwapError, location_overlap, lost_race, name_taken,
     namespace_not_found, not_found,
 };
-use super::store::{Entry, NAME_SEPARATOR, PART_SEPARATOR, Page, PageRequest};
+use super::store::{CatalogUnavailable, Entry, NAME_SEPARATOR, PART_SEPARATOR, Page, PageRequest};
 use crate::governance::{Governance, GovernanceEdit, Grant};
 use crate::labels::Labels;
 use crate::location::{claim_ancestors, claim_end, claim_key};
@@ -81,16 +84,6 @@ const TABLES: TableDefinition<&str, &[u8]> = TableDefinition::new("tables");
 /// Padded to twenty digits — the full width of a `u64` — because redb orders
 /// keys lexicographically, and `"10"` sorts before `"9"` without it.
 const POLICIES: TableDefinition<&str, &[u8]> = TableDefinition::new("policy_revisions");
-
-/// Staged tables: key → metadata location. Created with `stage-create`, not yet
-/// committed.
-///
-/// A separate table rather than a flag on [`TABLES`]: every listing, load and
-/// existence check reads that table, and a `staged` column would make each of
-/// them one forgotten `WHERE` away from exposing a table that does not exist
-/// yet. Here the isolation is structural — nothing that reads `TABLES` can see
-/// a staged entry, because it is not in it.
-const STAGED: TableDefinition<&str, &str> = TableDefinition::new("staged_tables");
 
 /// View registry: key → JSON [`Record`].
 ///
@@ -160,6 +153,71 @@ fn db_err(e: impl std::fmt::Display) -> Error {
     Error::new(ErrorKind::Unexpected, format!("redb error: {e}"))
 }
 
+fn io_err(path: &Path, e: std::io::Error) -> Error {
+    Error::new(ErrorKind::Unexpected, format!("{}: {e}", path.display()))
+}
+
+/// Why redb did not open the file, where the caller can act on it.
+fn open_err(path: &Path, e: DatabaseError) -> Error {
+    let path = path.display();
+    match e {
+        DatabaseError::DatabaseAlreadyOpen => CatalogUnavailable::InUse.error(format!(
+            "The catalog {path} is in use: another process, or another application in this one, \
+             has it open. One at a time can."
+        )),
+        DatabaseError::UpgradeRequired(_) | DatabaseError::Storage(StorageError::Corrupted(_)) => {
+            CatalogUnavailable::Unreadable.error(format!("The catalog {path} cannot be read: {e}"))
+        }
+        // How redb says that a file is something else.
+        DatabaseError::Storage(StorageError::Io(ref io))
+            if io.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            CatalogUnavailable::Unreadable.error(format!("{path} is not a catalog: {e}"))
+        }
+        e => Error::new(
+            ErrorKind::Unexpected,
+            format!("The catalog {path} did not open: {e}"),
+        ),
+    }
+}
+
+/// redb records each relation's types and refuses to open one as another.
+fn layout_err(e: TableError) -> Error {
+    match e {
+        TableError::Storage(StorageError::Corrupted(_)) => {
+            CatalogUnavailable::Unreadable.error(format!("The catalog is damaged: {e}"))
+        }
+        TableError::Storage(e) => db_err(e),
+        e => CatalogUnavailable::Unreadable.error(format!(
+            "This catalog file has another build's layout ({e}). Rustberg is pre-release and \
+             ships no migrations: point `catalog_url` at a new directory, or move this file aside."
+        )),
+    }
+}
+
+/// How the catalog at `path` is named while it is being built: beside it, and
+/// after it, so that another catalog in the same directory is left alone.
+fn unfinished(path: &Path) -> (String, &'static str) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    (format!(".{name}-"), ".unfinished")
+}
+
+/// Removes what a first start that was killed left behind.
+fn remove_unfinished(path: &Path, dir: &Path) -> std::io::Result<()> {
+    let (prefix, suffix) = unfinished(path);
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(suffix));
+        if ours && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn json_err(e: impl std::fmt::Display) -> Error {
     Error::new(
         ErrorKind::Unexpected,
@@ -181,41 +239,95 @@ impl RedbCatalog {
         super::file_io::ensure_scheme_supported(&warehouse_location)?;
         let shared = Shared::new(&warehouse_location)?;
 
-        if let Some(parent) = path.as_ref().parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(db_err)?;
-        }
-
-        let db = Database::create(path).map_err(db_err)?;
-
-        // Create every table up front so a read-only transaction never fails on
-        // a missing table before anything has been written.
-        let txn = db.begin_write().map_err(db_err)?;
-        txn.open_table(NAMESPACES).map_err(db_err)?;
-        txn.open_table(TABLES).map_err(db_err)?;
-        txn.open_table(VIEWS).map_err(db_err)?;
-        txn.open_table(LOCATIONS).map_err(db_err)?;
-        // redb records each relation's types and refuses to open one as another.
-        txn.open_table(STAGED).map_err(|e| {
-            Error::new(
-                ErrorKind::Unexpected,
-                "This catalog file has another build's layout. Rustberg is pre-release and \
-                 ships no migrations: point `catalog_url` at a new file, or move this one aside.",
-            )
-            .with_source(e)
-        })?;
-        txn.open_table(POLICIES).map_err(db_err)?;
-        // Inside the same transaction that creates the relations, so the file is
-        // never half-initialised: either it carries this build's layout and says
-        // so, or it carries neither.
-        Self::stamp_or_check_schema(&txn)?;
-        txn.commit().map_err(db_err)?;
+        // Opening syncs to disk several times, which is not work for a Tokio
+        // worker.
+        let path = path.as_ref().to_path_buf();
+        let db = tokio::task::spawn_blocking(move || Self::open_file(&path))
+            .await
+            .map_err(|e| Error::new(ErrorKind::Unexpected, format!("Opening failed: {e}")))??;
 
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
             shared,
         })
+    }
+
+    fn open_file(path: &Path) -> Result<Database> {
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+        if !path.try_exists().map_err(|e| io_err(path, e))? {
+            Self::create_file(path, dir)?;
+        }
+
+        let db = Database::create(path).map_err(|e| open_err(path, e))?;
+        Self::prepare(&db)?;
+
+        // Holding the catalog is what makes this safe: whoever is still building
+        // one of these can no longer publish it.
+        if let Err(error) = remove_unfinished(path, dir) {
+            tracing::warn!(%error, "Remains of an interrupted first start were not removed");
+        }
+        Ok(db)
+    }
+
+    /// Builds a new catalog beside `path` and moves it there once it is complete.
+    ///
+    /// redb writes a new file in several steps and refuses one that stopped
+    /// between them, so a process killed during its first start would otherwise
+    /// leave a file that no later start can open.
+    ///
+    /// If another process was faster, its catalog is the one that is opened: the
+    /// move does not replace a file. A file system with neither hard links nor a
+    /// rename that refuses can only be asked first, so there two *first* starts
+    /// at the same moment are not told apart.
+    fn create_file(path: &Path, dir: &Path) -> Result<()> {
+        let mut builder = tempfile::Builder::new();
+        let (prefix, suffix) = unfinished(path);
+        builder.prefix(&prefix).suffix(suffix);
+        // The mode any new file gets, not the owner-only one of a temporary
+        // file: a volume shared through a group has to stay shared.
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        let file = builder.tempfile_in(dir).map_err(|e| io_err(dir, e))?;
+
+        let db = Database::create(file.path()).map_err(|e| open_err(file.path(), e))?;
+        Self::prepare(&db)?;
+        db.close().map_err(db_err)?;
+
+        if let Err(refused) = file.persist_noclobber(path)
+            && !path.try_exists().map_err(|e| io_err(path, e))?
+        {
+            refused
+                .file
+                .persist(path)
+                .map_err(|e| io_err(path, e.error))?;
+        }
+
+        // Without this a power loss can take the name away again, and every
+        // commit made under it.
+        #[cfg(unix)]
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| io_err(dir, e))?;
+        Ok(())
+    }
+
+    /// Creates every relation and stamps the file, or refuses another layout.
+    ///
+    /// Every table up front, so that a read-only transaction never fails on a
+    /// missing one. The stamp is in the same transaction: the file carries this
+    /// build's layout and says so, or neither.
+    fn prepare(db: &Database) -> Result<()> {
+        let txn = db.begin_write().map_err(db_err)?;
+        for table in [NAMESPACES, TABLES, VIEWS, POLICIES] {
+            txn.open_table(table).map_err(layout_err)?;
+        }
+        txn.open_table(LOCATIONS).map_err(layout_err)?;
+        Self::stamp_or_check_schema(&txn)?;
+        txn.commit().map_err(db_err)
     }
 
     /// Sets how far inside the warehouse a **registered** resource may declare
@@ -244,7 +356,7 @@ impl RedbCatalog {
     /// predates the stamp and *does* hold data is the one case this cannot tell
     /// apart, and it is the pre-release case the release notes cover.
     fn stamp_or_check_schema(txn: &redb::WriteTransaction) -> Result<()> {
-        let mut meta = txn.open_table(META).map_err(db_err)?;
+        let mut meta = txn.open_table(META).map_err(layout_err)?;
 
         let found: Option<u32> = match meta.get(SCHEMA_VERSION_KEY).map_err(db_err)? {
             Some(value) => serde_json::from_slice(value.value()).map_err(json_err)?,
@@ -252,17 +364,15 @@ impl RedbCatalog {
         };
 
         match found {
-            Some(version) if version != SCHEMA_VERSION => Err(Error::new(
-                ErrorKind::Unexpected,
-                format!(
+            Some(version) if version != SCHEMA_VERSION => Err(CatalogUnavailable::Unreadable
+                .error(format!(
                     "This catalog file was written with Rustberg catalog schema v{version}, \
                      and this binary reads v{SCHEMA_VERSION}. Opening it cannot reshape it, \
                      so relations this build expects would be empty and records whose shape \
                      moved would be misread — which shows up as missing tables rather than \
                      as a schema error. Rustberg is pre-release and ships no migrations: \
                      point `catalog_url` at a new file, or move this one aside."
-                ),
-            )),
+                ))),
             Some(_) => Ok(()),
             None => {
                 let encoded = serde_json::to_vec(&SCHEMA_VERSION).map_err(json_err)?;
@@ -306,7 +416,7 @@ impl RedbCatalog {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || match db.read().as_ref() {
             Some(db) => f(db),
-            None => Err(super::CatalogClosed::error()),
+            None => Err(CatalogUnavailable::closed()),
         })
         .await
         .map_err(|e| Error::new(ErrorKind::Unexpected, format!("Registry task failed: {e}")))?
@@ -357,10 +467,18 @@ impl RedbCatalog {
         }
     }
 
-    /// Exclusive upper bound for a prefix scan.
+    /// The least key above everything that starts with `prefix`, which ends in a
+    /// separator: the same key with that separator's successor.
+    ///
+    /// A name contains neither separator, so nothing else lies in between. There
+    /// is no last character to end the range with instead: a name may start with
+    /// any of them.
     fn prefix_end(prefix: &str) -> String {
-        // `\u{FFFF}` sorts above every character a validated name may contain.
-        format!("{prefix}\u{FFFF}")
+        let mut end = prefix.to_string();
+        if let Some(next) = end.pop().and_then(|c| char::from_u32(c as u32 + 1)) {
+            end.push(next);
+        }
+        end
     }
 
     /// Reads one entry on the blocking pool.
@@ -444,11 +562,6 @@ fn apply_swap(txn: &redb::WriteTransaction, kind: Kind, swap: Swap) -> Result<()
             if namespaces.get(ns.as_str()).map_err(db_err)?.is_none() {
                 return Err(namespace_not_found(swap.ident.namespace()));
             }
-            // A table is never both staged and real.
-            if kind == Kind::Table {
-                let mut staged = txn.open_table(STAGED).map_err(db_err)?;
-                staged.remove(key.as_str()).map_err(db_err)?;
-            }
             Record {
                 namespace: swap.ident.namespace().as_ref().clone(),
                 name: swap.ident.name().to_string(),
@@ -499,7 +612,8 @@ impl Registry for RedbCatalog {
             None => (String::new(), 1),
         };
 
-        let end = Self::prefix_end(&prefix);
+        // The top level has no prefix, and so no end.
+        let end = parent.map(|_| Self::prefix_end(&prefix));
         let mut start = Self::scan_start(&prefix, page);
         let probe = page.probe_limit();
 
@@ -512,11 +626,11 @@ impl Registry for RedbCatalog {
                 // whole subtree, so a page costs its children and not their
                 // descendants.
                 while out.len() < probe {
-                    let Some(entry) = table
-                        .range(start.as_str()..end.as_str())
-                        .map_err(db_err)?
-                        .next()
-                    else {
+                    let above = match &end {
+                        Some(end) => table.range(start.as_str()..end.as_str()),
+                        None => table.range(start.as_str()..),
+                    };
+                    let Some(entry) = above.map_err(db_err)?.next() else {
                         break;
                     };
                     let (key, value) = entry.map_err(db_err)?;
@@ -707,22 +821,6 @@ impl Registry for RedbCatalog {
                     ));
                 }
 
-                // Staged tables do not block the drop — they are not tables, and
-                // a client that never committed one has no claim on the name.
-                // They are removed with it, so nothing can later be promoted
-                // into a namespace that no longer exists.
-                {
-                    let mut staged = txn.open_table(STAGED).map_err(db_err)?;
-                    let doomed: Vec<String> = staged
-                        .range(table_prefix.as_str()..table_end.as_str())
-                        .map_err(db_err)?
-                        .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
-                        .collect();
-                    for key in doomed {
-                        staged.remove(key.as_str()).map_err(db_err)?;
-                    }
-                }
-
                 // Dropping a parent would orphan its children: still loadable by
                 // exact path, but absent from every listing.
                 if namespaces
@@ -881,35 +979,6 @@ impl Registry for RedbCatalog {
         .await
     }
 
-    async fn staged(&self, ident: &TableIdent) -> Result<Option<String>> {
-        let key = Self::table_key(ident);
-        self.blocking(move |db| {
-            let txn = db.begin_read().map_err(db_err)?;
-            let staged = txn.open_table(STAGED).map_err(db_err)?;
-            Ok(staged
-                .get(key.as_str())
-                .map_err(db_err)?
-                .map(|location| location.value().to_string()))
-        })
-        .await
-    }
-
-    async fn stage(&self, ident: &TableIdent, metadata_location: &str) -> Result<()> {
-        let key = Self::table_key(ident);
-        let location = metadata_location.to_string();
-        // Overwrites an earlier staging of the name: staging reserves nothing,
-        // and refusing would strand a client that retried after a timeout.
-        self.blocking(move |db| {
-            let txn = db.begin_write().map_err(db_err)?;
-            txn.open_table(STAGED)
-                .map_err(db_err)?
-                .insert(key.as_str(), location.as_str())
-                .map_err(db_err)?;
-            txn.commit().map_err(db_err)
-        })
-        .await
-    }
-
     async fn governance(&self, table: &TableIdent) -> Result<Governance> {
         Ok(self
             .record(Kind::Table, table)
@@ -919,6 +988,29 @@ impl Registry for RedbCatalog {
                 grants: record.grants,
             })
             .unwrap_or_default())
+    }
+
+    async fn labels(
+        &self,
+        ns: &NamespaceIdent,
+        names: Vec<String>,
+    ) -> Result<HashMap<String, Labels>> {
+        let ns = ns.clone();
+        self.blocking(move |db| {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(entries(Kind::Table)).map_err(db_err)?;
+            let mut out = HashMap::new();
+            for name in names {
+                let key = Self::table_key(&TableIdent::new(ns.clone(), name.clone()));
+                if let Some(record) = read_record(&table, &key)?
+                    && !record.labels.is_empty()
+                {
+                    out.insert(name, record.labels);
+                }
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn edit_governance(
@@ -1034,55 +1126,48 @@ impl crate::auth::policy_store::PolicyStore for RedbCatalog {
 
     async fn append(
         &self,
+        after: u64,
         source: &str,
         author: &str,
         note: Option<&str>,
     ) -> crate::error::Result<crate::auth::policy_store::PolicyRevision> {
-        use crate::auth::policy_store::{PolicyRevision, now_ms, version_of};
+        use crate::auth::policy_store::{PolicyRevision, now_ms, replaced, version_of};
 
-        let source = source.to_string();
-        let author = author.to_string();
-        let note = note.map(str::to_string);
+        let revision = PolicyRevision {
+            sequence: after + 1,
+            version: version_of(source),
+            source: source.to_string(),
+            author: author.to_string(),
+            created_at_ms: now_ms(),
+            note: note.map(str::to_string),
+        };
 
-        let revision = self
-            .blocking(move |db| {
-                // Read and write in one transaction: redb serialises writers, so
-                // two replicas cannot mint the same sequence. (A redb catalog is
-                // single-process anyway, but the invariant should not depend on
-                // that.)
-                let txn = db.begin_write().map_err(db_err)?;
-                let revision = {
-                    let mut table = txn.open_table(POLICIES).map_err(db_err)?;
-                    let next = match table.last().map_err(db_err)? {
-                        Some((_, value)) => {
-                            let previous: PolicyRevision =
-                                serde_json::from_slice(value.value()).map_err(json_err)?;
-                            previous.sequence + 1
-                        }
-                        None => 1,
-                    };
-
-                    let revision = PolicyRevision {
-                        sequence: next,
-                        version: version_of(&source),
-                        source,
-                        author,
-                        created_at_ms: now_ms(),
-                        note,
-                    };
-
-                    let encoded = serde_json::to_vec(&revision).map_err(json_err)?;
-                    table
-                        .insert(policy_key(next).as_str(), encoded.as_slice())
-                        .map_err(db_err)?;
-                    revision
+        self.blocking(move |db| {
+            // Checked and written in one transaction; redb has one writer.
+            let txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut table = txn.open_table(POLICIES).map_err(db_err)?;
+                let newest = match table.last().map_err(db_err)? {
+                    Some((_, value)) => {
+                        serde_json::from_slice::<PolicyRevision>(value.value())
+                            .map_err(json_err)?
+                            .sequence
+                    }
+                    None => 0,
                 };
-                txn.commit().map_err(db_err)?;
-                Ok(revision)
-            })
-            .await?;
-
-        Ok(revision)
+                if newest != after {
+                    return Ok(None);
+                }
+                let encoded = serde_json::to_vec(&revision).map_err(json_err)?;
+                table
+                    .insert(policy_key(revision.sequence).as_str(), encoded.as_slice())
+                    .map_err(db_err)?;
+            }
+            txn.commit().map_err(db_err)?;
+            Ok(Some(revision))
+        })
+        .await?
+        .ok_or_else(|| replaced(after))
     }
 
     async fn history(

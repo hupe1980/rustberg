@@ -25,7 +25,8 @@ Authorization: Bearer rb_your_api_key_here
 ```
 
 The bearer form is how Iceberg clients send their `token` property. If both
-headers are sent, `X-API-Key` wins.
+headers are sent, `X-API-Key` wins. The examples below leave the credential out
+where it is not the point.
 
 A **JWT** is accepted as a bearer token:
 
@@ -473,13 +474,22 @@ Until committed, the table is not listed, `GET` returns `404`, and it holds **no
 claim on the name**; if another client creates the name first, the staged commit
 loses.
 
-**2. Commit.** The engine commits atomically with `assert-create`:
+**2. Commit.** The engine creates the table with one commit that asserts it does
+not exist and describes all of it: what step 1 returned, then its own changes.
+Iceberg's libraries and DuckDB send this by themselves.
 
 ```http
 POST /v1/namespaces/analytics/tables/summary
 {
   "requirements": [{ "type": "assert-create" }],
   "updates": [
+    { "action": "assign-uuid", "uuid": "..." },
+    { "action": "upgrade-format-version", "format-version": 2 },
+    { "action": "add-schema", "schema": { ... } },
+    { "action": "set-current-schema", "schema-id": -1 },
+    { "action": "add-spec", "spec": { ... } },
+    { "action": "set-default-spec", "spec-id": -1 },
+    { "action": "set-location", "location": "..." },
     { "action": "add-snapshot", "snapshot": { ... } },
     { "action": "set-snapshot-ref", "ref-name": "main", ... }
   ]
@@ -491,16 +501,16 @@ The table appears at this moment, with its data; it never exists empty.
 | Situation | Result |
 |---|---|
 | Name taken by a real table before the commit | `409 Conflict` — re-read and decide |
-| Staging the same name twice | Allowed; each mints fresh metadata and supersedes the last |
+| Two clients stage the same name | Allowed; the first commit creates *its* table, the second gets `409` |
 | Namespace dropped while staged | `404` |
-| `assert-create` with nothing staged | `404`, saying staging was expected |
+| `assert-create` without staging first | Creates the table; staging only supplies the metadata |
+| `assert-create` without a schema | `400` |
 | Stage abandoned | Nothing to clean up; it reserved nothing |
 
-An `Idempotency-Key` on a staged create is **ignored**, since each call mints
-fresh metadata.
+An `Idempotency-Key` on a staged create is **ignored**: staging changes nothing.
 
-In a multi-replica deployment the staging note lives in Postgres, so any replica
-can commit it.
+The server stores nothing for a staged table, so any replica can take the
+commit.
 
 ### Unregister Table
 
@@ -672,6 +682,10 @@ POST /v1/tables/rename
 
 **Response:** `204 No Content`
 
+Needs `Update` on the table and `Create` in the destination; moving it to another
+namespace also needs `Manage` on it. See
+[authorization](@/docs/authorization.md#actions).
+
 ### Register Table
 
 Register an existing table from a metadata file location.
@@ -763,6 +777,8 @@ UUID, so it does not detect concurrent changes.
 ```http
 POST /v1/views/rename
 ```
+
+Takes the body and needs the rights of [renaming a table](#rename-table).
 
 ---
 
@@ -862,7 +878,9 @@ GET /v1/namespaces/{namespace}/tables/{table}/credentials
       "config": {
         "s3.access-key-id": "ASIATEMP...",
         "s3.secret-access-key": "...",
-        "s3.session-token": "..."
+        "s3.session-token": "...",
+        "s3.session-token-expires-at-ms": "1798416000000",
+        "client.refresh-credentials-endpoint": "v1/namespaces/analytics/tables/events/credentials"
       }
     }
   ]
@@ -871,6 +889,12 @@ GET /v1/namespaces/{namespace}/tables/{table}/credentials
 
 Each entry applies to one `prefix`; clients pick the longest match. An STS
 session policy scopes each credential to that prefix and no wider.
+
+**Long jobs renew by themselves.** Every credential names this endpoint in the
+property its cloud's client reads: `client.refresh-credentials-endpoint` (S3),
+`gcs.oauth2.refresh-credentials-endpoint` or `adls.refresh-credentials-endpoint`.
+Iceberg's Java clients, Spark, Trino and Flink among them, ask it for the next one
+before the current one expires. Every renewal is authorized anew.
 
 **Access follows the caller's permissions.** `Update` on the table yields a
 write-capable credential; read-only principals get one without `s3:PutObject`.
@@ -1001,7 +1025,7 @@ GET /health
 **Response:** `200 OK`
 
 ```json
-{ "status": "healthy", "version": "0.8.0", "timestamp": 1704067200 }
+{ "status": "healthy", "version": "0.9.0", "timestamp": 1704067200 }
 ```
 
 ### Readiness Check
@@ -1015,7 +1039,7 @@ GET /ready
 ```json
 {
   "status": "ready",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "timestamp": 1704067200,
   "components": {
     "catalog": { "status": "ready" },
@@ -1125,19 +1149,10 @@ it, e.g. credential vending with no provider.
 
 ### 404 versus 403
 
-A resource the caller may not **read** is reported as `404`, like a missing one,
-so hidden resources cannot be enumerated.
-
-| Caller may read it? | Action permitted? | Answer |
-|---|---|---|
-| — (does not exist) | — | `404` |
-| no | no | `404` |
-| yes | no | `403` |
-| yes | yes | proceeds |
-
-`403` appears only when the caller can already see the resource. **When
-debugging, treat a `404` on a resource you know exists as a missing `Read`
-grant.** Listings likewise omit what the caller may not read.
+A resource the caller may not **read** answers `404`, like a missing one, and
+listings omit it. `403` appears only when the caller can already see the resource.
+**When debugging, treat a `404` on a resource you know exists as a missing `Read`
+grant.** See [visibility](@/docs/authorization.md#visibility-and-error-codes).
 
 ---
 
@@ -1216,8 +1231,8 @@ Literals are typed by their column, in the spec's single-value form: a date is
 timestamp type, including `timestamp_ns` and `timestamptz_ns`, accepts that
 string or the stored integer.
 
-*Unsupported* terms — a transform, `apply`, an operator from a newer spec — are **widened**, not refused: they stop contributing to
-pruning, so you get a *superset* of matching files, and your client still
+*Unsupported* terms — a transform, `apply`, an operator from a newer spec — are
+**widened**, not refused: they stop contributing to pruning, so you get a *superset* of matching files, and your client still
 applies the whole predicate. Widening is polarity-aware (under a `not` it widens
 to "everything"), so a plan never returns fewer files than needed.
 
@@ -1239,12 +1254,9 @@ half references columns by **field id**, as `read-restrictions` do. Apply both
 halves: pruning is conservative, so a surviving file may hold rows the policy
 filter excludes.
 
-For an unrestricted caller there is no residual: it would only repeat the filter
-you sent, once per task. The Iceberg expressions spec asks a server to omit it,
-and every reference client — Java, PyIceberg — then derives it from its own
-scan filter. A restricted residual is kept deliberately: it is how the policy
-half reaches a cooperating engine, and a reader that cannot parse it fails the
-query rather than reading unfiltered rows.
+An unrestricted caller gets no residual: it would repeat the filter it sent, and
+Iceberg clients derive it from their own scan. A reader that cannot parse a
+restricted one fails the query rather than reading unfiltered rows.
 
 ### Column statistics
 
@@ -1270,6 +1282,8 @@ then compares field ids, so no spelling unlocks a masked column's bounds.
 | A `filter` over a masked column | `403` | Which files survive pruning answers questions about the column's values. The policy's own `@row_filter` may use it |
 | A `@column_mask` over a column the table is **partitioned** on | `403` | Every file carries its partition tuple, and Iceberg writes partition values into the object key, so a plan would publish the column |
 | A table in a federated `rest` mount | `501` | Its manifests are in storage this server does not manage. Refused **per namespace**: native tables beside it still plan, though `/v1/config` stops advertising the endpoint once any mount cannot plan |
+| A table with equality deletes whose old partition spec lost its fields | `501` | Which files such a delete applies to cannot be told, and guessing would return deleted rows |
+| A filter and delete files that would repeat over 64 MB across the tasks | `400` | Each task carries them; narrow the filter or compact the deletes |
 | More than 25 000 files in one plan | `400` | One plan is one response; a silently short plan would read less than asked |
 
 ---
@@ -1343,23 +1357,46 @@ is `PutObject`, `PutObjectAcl`, `PutObjectTagging` or `RestoreObject`. Only the
 first writes data: `PUT …/events/data/00000.parquet?acl` with
 `x-amz-acl: public-read` passes every containment check and publishes the file.
 
-So the endpoint signs an **allowlist** of operations:
+So the endpoint signs an **allowlist** of operations, and each may carry only
+what is listed for it. Anything else is a `400` naming the operation and the
+parameter or header.
 
-| Signed | Not signed |
-|---|---|
-| `GetObject`, `HeadObject`, `PutObject`, `DeleteObject` | `?acl`, `?policy`, `?ownershipControls` — who may read it |
-| `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload` (`?uploads`, `?uploadId`) | `?retention`, `?legal-hold`, `?object-lock`, `?lifecycle` — how long it survives |
-| `DeleteObjects` (`?delete`) | `?requestPayment`, `?restore`, `?intelligent-tiering` — what it costs |
-| `ListObjectsV2` (`?list-type=2`) | `?replication`, `?notification`, `?logging`, `?inventory` — what leaves the bucket |
-| `UploadPartCopy`/`CopyObject`, when the source is inside the same table | `?tagging`, `?versioning`, `?website`, `?cors`, `?encryption`, `?select`, `?torrent` |
+| Operation | Query parameters | `x-amz-*` headers |
+|---|---|---|
+| `GetObject`, `HeadObject` | `versionId`, `partNumber`, `response-*` | `checksum-mode`, customer key |
+| `PutObject` | | `checksum-*`, `storage-class`, `tagging`, `meta-*`, `server-side-encryption*`, `trailer`, `decoded-content-length` |
+| `CopyObject` | | `copy-source*`, `metadata-directive`, `tagging-directive`, `checksum-algorithm`, `storage-class`, `tagging`, `meta-*`, `server-side-encryption*` |
+| `CreateMultipartUpload` | `uploads` | `checksum-algorithm`, `checksum-type`, `storage-class`, `tagging`, `meta-*`, `server-side-encryption*` |
+| `UploadPart` | `partNumber`, `uploadId` | `checksum-*`, customer key, `trailer`, `decoded-content-length` |
+| `UploadPartCopy` | `partNumber`, `uploadId` | `copy-source*`, customer key |
+| `ListParts` | `uploadId`, `max-parts`, `part-number-marker` | customer key |
+| `CompleteMultipartUpload` | `uploadId` | `checksum-*`, `mp-object-size`, customer key |
+| `AbortMultipartUpload` | `uploadId` | `if-match-initiated-time` |
+| `DeleteObject` | `versionId` | `if-match-last-modified-time`, `if-match-size` |
+| `DeleteObjects` | `delete` | `checksum-*` |
+| `ListObjectsV2` | `list-type=2`, `prefix`, `delimiter`, `continuation-token`, `start-after`, `max-keys`, `encoding-type`, `fetch-owner` | `optional-object-attributes` |
 
-`x-amz-acl` and `x-amz-grant-*` are refused too: a signature authorizes *this*
-request, not future grants to others. So are `x-amz-object-lock-*` and
-`x-amz-bypass-governance-retention`, which set or lift retention on an upload or
-a delete.
+"Customer key" is `server-side-encryption-customer-*`. Every operation also takes
+`x-id`, and the headers `x-amz-date`, `-content-sha256`, `-security-token`,
+`-user-agent`, `-te`, `-request-payer`, `-expected-bucket-owner` and
+`-sdk-checksum-algorithm`. Headers that do not start with `x-amz-` are yours to
+send and to change; besides `host` only `content-type` and `content-md5` are
+signed, and S3 refuses a request with an `x-amz-*` header its signature does not
+cover.
 
-Only S3 sub-resources are filtered; ordinary SDK parameters (`x-id`,
-`versionId`, response-header overrides, list continuation tokens) pass through.
+Refused by not being listed: `x-amz-acl` and `x-amz-grant-*`, which would give
+the object to somebody this catalog never sees; `x-amz-object-lock-*` and
+`x-amz-bypass-governance-retention`, which decide whether it can still be
+deleted; and every sub-resource about an object rather than of it (`?acl`,
+`?tagging`, `?retention`, `?restore`).
+
+#### The host is part of the address
+
+S3 finds the bucket in the host, and reads a host it does not know as the *name*
+of a bucket. So a request is signed only for AWS's own S3 hosts, or for the
+[configured endpoint](@/docs/configuration.md#remote-signing) when there is one.
+Access points, website endpoints and other ports are refused. A `Host` header in
+the request is ignored: the signature covers the host of the returned `uri`.
 
 #### A location can be in the body, the query string, or a header
 
@@ -1394,9 +1431,9 @@ checked is what was signed; S3 refuses any other spelling. PyIceberg and the
 Java `S3V4RestSignerClient` already use the returned `uri`.
 
 **Anything not resolvable to a location and an allowlisted operation is
-refused**: bucket-level operations other than `DeleteObjects` and
-`ListObjectsV2`, methods outside GET/HEAD/PUT/POST/DELETE/PATCH, and a
-`DeleteObjects` body or `x-amz-copy-source` this endpoint cannot read exactly.
+refused**: other bucket-level operations, a `DeleteObjects` body or
+`x-amz-copy-source` this endpoint cannot read exactly, and a bare `+`, which some
+storage services read as a space (send `%2B` or `%20`).
 
 | Status | Means |
 |---|---|
@@ -1462,14 +1499,15 @@ read restrictions are worked out anew for each response, so a replayed
 `createTable` or `registerTable` vends **fresh** credentials under the caller's
 present rights.
 
-A staged create ignores the key: each one mints fresh metadata.
+### How long a result is kept
 
-### Across replicas
+| Catalog | Kept in | Another replica replays it | After a restart |
+|---|---|---|---|
+| Postgres | the database, for the advertised lifetime | yes | kept |
+| redb | memory, up to 128 MiB, least recently used dropped first | there is only one | forgotten |
 
-With a Postgres catalog the receipts live in the database, so a retry on another
-replica is replayed. If a replica dies in the middle of a mutation, its key stays
-taken for up to two minutes. The embedded catalog runs one replica and keeps
-receipts in memory; a restart forgets them.
+If a Postgres replica dies in the middle of a mutation, its key stays taken for up
+to two minutes.
 
 ---
 
@@ -1590,14 +1628,18 @@ which `GET /v1/config` describes completely.
 | `GET` | `/management/v1/grants` | an authenticated caller |
 
 The policy set governs every tenant, so everything that requires it is open only
-to callers of the server's default tenant (`--tenant-id`).
+to callers of the operator's tenant (`[server] tenant_id`, or `--tenant-id`), and
+not under a permit that carries a row filter or column mask.
 
 `PUT …/policies` takes `{ "source": "…", "note": "…", "expected_sequence": 7 }`;
-the last two are optional.
+the last two are optional. `POST …/rollback` takes `{ "sequence": 5 }` and the same
+two. A source over 256 KiB is `400`, for `impact` too.
 
 `impact` takes `{ "source": "<candidate Cedar text>" }` and answers who would
 gain or lose which action on which table — and on the policy set — if it were
 installed; see [authorization](@/docs/authorization.md#before-you-save-who-gains-who-loses).
+`checked` says how much was looked at: with `"truncated": true` the catalog was
+too large to walk whole, and `unchecked-tables` counts what it knows it skipped.
 `access` answers who of the principals the rules name may read one table, and in
 what form.
 
@@ -1621,6 +1663,7 @@ seconds. Details in
 | `404` | Rollback named a revision that does not exist |
 | `409` | `expected_sequence` is no longer the newest revision; nothing was changed |
 | `501` | This deployment evaluates no policy (`--no-auth`) |
+| `503` | The change could not be recorded in the audit trail, so it was not made |
 
 ### Labels
 
@@ -1656,8 +1699,9 @@ Asking again for the same purpose replaces a pending request.
 
 An owner approves, denies or revokes with an optional body
 `{ "days": 7, "note": "…" }` — `days` only shortens an approval. Approving your
-own request is `403`, though an owner may deny or revoke it; a grant not in a state the verb applies to is `409`; an
-unknown id is `404` (`NoSuchGrantException`).
+own request is `403`, though an owner may deny or revoke it; a grant not in a
+state the verb applies to is `409`; an unknown id is `404` (`NoSuchGrantException`). A decision is recorded before it is
+stored; one that cannot be recorded is `503` and changes nothing.
 
 `GET /management/v1/grants` is the caller's inbox: `review` holds pending
 requests and active grants on tables the caller may `Manage`, `mine` the
@@ -1729,14 +1773,10 @@ Each is declined explicitly, never a silent partial success.
 
 ### Table maintenance
 
-Rustberg does not compact, rewrite manifests or hunt orphan files. All three
-rewrite data, which would put the catalog in the data path that the
-[row- and column-security story](@/docs/authorization.md) requires it to stay out
-of, and need durable long-running jobs that stateless replicas do not run.
-
-**The metadata half is served through the ordinary REST surface**, with
-compare-and-swap commits, per-operation authorization, and an audit record
-naming the principal:
+Rustberg does not compact, rewrite manifests or hunt orphan files: those rewrite
+data and belong to an external engine, which [events](@/docs/configuration.md#events)
+notify. Metadata maintenance is served through the ordinary REST surface,
+authorized and audited like any commit:
 
 | Operation | How it arrives |
 |---|---|
@@ -1745,8 +1785,8 @@ naming the principal:
 | Discard statistics | `RemoveStatistics`, `RemovePartitionStatistics` |
 | Delete a dropped table's files | `DELETE …/tables/{table}?purgeRequested=true` |
 
-Spark's `expire_snapshots`, or any Iceberg REST maintenance system, works
-against Rustberg; data rewriting needs its own engine.
+Spark's `expire_snapshots` works against it, as does any Iceberg REST maintenance
+system.
 
 ### One name, one thing
 
@@ -1770,20 +1810,13 @@ and `set-location` on a commit, are confined to `<warehouse>/<namespace>/<name>`
 *under* that prefix is allowed.
 
 `add-snapshot`, `set-statistics` and `set-partition-statistics` are confined to
-the table's **own location**, where a renamed table's files still are (a rename
-never moves them).
+the table's **own location**, where a renamed table's files still are. A registered
+resource's metadata is read and its declared `location` checked *before* the
+catalog records anything.
 
-The bound is the resource's prefix, not the warehouse, because it is a security
-boundary; see
-[security](@/docs/security.md#the-storage-boundary-is-the-policy-boundary).
-
-A registered resource's metadata is read and its declared `location` checked
-*before* the catalog records anything.
-
-`storage.location_scope = "warehouse"` widens the bound to the warehouse, for
-adopting a pre-existing lake. See
-[security](@/docs/security.md#the-storage-boundary-is-the-policy-boundary) and
-[configuration](@/docs/configuration.md#where-a-client-may-put-a-table-s-files).
+[Why, and what is checked](@/docs/security.md#the-storage-boundary-is-the-policy-boundary) ·
+[widening the bound](@/docs/configuration.md#where-a-client-may-put-a-table-s-files)
+to adopt an existing lake.
 
 ---
 

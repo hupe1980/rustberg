@@ -44,6 +44,9 @@
     if (!dev) void refresh();
   });
 
+  const term = (g: TableGrant) => terms[g.id] ?? g.days;
+  const termHolds = (g: TableGrant) => Number.isInteger(term(g)) && term(g) >= 1 && term(g) <= g.days;
+
   const pending = $derived(data?.review.filter((g) => g.state === "pending") ?? []);
   const active = $derived(data?.review.filter((g) => g.state === "approved") ?? []);
 
@@ -51,8 +54,7 @@
     busy = g.id;
     rowError = null;
     try {
-      const term = terms[g.id];
-      await decideGrant(g, verb, verb === "approve" && term && term < g.days ? { days: term } : {});
+      await decideGrant(g, verb, verb === "approve" ? { days: term(g) } : {});
       await refresh();
     } catch (e) {
       rowError = { id: g.id, message: (e as ApiError).message };
@@ -123,11 +125,11 @@
                 {:else}
                   <label class="term">
                     <span class="sr-only">Days to grant</span>
-                    <input type="number" min="1" max={g.days} value={terms[g.id] ?? g.days} oninput={(e) => (terms[g.id] = Number((e.target as HTMLInputElement).value))} />
+                    <input type="number" min="1" max={g.days} value={term(g)} aria-invalid={!termHolds(g)} oninput={(e) => (terms[g.id] = e.currentTarget.valueAsNumber)} />
                     <span class="muted small">days</span>
                   </label>
                   <button class="btn" disabled={busy === g.id} onclick={() => decide(g, "deny")}>Deny</button>
-                  <button class="btn primary" disabled={busy === g.id} onclick={() => decide(g, "approve")}><Symbol name="check" size={14} />Approve</button>
+                  <button class="btn primary" disabled={busy === g.id || !termHolds(g)} onclick={() => decide(g, "approve")}><Symbol name="check" size={14} />Approve</button>
                 {/if}
               </div>
             </li>

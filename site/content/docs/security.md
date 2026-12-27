@@ -4,11 +4,9 @@ description = "What Rustberg enforces and where enforcement stops: credential ve
 weight = 5
 
 [extra]
-seo_title = "Security: threat model, enforcement and audit of an Iceberg catalog"
+seo_title = "Iceberg catalog security: threat model and audit"
 +++
 ## Security Model
-
-Rustberg layers its defences:
 
 ```
 TLS 1.2/1.3 ──► Rate Limiting ──► Authentication ──► Authorization ──► Validation ──► Audit
@@ -97,7 +95,7 @@ secret.
 - **Tenant isolation** — expressed *by the policies*, not by a separate layer
 - **Validated at startup** — a policy that does not typecheck is a startup
   failure
-- **Audit trail** — every denial recorded
+- **Audit trail** — every decision recorded, with the rule that made it
 
 ```cedar
 // Tenant isolation, as the default policies express it.
@@ -305,10 +303,18 @@ locations not in the path:
   a `PUT` into your table could copy from another bucket using the catalog's
   role.
 
-**The operation is allowlisted:** object access, multipart upload,
-`DeleteObjects`, `ListObjectsV2`. Sub-resources that change who may reach an
-object (e.g. `PUT …/f.parquet?acl`) and the headers `x-amz-acl`,
-`x-amz-grant-*` and `x-amz-object-lock-*` are refused.
+**The operation is allowlisted, and so is what it may carry:** object access,
+multipart upload, `DeleteObjects` and `ListObjectsV2`, each with a
+[closed list](@/docs/api.md#what-is-signed-and-what-is-refused) of query
+parameters and `x-amz-*` headers. Anything that changes who may reach an object
+(`PUT …/f.parquet?acl`, `x-amz-acl`) is not on it, and neither is what S3 adds
+later.
+
+**The host is checked.** S3 reads the bucket out of the host, so signatures are
+made for AWS's S3 hosts or the one configured endpoint, and cover the host of the
+checked URI — never a `Host` header sent beside it. This rests on the store
+refusing a request with an `x-amz-*` header its signature does not cover. AWS
+does; check yours if it is not AWS.
 
 **The signature covers the URI that was checked.** URL parsers resolve `.`/`..`
 and treat `\` as a separator while S3 takes keys literally, so the endpoint
@@ -362,7 +368,7 @@ All user input is validated:
 | **Properties count** | Max 100 per resource |
 | **Path separators** | Block `/` and `\\` inside a name |
 | **Directory names** | Block `.` and `..` as whole segments |
-| **Unicode category `C`** | Block control, format, private-use and unassigned code points — covers `\0`, the `␟` the entity encoding depends on, and every invisible or directional character |
+| **Invisible characters** | Block Unicode category `C` (control, format, private-use, unassigned: `\0`, the `␟` the entity encoding depends on, zero-width and directional characters), every other code point that renders as nothing, and every space but the ordinary one |
 | **Normalization** | Names must be NFC; another form is refused, with the accepted spelling in the error |
 | **Surrounding whitespace** | Blocked, so two visually identical names cannot be distinct strings |
 | **JWT size** | Tokens over 16 KB rejected before parsing |
@@ -392,6 +398,9 @@ and a policy covers only one. Hence:
 - **All of category `C` is refused.** `Cf` includes zero-width space, soft
   hyphen, byte-order mark and bidirectional overrides: `events` and
   `events<ZWSP>` look identical.
+- **So is whatever else renders as nothing or as a space:** variation selectors
+  (`U+FE0F`), the Hangul fillers, the no-break space. An emoji name is written
+  without its variation selector.
 - **Names must be NFC.** Composed and decomposed `café` differ in bytes, key,
   entity id and storage path. Other forms are refused, not rewritten, and the
   error names the accepted spelling.
@@ -465,7 +474,7 @@ The reason goes to the audit record, joined by `request_id`. See
 - A **caller's** failure — a missing table, a commit conflict, a forbidden
   action — is described in full.
 - A **server's** failure returns a fixed message and status code; the cause goes
-  to the log.
+  to the log on stderr.
 
 This holds in every build, independent of compile profile. The spec's optional
 `stack` field is always empty, since a trace exposes source paths and symbols.
@@ -506,15 +515,7 @@ Structs with custom Debug implementations that redact secrets:
 - `ApiKey` — redacts `key_hash`
 - `StorageCredential` — redacts config values containing `secret`, `token`, or `password`
 
-### In an error message
-
-A server-side problem — a database failure, an unreachable identity provider, a
-configuration mistake — is answered as "an internal error occurred, check the
-server log", with the full text on **stderr**. A credential failure never says
-which part failed, so error text cannot enumerate keys.
-
-Both are unconditional in every build, not keyed on `cfg!(debug_assertions)`;
-identity-provider fetch errors can carry internal hostnames and tokens.
+See also [what an error response says](#what-an-error-response-says).
 
 ---
 
@@ -750,6 +751,9 @@ fail_closed = true
 
 - Records go to **stdout**; application logs go to stderr.
 - A `file` sink that cannot be opened is a startup failure.
+- Rotate the file with `logrotate` as it is: a file that was renamed or deleted is
+  replaced before the next record. No signal, no restart, no `copytruncate`.
+- Lost records are counted in `rustberg_audit_records_lost_total` on `/metrics`.
 - Every event kind goes to this one sink; none is diverted to the application
   log.
 
@@ -789,9 +793,9 @@ Production mode (the default) enforces:
 | TLS | Required | Prevent eavesdropping |
 | Authentication | Required | Prevent unauthorized access |
 | CORS origins | **None allowed** | Iceberg clients are not browsers; a browser needs an explicit grant |
-| Catalog location | Must be explicit | Real metadata must not land in a temp directory |
+| Catalog and warehouse location | Must be explicit | Real tables must not land in a temp directory |
 | `trusted_proxies` | empty | Forwarding headers are ignored, so an address cannot be spoofed |
-| Rate limiting | Enabled | Prevent DoS |
+| Repeated failed logins | Limited per address | Guessing a credential is slow; request quotas are [yours to set](@/docs/configuration.md#rate-limiting) |
 
 With authentication required and no credential configured, Rustberg mints one
 admin key at startup and prints it. It is held in memory only, so a restart

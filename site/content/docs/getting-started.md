@@ -4,7 +4,7 @@ description = "Watch Rustberg enforce a row filter in five minutes, then install
 weight = 1
 
 [extra]
-seo_title = "Get started with Rustberg: an Iceberg REST catalog in one command"
+seo_title = "Get started: an Iceberg REST catalog in one command"
 +++
 Start by watching what Rustberg is for. Then install it, start a catalog with one
 command, and connect an engine.
@@ -36,7 +36,10 @@ same script:
   ✓ the file holds email unmasked
 5 · bob asks the catalog to sign a read of a US file
   ✓ refused (403)
-6 · the audit trail says what happened, and which rule did it
+6 · alice asks what bob sees, and what a change would do, before making it
+  ✓ it says who would lose Read on which table
+  ✓ bob may not see the rules at all
+7 · the audit trail says what happened, and which rule did it
   ✓ files=1, enforcement=cooperative
   ✓ bob's read was decided by policy1 — the analyst rule
 ```
@@ -222,8 +225,8 @@ mkdir -p /var/lib/rustberg/data
 ./rustberg --config /etc/rustberg/config.toml
 ```
 
-Without `--catalog-url` (or `storage.catalog_url` in a config file) the server
-refuses to start; pass `--dev` for an ephemeral catalog. It also refuses to start
+Without `--catalog-url` and `--warehouse` (or `[storage]` in a config file) the
+server refuses to start; pass `--dev` for ephemeral ones. It also refuses to start
 without a certificate, unless `--insecure-http` says that a proxy in front
 terminates TLS.
 
@@ -246,7 +249,7 @@ A first deployment needs these:
 | `RUSTBERG_HOST` | Bind address | `0.0.0.0` |
 | `RUSTBERG_PORT` | Listen port | `8000` |
 | `RUSTBERG_CATALOG_URL` | Catalog: `file:///path`, `postgres://…` or `memory://` | none — required outside `--dev` |
-| `RUSTBERG_WAREHOUSE` | Warehouse root | none |
+| `RUSTBERG_WAREHOUSE` | Warehouse root | none — required outside `--dev` |
 | `RUSTBERG_TLS_CERT`, `RUSTBERG_TLS_KEY` | Certificate and key, PEM | none |
 | `RUSTBERG_INSECURE_HTTP` | Serve without a certificate | `false` |
 | `RUST_LOG` | Log verbosity | `info` |

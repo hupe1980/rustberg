@@ -4,7 +4,7 @@ description = "How Rustberg handles an Iceberg request: identity, Cedar policy, 
 weight = 2
 
 [extra]
-seo_title = "Architecture: how the Iceberg REST catalog decides and commits a request"
+seo_title = "Architecture of a policy-first Iceberg REST catalog"
 +++
 Rustberg is one process: an Iceberg REST API over a small registry, with every
 operation decided by Cedar first. The registry holds one metadata *pointer* per
@@ -79,6 +79,7 @@ backoff itself.
 |---|---|---|
 | Namespaces, tables, views, policy revisions, labels, grants | The catalog (redb or Postgres) | Kept |
 | Table and view metadata | The warehouse | Kept |
+| Parsed table metadata | Memory, up to 64 MiB | Read again |
 | Idempotency receipts | Postgres, or memory with redb | Kept with Postgres |
 | API keys | Configuration, hashed in memory | Read again |
 
@@ -97,7 +98,7 @@ leader. Two replicas that commit to one table at once both succeed, one after a
 retry.
 
 **redb: exactly one process.** It locks its file, so a second process fails to
-start with *Database already open* instead of corrupting anything. On Kubernetes
+start (*the catalog … is in use*) instead of corrupting anything. On Kubernetes
 that means `replicas: 1` and `strategy: Recreate`; a rolling update would start
 the new pod while the old one holds the lock. Reads cannot be scaled out either.
 
@@ -118,24 +119,14 @@ several replicas, without leader election or a consensus protocol.
 Both registries implement Rustberg's own `CatalogStore`, because
 `iceberg::Catalog` cannot serve a REST catalog:
 
-- **No server-side commit.** The only commit method is
-  `update_table(TableCommit)`; `TableCommit` has private fields and a
-  `pub(crate)` builder. Upstream declined to open it (*"users are not supposed to
-  build `TableCommit` directly"*) and points to `Transaction`, which derives
-  requirements from typed actions. A REST server must apply the
-  `(requirements, updates)` it receives verbatim.
+- **No server-side commit.** A REST server must apply the
+  `(requirements, updates)` it receives verbatim. The trait takes a `TableCommit`
+  that only the crate itself can build.
 - **No views.** The trait has no view methods.
-- **No paging.** `list_tables` returns a `Vec` with no cursor, although both
-  registries store tables in a sorted index.
+- **No paging.** `list_tables` returns a `Vec` with no cursor.
 
-Every implementation (`sql`, `rest`, `glue`, `s3tables`) inherits these.
-Rustberg still uses the `iceberg` crate for
-`TableMetadata`, `Table`, `ViewMetadata`, `FileIO`, `TableRequirement::check`,
-`drop_table_data`, and `iceberg-storage-opendal` for cloud object stores. Only
-the registry is written here.
-
-Lakekeeper, the closest comparable project, defines its own catalog trait for the
-same reasons.
+Everything else comes from the `iceberg` crate: table and view metadata, file I/O,
+requirement checks and the object stores. Only the registry is written here.
 
 ### Why Cedar?
 

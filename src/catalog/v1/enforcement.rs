@@ -49,12 +49,9 @@ pub async fn grade(
     obligations: &Obligations,
 ) -> Enforcement {
     let metadata = table.metadata();
-    if obligations.row_filters.is_empty() {
-        return enforcement(metadata, obligations, None);
-    }
-
-    let Some(snapshot) = snapshot else {
-        return enforcement(metadata, obligations, None);
+    let current = metadata.current_schema();
+    let Some(snapshot) = snapshot.filter(|_| !obligations.row_filters.is_empty()) else {
+        return enforcement(metadata, current, obligations, None);
     };
 
     let live = match live_spec_ids(table, snapshot).await {
@@ -76,7 +73,12 @@ pub async fn grade(
         }
     };
 
-    enforcement(metadata, obligations, Some(&live))
+    // What the plan reads them with. A snapshot naming a schema the table does
+    // not have cannot be planned at all.
+    let written = snapshot
+        .schema(metadata)
+        .unwrap_or_else(|_| current.clone());
+    enforcement(metadata, &written, obligations, Some(&live))
 }
 
 /// The partition spec ids the snapshot's live manifests were written under.

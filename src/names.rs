@@ -26,7 +26,10 @@
 //!   zero-width space, soft hyphen, the byte-order mark, and the bidirectional
 //!   overrides. `events` and `events\u{200B}` are two tables no reviewer reading
 //!   the policy file can tell apart. Refusing the whole `C` group covers
-//!   private-use and unassigned code points too.
+//!   private-use and unassigned code points too. Unicode keeps a list of further
+//!   characters that render as nothing and are not in that group — variation
+//!   selectors, the Hangul fillers — and they are refused as well, as is every
+//!   space but the ordinary one.
 //! - **Normalization.** `café` is `caf\u{E9}` in NFC and `cafe\u{301}` in NFD:
 //!   different keys, different entity ids, different storage paths. NFC is
 //!   required and the others are *refused* rather than rewritten — a client that
@@ -44,7 +47,7 @@
 //! them protects nothing.
 
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::error::{AppError, Result};
 
@@ -110,6 +113,31 @@ pub const MAX_PROPERTY_VALUE_LENGTH: usize = 4096;
 /// [`crate::location`] exists to close, arriving through the front door.
 const FORBIDDEN_IN_NAME: &[char] = &['/', '\\'];
 
+/// Whether `c` renders as nothing, as something else, or changes what surrounds
+/// it.
+///
+/// Asked of every string that a policy names or a record repeats: names,
+/// tenants, subjects, roles.
+fn misleads(c: char) -> bool {
+    match c.general_category() {
+        GeneralCategory::SpaceSeparator => c != ' ',
+        GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator => true,
+        _ => {
+            c.general_category_group() == GeneralCategoryGroup::Other
+                // `Default_Ignorable_Code_Point`, less what category `C` holds.
+                || matches!(c,
+                    '\u{034F}'
+                    | '\u{115F}'..='\u{1160}'
+                    | '\u{17B4}'..='\u{17B5}'
+                    | '\u{180B}'..='\u{180F}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FFA0}'
+                    | '\u{E0100}'..='\u{E01EF}')
+        }
+    }
+}
+
 /// Validates a single name segment (namespace level, table name, or view name).
 ///
 /// # Errors
@@ -133,13 +161,10 @@ pub fn validate_name(name: &str, context: &str) -> Result<()> {
     // separator the Cedar entity encoding depends on; `Cf` covers the invisible
     // and directional characters that make two names render identically. See
     // the module docs for why the wider group and not just `is_control`.
-    if let Some(found) = name
-        .chars()
-        .find(|c| c.general_category_group() == GeneralCategoryGroup::Other)
-    {
+    if let Some(found) = name.chars().find(|c| misleads(*c)) {
         return Err(AppError::BadRequest(format!(
-            "{context} contains U+{:04X}, which is a control, formatting, private-use or \
-             unassigned character. Names are compared byte for byte by the policy engine, so \
+            "{context} contains U+{:04X}, which is an invisible, control, private-use or \
+             unassigned character, or a space other than the ordinary one. Names are compared byte for byte by the policy engine, so \
              a character that renders as nothing would make two different resources look like \
              one.",
             found as u32
@@ -307,13 +332,10 @@ pub fn validate_principal_id(id: &str) -> Result<()> {
         )));
     }
 
-    if let Some(found) = id
-        .chars()
-        .find(|c| c.general_category_group() == GeneralCategoryGroup::Other)
-    {
+    if let Some(found) = id.chars().find(|c| misleads(*c)) {
         return Err(AppError::BadRequest(format!(
-            "Principal id contains U+{:04X}, which is a control, formatting, private-use \
-             or unassigned character. Every audit record and log line names the \
+            "Principal id contains U+{:04X}, which is an invisible, control, private-use \
+             or unassigned character, or a space other than the ordinary one. Every audit record and log line names the \
              principal, and a character that renders as nothing — or reverses what \
              follows it — makes that record unreadable or misleading.",
             found as u32
@@ -370,10 +392,7 @@ pub fn unusable_role_char(role: &str) -> Option<char> {
         return Some('\u{0}');
     }
 
-    if let Some(found) = role
-        .chars()
-        .find(|c| c.general_category_group() == GeneralCategoryGroup::Other)
-    {
+    if let Some(found) = role.chars().find(|c| misleads(*c)) {
         return Some(found);
     }
 
@@ -450,46 +469,19 @@ pub fn validate_properties(properties: &std::collections::HashMap<String, String
     Ok(())
 }
 
-/// The view chain a `referenced-by` parameter names, rendered for the audit
-/// trail — outermost view first.
+/// The view chain a `referenced-by` parameter names, outermost first, rendered for
+/// the audit trail like [`crate::auth::Resource::path`].
 ///
-/// # What the parameter is
+/// The parameter is a comma-separated list of `{namespace}{separator}{viewName}`,
+/// with [`PART_SEPARATOR`] as the separator.
 ///
-/// The spec lets a client say which views it reached a table or view *through*:
-/// a comma-separated list of `{namespace}{separator}{viewName}` composites,
-/// outermost first, where the separator is the one `/config` names and defaults
-/// to [`PART_SEPARATOR`] — which is the one this server uses, so the two already
-/// agree.
+/// It is the caller's claim and grants nothing: every load is authorized on its own.
+/// So an unreadable chain is `None`, not an error.
 ///
-/// # It is a claim, never a grant
-///
-/// The caller writes it. It may name views that do not exist, or a chain that
-/// never resolved, and nothing here checks: every load is authorized against the
-/// caller on its own, so a chain cannot launder access to anything. What it is
-/// good for is the audit trail, where *"why did this principal load `payroll`"*
-/// has a different answer when the chain says it arrived through
-/// `finance/summary`.
-///
-/// So this returns `None` rather than an error for anything it cannot read. A
-/// malformed chain has no security consequence, and refusing the load over one
-/// would break a read for a reason the caller could not act on.
-///
-/// # Splitting comes before decoding, and that order is the whole function
-///
-/// The spec says a view name containing a comma arrives percent-encoded as
-/// `%2C`. Decoding the parameter first and splitting afterwards turns
-/// `a%2Cb,c` — two views — into three, and the record then names a view nobody
-/// referenced. So the **raw** parameter value is split on `,`, and each part is
-/// decoded after. Checking a normalised copy of what will be acted on is the
-/// same mistake the signer makes if its path segments are folded.
-///
-/// # What comes back
-///
-/// Each identifier is rendered `tenant-less path/with/slashes`, the spelling
-/// [`crate::auth::Resource::path`] already uses in a record, so a chain and a
-/// `resource_id` read alike. Every segment is held to [`validate_name`], because
-/// this string goes into an audit line and a name carrying `\u{202E}` reverses
-/// the rest of it.
+/// The **raw** value is split on `,` before each part is decoded. A comma inside a
+/// name arrives as `%2C`, and decoding first would record a view nobody named. Every
+/// segment is held to [`validate_name`], because `\u{202E}` would reverse the rest of
+/// the audit line.
 #[must_use]
 pub fn parse_view_chain(raw_parameter: &str) -> Option<Vec<String>> {
     if raw_parameter.is_empty() {
@@ -524,13 +516,46 @@ pub fn parse_view_chain(raw_parameter: &str) -> Option<Vec<String>> {
     (!chain.is_empty()).then_some(chain)
 }
 
+/// Percent-encodes one component of a URL: a path segment, or a query key or
+/// value.
+///
+/// Everything outside RFC 3986's unreserved set is escaped. SigV4 and an Azure
+/// SAS sign the encoded text, so a character spelled any other way is a
+/// signature the store rejects.
+pub(crate) fn percent_encode(component: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(component.len());
+    for byte in component.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Where one of a table's endpoints is, relative to the catalog URI: how a
+/// property in a table's `config` names it, and what clients resolve it against.
+pub(crate) fn table_path(namespace: &[String], table: &str, endpoint: &str) -> String {
+    format!(
+        "v1/namespaces/{}/tables/{}/{endpoint}",
+        percent_encode(&namespace.join(&PART_SEPARATOR.to_string())),
+        percent_encode(table)
+    )
+}
+
 /// Decodes one percent-encoded component, or `None` for a malformed escape or a
 /// result that is not UTF-8.
 ///
 /// Strict on purpose: a component this cannot read exactly is one the audit
 /// record must not repeat. See [`parse_view_chain`] for why decoding happens
 /// per-component rather than over the whole parameter.
-fn percent_decode(component: &str) -> Option<String> {
+pub(crate) fn percent_decode(component: &str) -> Option<String> {
     let bytes = component.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -872,6 +897,34 @@ mod tests {
                 "should have been refused: {name:?}"
             );
         }
+    }
+
+    /// These are not in category `C`, and two names that differ only by one of
+    /// them look alike all the same.
+    #[test]
+    fn a_character_that_only_looks_like_nothing_is_refused_everywhere() {
+        for found in [
+            '\u{034F}',
+            '\u{115F}',
+            '\u{17B4}',
+            '\u{180B}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FFA0}',
+            '\u{E0100}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{00A0}',
+            '\u{2003}',
+            '\u{3000}',
+        ] {
+            let name = format!("sales{found}eu");
+            assert!(validate_name(&name, "Table name").is_err(), "{found:?}");
+            assert!(validate_tenant_id(&name).is_err(), "{found:?}");
+            assert!(validate_principal_id(&name).is_err(), "{found:?}");
+            assert_eq!(unusable_role_char(&name), Some(found));
+        }
+        validate_name("sales eu", "Table name").unwrap();
     }
 
     /// `caf\u{E9}` and `cafe\u{301}` display identically and are different

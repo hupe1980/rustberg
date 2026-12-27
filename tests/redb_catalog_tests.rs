@@ -1826,9 +1826,8 @@ async fn a_catalog_file_with_another_layout_is_refused() {
     {
         let db = redb::Database::create(&path).expect("create");
         let txn = db.begin_write().expect("write txn");
-        let staged: redb::TableDefinition<&str, &[u8]> =
-            redb::TableDefinition::new("staged_tables");
-        txn.open_table(staged).expect("staged");
+        let locations: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("locations");
+        txn.open_table(locations).expect("locations");
         let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
         txn.open_table(meta)
             .expect("meta")

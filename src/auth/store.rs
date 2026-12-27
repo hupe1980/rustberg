@@ -19,7 +19,6 @@ use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Represents an API key with associated metadata.
@@ -27,9 +26,6 @@ use zeroize::Zeroizing;
 /// Note: Custom Debug implementation redacts `key_hash` for security.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ApiKey {
-    /// Unique identifier for this API key.
-    pub id: Uuid,
-
     /// Human-readable name for this key.
     pub name: String,
 
@@ -50,33 +46,20 @@ pub struct ApiKey {
     #[serde(default)]
     pub purposes: Vec<String>,
 
-    /// Whether this key is enabled.
-    pub enabled: bool,
-
-    /// When this key was created.
-    pub created_at: DateTime<Utc>,
-
     /// When this key expires (None = never).
     pub expires_at: Option<DateTime<Utc>>,
-
-    /// Description/notes about this key.
-    pub description: Option<String>,
 }
 
 impl std::fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiKey")
-            .field("id", &self.id)
             .field("name", &self.name)
             .field("key_prefix", &self.key_prefix)
             .field("key_hash", &"[REDACTED]")
             .field("tenant_id", &self.tenant_id)
             .field("roles", &self.roles)
             .field("purposes", &self.purposes)
-            .field("enabled", &self.enabled)
-            .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
-            .field("description", &self.description)
             .finish()
     }
 }
@@ -110,7 +93,6 @@ pub struct ApiKeyBuilder {
     roles: Vec<String>,
     purposes: Vec<String>,
     expires_at: Option<DateTime<Utc>>,
-    description: Option<String>,
 }
 
 impl ApiKeyBuilder {
@@ -122,7 +104,6 @@ impl ApiKeyBuilder {
             roles: Vec::new(),
             purposes: Vec::new(),
             expires_at: None,
-            description: None,
         }
     }
 
@@ -150,12 +131,6 @@ impl ApiKeyBuilder {
         self
     }
 
-    /// Sets the description.
-    pub fn with_description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
     /// Builds the API key and returns both the key object and the plaintext key.
     ///
     /// The plaintext is returned in a [`Zeroizing`] wrapper: it is a live
@@ -170,17 +145,13 @@ impl ApiKeyBuilder {
         let key_hash = hash_api_key(&plaintext_key);
 
         let api_key = ApiKey {
-            id: Uuid::new_v4(),
             name: self.name,
             key_prefix,
             key_hash,
             tenant_id: self.tenant_id,
             roles: self.roles,
             purposes: self.purposes,
-            enabled: true,
-            created_at: Utc::now(),
             expires_at: self.expires_at,
-            description: self.description,
         };
 
         (api_key, plaintext_key)
@@ -195,17 +166,13 @@ impl ApiKeyBuilder {
         let key_hash = hash_api_key(plaintext_key);
 
         ApiKey {
-            id: Uuid::new_v4(),
             name: self.name,
             key_prefix,
             key_hash,
             tenant_id: self.tenant_id,
             roles: self.roles,
             purposes: self.purposes,
-            enabled: true,
-            created_at: Utc::now(),
             expires_at: self.expires_at,
-            description: self.description,
         }
     }
 }
@@ -351,12 +318,10 @@ mod tests {
         let (key, plaintext) = ApiKeyBuilder::new("test-key", "tenant-1")
             .with_role("admin")
             .with_role("reader")
-            .with_description("Test API key")
             .build();
 
         assert_eq!(key.name, "test-key");
         assert_eq!(key.tenant_id, "tenant-1");
-        assert!(key.enabled);
         assert!(!key.is_expired());
         assert!(plaintext.starts_with("rb_"));
         assert_eq!(key.roles, vec!["admin", "reader"]);

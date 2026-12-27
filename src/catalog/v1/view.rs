@@ -20,9 +20,10 @@ use uuid::Uuid;
 use super::extract::{NamespacePath, ViewPath};
 use super::guard::{self, Target};
 use super::idempotency::{Idempotency, Keyed};
-use super::pagination::{PaginationQuery, collect_listing};
+use super::pagination::PaginationQuery;
 use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, RequestFacts};
+use crate::catalog::Session;
 use crate::error::{AppError, Result};
 use crate::names::{validate_namespace, validate_properties, validate_table_name};
 
@@ -272,43 +273,16 @@ pub async fn list_views(
     namespace: NamespacePath,
     axum::extract::Query(query): axum::extract::Query<ListViewsQuery>,
 ) -> Result<AxumJson<ListViewsResponse>> {
-    let authorized = guard::authorize(
-        &state,
-        &principal,
-        &request,
-        &namespace,
-        Target::Namespace,
-        Action::List,
-    )
-    .await?;
-
-    let page = collect_listing(
-        &PaginationQuery::new(query.page_token, query.page_size),
-        |page| {
-            let (state, namespace) = (&state, &namespace);
-            async move { Ok(state.catalog.list_views(namespace, &page).await?) }
-        },
-        |ident: TableIdent| {
-            let (state, principal, facts) = (&state, &principal, &request);
-            let owner = &authorized.owner;
-            async move {
-                let visible = guard::can_see(
-                    state,
-                    principal,
-                    facts,
-                    owner,
-                    ident.namespace(),
-                    Target::View(ident.name()),
-                )
-                .await;
-                (visible, ident)
-            }
-        },
-    )
-    .await?;
+    let page = Session::new(state, principal)
+        .with_request_context(request)
+        .views(
+            &namespace,
+            PaginationQuery::new(query.page_token, query.page_size).extent()?,
+        )
+        .await?;
 
     Ok(AxumJson(ListViewsResponse {
-        next_page_token: page.next_page_token,
+        next_page_token: page.next_page_token(),
         identifiers: page
             .items
             .into_iter()
@@ -684,6 +658,16 @@ pub async fn commit_view(
                 }
             }
 
+            let assigned = payload.updates.iter().filter_map(|update| match update {
+                ViewUpdate::AssignUuid { uuid } => Some(*uuid),
+                _ => None,
+            });
+            crate::catalog::store::reject_changed_uuid(
+                &view_ident,
+                current_metadata.uuid(),
+                assigned,
+            )?;
+
             // Apply updates using ViewMetadataBuilder
             let mut metadata_builder = current_metadata.into_builder();
 
@@ -764,36 +748,17 @@ pub async fn rename_view(
     let src_namespace_ident = NamespaceIdent::from_vec(payload.source.namespace.clone())?;
     let dest_namespace_ident = NamespaceIdent::from_vec(payload.destination.namespace.clone())?;
 
-    // `Update` on the source and `Create` on the destination, matching
-    // `renameTable`. Requiring `Delete` on the source instead would stop the
-    // documented `writer` role — create and update, deliberately not delete —
-    // from renaming a view while still allowing it to rename a table.
-    let src = guard::authorize(
+    guard::authorize_rename(
         &state,
         &principal,
         &request,
-        &src_namespace_ident,
-        Target::View(&payload.source.name),
-        Action::Update,
+        (&src_namespace_ident, Target::View(&payload.source.name)),
+        (
+            &dest_namespace_ident,
+            Target::View(&payload.destination.name),
+        ),
     )
     .await?;
-
-    let dest = guard::authorize(
-        &state,
-        &principal,
-        &request,
-        &dest_namespace_ident,
-        Target::View(&payload.destination.name),
-        Action::Create,
-    )
-    .await?;
-
-    // A rename is not a mechanism for moving data between tenants.
-    if src.owner != dest.owner {
-        return Err(AppError::Forbidden(
-            "Cannot move views between namespaces owned by different tenants".to_string(),
-        ));
-    }
 
     let src_ident = TableIdent::new(src_namespace_ident, payload.source.name);
     let dest_ident = TableIdent::new(dest_namespace_ident, payload.destination.name);

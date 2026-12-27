@@ -89,8 +89,61 @@ impl TableCommit {
 
     /// Makes a staged table real, with `updates` applied. Refused when the name
     /// has been taken since.
-    pub fn create(table: TableIdent, updates: Vec<TableUpdate>) -> Self {
-        Self::new(table, vec![TableRequirement::NotExist], updates)
+    ///
+    /// Staging stores nothing, so the commit describes the whole table: these
+    /// are the updates that build `staged`, followed by `updates`.
+    pub fn create(staged: &Table, updates: Vec<TableUpdate>) -> Self {
+        let metadata = staged.metadata();
+        let last_added = iceberg::spec::TableMetadataBuilder::LAST_ADDED;
+        let mut all = vec![
+            TableUpdate::AssignUuid {
+                uuid: metadata.uuid(),
+            },
+            TableUpdate::UpgradeFormatVersion {
+                format_version: metadata.format_version(),
+            },
+            TableUpdate::AddSchema {
+                schema: metadata.current_schema().as_ref().clone(),
+            },
+            TableUpdate::SetCurrentSchema {
+                schema_id: last_added,
+            },
+            TableUpdate::AddSpec {
+                spec: metadata
+                    .default_partition_spec()
+                    .as_ref()
+                    .clone()
+                    .into_unbound(),
+            },
+            TableUpdate::SetDefaultSpec {
+                spec_id: last_added,
+            },
+            TableUpdate::AddSortOrder {
+                sort_order: metadata.default_sort_order().as_ref().clone(),
+            },
+            TableUpdate::SetDefaultSortOrder {
+                sort_order_id: i64::from(last_added),
+            },
+            TableUpdate::SetLocation {
+                location: metadata.location().to_string(),
+            },
+            TableUpdate::SetProperties {
+                updates: metadata.properties().clone(),
+            },
+        ];
+        all.extend(updates);
+        Self::new(
+            staged.identifier().clone(),
+            vec![TableRequirement::NotExist],
+            all,
+        )
+    }
+
+    pub(crate) fn assigned_uuids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+        self.updates.iter().filter_map(|update| match update {
+            TableUpdate::AssignUuid { uuid } => Some(*uuid),
+            _ => None,
+        })
     }
 
     /// Whether this commit creates its table rather than changing it.
@@ -101,15 +154,30 @@ impl TableCommit {
     }
 }
 
-/// The store was closed; carried as the source of the error it answers with, so
-/// it is recognised by type and never by its wording.
-#[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("this catalog is closed")]
-pub struct CatalogClosed;
+/// Why a catalog cannot be used at all. Carried as the source of the store's
+/// error, so it is recognised by type and never by its wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogUnavailable {
+    /// This application closed it.
+    #[error("this catalog is closed")]
+    Closed,
+    /// Another process, or another application in this one, has it open.
+    #[error("this catalog is in use")]
+    InUse,
+    /// It is there and this build cannot read it: another layout, damage, or
+    /// not a catalog. Never said for an I/O or permission failure, which may
+    /// pass and says nothing about the content.
+    #[error("this catalog cannot be read by this build")]
+    Unreadable,
+}
 
-impl CatalogClosed {
-    pub(crate) fn error() -> Error {
-        Error::new(ErrorKind::Unexpected, "This catalog is closed").with_source(CatalogClosed)
+impl CatalogUnavailable {
+    pub(crate) fn error(self, message: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Unexpected, message).with_source(self)
+    }
+
+    pub(crate) fn closed() -> Error {
+        Self::Closed.error("This catalog is closed")
     }
 }
 
@@ -172,6 +240,32 @@ pub(crate) fn reject_stale_row_lineage(
     }
 
     Ok(())
+}
+
+/// Refuses to give a table or view another identity.
+///
+/// A client knows by the UUID that a name still means what it loaded, and
+/// refuses to go on when it changes. An `assign-uuid` that repeats the current
+/// one is what a create sends, and passes.
+///
+/// # Errors
+///
+/// [`ErrorKind::CatalogCommitConflicts`] naming both.
+pub(crate) fn reject_changed_uuid(
+    ident: &TableIdent,
+    current: uuid::Uuid,
+    assigned: impl IntoIterator<Item = uuid::Uuid>,
+) -> Result<()> {
+    match assigned.into_iter().find(|uuid| *uuid != current) {
+        None => Ok(()),
+        Some(other) => Err(Error::new(
+            ErrorKind::CatalogCommitConflicts,
+            format!(
+                "Commit conflict on {ident}: its UUID is {current} and cannot become {other}. \
+                 The commit was built for something else that had this name."
+            ),
+        )),
+    }
 }
 
 /// Refuses to forget a name a live column used to have.
@@ -467,7 +561,7 @@ pub trait CatalogStore: Debug + Send + Sync {
 
     /// Closes the store and releases what it holds: a file lock, a connection
     /// pool. Waits for operations in progress; every later one fails with
-    /// [`CatalogClosed`]. Closing twice is not an error.
+    /// [`CatalogUnavailable::Closed`]. Closing twice is not an error.
     ///
     /// The default is for a store that holds nothing.
     async fn close(&self) {}
@@ -514,18 +608,15 @@ pub trait CatalogStore: Debug + Send + Sync {
         creation: TableCreation,
     ) -> Result<Table>;
 
-    /// Builds a table's first metadata without making the table visible.
+    /// Builds a table's first metadata and stores nothing.
     ///
     /// This is `stage-create`, and it is how Spark performs `CREATE TABLE AS
-    /// SELECT`: the engine needs somewhere to write data files *before* the
-    /// table exists, then commits the whole thing atomically. A staged table is
-    /// absent from every listing, does not resolve to a load, and does not
-    /// reserve its name — two clients may stage the same name, and the first to
-    /// commit wins.
+    /// SELECT`: the engine needs a location and field ids to write data files
+    /// with *before* the table exists, then creates it with one commit that
+    /// carries the whole document. A staged table is not listed, does not load
+    /// and does not reserve its name: the first of two commits wins.
     ///
-    /// It becomes real through [`commit_table`](Self::commit_table) carrying a
-    /// [`TableRequirement::NotExist`] requirement. Until then it is a metadata
-    /// file and a note to self.
+    /// The returned table names no metadata file, because there is none.
     async fn stage_create_table(
         &self,
         namespace: &NamespaceIdent,
@@ -556,6 +647,16 @@ pub trait CatalogStore: Debug + Send + Sync {
     /// not exist.
     async fn table_governance(&self, _table: &TableIdent) -> Result<Governance> {
         Ok(Governance::default())
+    }
+
+    /// The labels of those of `names` in `namespace` that carry any, in one
+    /// round trip: a listing needs them for a page of tables at a time.
+    async fn table_labels(
+        &self,
+        _namespace: &NamespaceIdent,
+        _names: Vec<String>,
+    ) -> Result<HashMap<String, Labels>> {
+        Ok(HashMap::new())
     }
 
     /// Applies `edit` to the table's labels and grants atomically and returns
@@ -605,7 +706,13 @@ pub trait CatalogStore: Debug + Send + Sync {
         table: &TableIdent,
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
-    ) -> Result<Table>;
+    ) -> Result<Table> {
+        let commit = TableCommit::new(table.clone(), requirements, updates);
+        self.commit_tables_atomic(vec![commit])
+            .await?
+            .pop()
+            .ok_or_else(|| Error::new(ErrorKind::Unexpected, "Commit returned no table"))
+    }
 
     /// Commits several tables atomically: either all advance or none do.
     ///
@@ -763,142 +870,6 @@ pub trait CatalogStore: Debug + Send + Sync {
 
     /// Checks that the metadata store is reachable, for `/ready`.
     async fn storage_health_check(&self) -> Result<StorageHealthStatus>;
-}
-
-/// A [`CatalogStore`] whose every operation fails.
-///
-/// Exists so a test can ask what the layers above do when the backend is
-/// *unreachable*, which must not give the same answer as a resource being
-/// *absent*. See [`crate::catalog::v1::guard`].
-#[derive(Debug)]
-pub struct UnreachableStore;
-
-impl UnreachableStore {
-    fn down<T>() -> Result<T> {
-        Err(iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "the metadata store is unreachable",
-        ))
-    }
-}
-
-#[async_trait]
-impl CatalogStore for UnreachableStore {
-    async fn list_namespaces(
-        &self,
-        _: Option<&NamespaceIdent>,
-        _: &PageRequest,
-    ) -> Result<Page<Namespace>> {
-        Self::down()
-    }
-    async fn create_namespace(
-        &self,
-        _: &NamespaceIdent,
-        _: HashMap<String, String>,
-    ) -> Result<Namespace> {
-        Self::down()
-    }
-    async fn get_namespace(&self, _: &NamespaceIdent) -> Result<Namespace> {
-        Self::down()
-    }
-    async fn namespace_exists(&self, _: &NamespaceIdent) -> Result<bool> {
-        Self::down()
-    }
-    async fn update_namespace(
-        &self,
-        _: &NamespaceIdent,
-        _: Vec<String>,
-        _: HashMap<String, String>,
-    ) -> Result<Vec<String>> {
-        Self::down()
-    }
-    async fn drop_namespace(&self, _: &NamespaceIdent) -> Result<()> {
-        Self::down()
-    }
-    async fn list_tables(&self, _: &NamespaceIdent, _: &PageRequest) -> Result<Page<TableIdent>> {
-        Self::down()
-    }
-    async fn create_table(&self, _: &NamespaceIdent, _: TableCreation) -> Result<Table> {
-        Self::down()
-    }
-    async fn stage_create_table(&self, _: &NamespaceIdent, _: TableCreation) -> Result<Table> {
-        Self::down()
-    }
-    async fn load_table(&self, _: &TableIdent) -> Result<Table> {
-        Self::down()
-    }
-    async fn metadata_pointer(&self, _: &TableIdent) -> Result<Option<String>> {
-        Self::down()
-    }
-    async fn table_exists(&self, _: &TableIdent) -> Result<bool> {
-        Self::down()
-    }
-    async fn register_table(&self, _: &TableIdent, _: String) -> Result<Table> {
-        Self::down()
-    }
-    async fn commit_table(
-        &self,
-        _: &TableIdent,
-        _: Vec<TableRequirement>,
-        _: Vec<TableUpdate>,
-    ) -> Result<Table> {
-        Self::down()
-    }
-    async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
-        Self::down()
-    }
-    async fn rename_table(&self, _: &TableIdent, _: &TableIdent) -> Result<()> {
-        Self::down()
-    }
-    async fn drop_table(&self, _: &TableIdent) -> Result<()> {
-        Self::down()
-    }
-    async fn purge_table(&self, _: &TableIdent) -> Result<()> {
-        Self::down()
-    }
-    async fn list_views(&self, _: &NamespaceIdent, _: &PageRequest) -> Result<Page<TableIdent>> {
-        Self::down()
-    }
-    async fn view_exists(&self, _: &TableIdent) -> Result<bool> {
-        Self::down()
-    }
-    async fn load_view(&self, _: &TableIdent) -> Result<(String, ViewMetadata)> {
-        Self::down()
-    }
-    async fn register_view(&self, _: &TableIdent, _: String) -> Result<(String, ViewMetadata)> {
-        Self::down()
-    }
-    async fn create_view(&self, _: &TableIdent, _: ViewMetadata) -> Result<(String, ViewMetadata)> {
-        Self::down()
-    }
-    async fn update_view(
-        &self,
-        _: &TableIdent,
-        _: &str,
-        _: ViewMetadata,
-    ) -> Result<(String, ViewMetadata)> {
-        Self::down()
-    }
-    async fn drop_view(&self, _: &TableIdent) -> Result<()> {
-        Self::down()
-    }
-    async fn rename_view(&self, _: &TableIdent, _: &TableIdent) -> Result<()> {
-        Self::down()
-    }
-    async fn warehouse_for(&self, _: &NamespaceIdent) -> Option<String> {
-        None
-    }
-    fn namespace_prefix_for(&self, _: &NamespaceIdent) -> Option<String> {
-        None
-    }
-    /// Everything, so a caller's refusal comes from the store being down rather
-    /// than from a capability that was never the reason.
-    fn capabilities_for(&self, _: Option<&NamespaceIdent>) -> Capabilities {
-        Capabilities::full()
-    }
-    async fn storage_health_check(&self) -> Result<StorageHealthStatus> {
-        Ok(StorageHealthStatus::unhealthy("unreachable", "test double"))
-    }
 }
 
 /// Checks one commit requirement, and words a failure as the reference

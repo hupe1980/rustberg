@@ -16,35 +16,19 @@
 //! there. Everything a mount returns is re-prefixed, so a client sees one
 //! coherent tree and never learns where the boundary is.
 //!
-//! # Why this changes what a name resolves to, and not how a decision is made
-//!
-//! The authorization model already treats the top-level namespace as the unit of
-//! ownership, so mounting slots in underneath it: [`guard`] still resolves an
-//! owner and asks the same question of the same policy set. What changes is only
-//! which backend answers `get_namespace`.
-//!
-//! [`guard`]: crate::catalog::v1::guard
-//!
 //! # Ownership is declared by the mount
 //!
-//! A mount states which tenant owns it, and that answer is authoritative for
-//! everything inside. It has to be: a foreign catalog's namespaces carry no
-//! Rustberg ownership property, so reading ownership from them would make every
-//! federated namespace unowned — and an unowned namespace is invisible to
-//! everybody, which would silently turn a working mount into an empty one.
+//! A mount names the tenant that owns everything in it, and [`guard`] decides on
+//! that owner as for any namespace. The foreign catalog's own properties are not
+//! read: they carry no Rustberg owner, and whoever writes there could otherwise
+//! choose one.
 //!
-//! Declaring it also makes the boundary honest. A mount is somebody else's
-//! catalog; Rustberg cannot police who writes what inside it, so claiming
-//! per-namespace ownership there would be a promise it cannot keep. One mount,
-//! one tenant.
+//! [`guard`]: crate::catalog::v1::guard
 //!
 //! # What cannot cross a mount
 //!
 //! Renames and multi-table transactions are refused across mounts, because
-//! neither can be made atomic between two independent catalogs. Rustberg could
-//! *sequence* them and usually get away with it; it would also, sometimes, leave
-//! a table dropped from one catalog and never created in the other. Refusing is
-//! the only answer that is true in every case.
+//! neither can be made atomic between two independent catalogs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,12 +36,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iceberg::spec::ViewMetadata;
 use iceberg::table::Table;
-use iceberg::{
-    Error, ErrorKind, Namespace, NamespaceIdent, Result, TableCreation, TableIdent,
-    TableRequirement, TableUpdate,
-};
+use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, Result, TableCreation, TableIdent};
 
-use super::capabilities::{Capabilities, Capability};
+use super::capabilities::Capabilities;
 use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus, TableCommit};
 use crate::catalog::v1::ownership;
 use crate::governance::{Governance, GovernanceEdit};
@@ -343,18 +324,28 @@ impl FederatedCatalog {
         }
     }
 
-    /// Rejects an operation a mount cannot perform.
-    fn require(mount: &Mount, capability: Capability) -> Result<()> {
-        if capability.present_in(&mount.capabilities) {
+    /// Refuses a change under a mount that takes none.
+    fn writable(mount: &Mount) -> Result<()> {
+        if mount.capabilities.write {
             return Ok(());
         }
         Err(Error::new(
             ErrorKind::FeatureUnsupported,
             format!(
-                "Mount '{}' does not support {capability}. It is served by a backend that \
-                 cannot perform this operation, so it is refused rather than partially applied.",
+                "Mount '{}' is read-only here. Make the change in the catalog that owns it.",
                 mount.name
             ),
+        ))
+    }
+
+    /// Refuses a view operation under a mount that has no views.
+    fn has_views(mount: &Mount) -> Result<()> {
+        if mount.capabilities.views {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!("The catalog mounted at '{}' serves no views.", mount.name),
         ))
     }
 
@@ -595,7 +586,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(namespace) {
             Routed::Default => self.default.create_namespace(namespace, properties).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
+                Self::writable(mount)?;
                 if inner.is_empty() {
                     return Err(Error::new(
                         ErrorKind::NamespaceAlreadyExists,
@@ -667,7 +658,7 @@ impl CatalogStore for FederatedCatalog {
                     .await
             }
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
+                Self::writable(mount)?;
                 if inner.is_empty() {
                     return Err(Error::new(
                         ErrorKind::FeatureUnsupported,
@@ -690,7 +681,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(namespace) {
             Routed::Default => self.default.drop_namespace(namespace).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
+                Self::writable(mount)?;
                 if inner.is_empty() {
                     return Err(Error::new(
                         ErrorKind::FeatureUnsupported,
@@ -754,7 +745,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(namespace) {
             Routed::Default => self.default.create_table(namespace, creation).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
+                Self::writable(mount)?;
                 let table = mount
                     .store
                     .create_table(&Self::inner_namespace(inner)?, creation)
@@ -795,6 +786,17 @@ impl CatalogStore for FederatedCatalog {
         }
     }
 
+    async fn table_labels(
+        &self,
+        namespace: &NamespaceIdent,
+        names: Vec<String>,
+    ) -> Result<HashMap<String, Labels>> {
+        match self.route(namespace) {
+            Routed::Default => self.default.table_labels(namespace, names).await,
+            Routed::Mounted { .. } => Ok(HashMap::new()),
+        }
+    }
+
     async fn update_governance(
         &self,
         table: &TableIdent,
@@ -821,7 +823,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(namespace) {
             Routed::Default => self.default.stage_create_table(namespace, creation).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::StageCreate)?;
+                Self::writable(mount)?;
                 let table = mount
                     .store
                     .stage_create_table(&Self::inner_namespace(inner)?, creation)
@@ -872,39 +874,12 @@ impl CatalogStore for FederatedCatalog {
         match self.route(table.namespace()) {
             Routed::Default => self.default.register_table(table, metadata_location).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Register)?;
+                Self::writable(mount)?;
                 let registered = mount
                     .store
                     .register_table(&Self::inner_ident(inner, table.name())?, metadata_location)
                     .await?;
                 Self::prefixed_table(mount, registered)
-            }
-        }
-    }
-
-    async fn commit_table(
-        &self,
-        table: &TableIdent,
-        requirements: Vec<TableRequirement>,
-        updates: Vec<TableUpdate>,
-    ) -> Result<Table> {
-        match self.route(table.namespace()) {
-            Routed::Default => {
-                self.default
-                    .commit_table(table, requirements, updates)
-                    .await
-            }
-            Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
-                let committed = mount
-                    .store
-                    .commit_table(
-                        &Self::inner_ident(inner, table.name())?,
-                        requirements,
-                        updates,
-                    )
-                    .await?;
-                Self::prefixed_table(mount, committed)
             }
         }
     }
@@ -945,7 +920,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(commits[0].table.namespace()) {
             Routed::Default => self.default.commit_tables_atomic(commits).await,
             Routed::Mounted { mount, .. } => {
-                Self::require(mount, Capability::MultiTableCommit)?;
+                Self::writable(mount)?;
 
                 let mut inner = Vec::with_capacity(commits.len());
                 for commit in commits {
@@ -977,7 +952,7 @@ impl CatalogStore for FederatedCatalog {
                     inner: to_inner,
                 },
             ) if from.name == to.name => {
-                Self::require(from, Capability::Write)?;
+                Self::writable(from)?;
                 from.store
                     .rename_table(
                         &Self::inner_ident(from_inner, src.name())?,
@@ -993,7 +968,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(table.namespace()) {
             Routed::Default => self.default.unregister_table(table).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
+                Self::writable(mount)?;
                 let released = mount
                     .store
                     .unregister_table(&Self::inner_ident(inner, table.name())?)
@@ -1007,7 +982,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(table.namespace()) {
             Routed::Default => self.default.drop_table(table).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Write)?;
+                Self::writable(mount)?;
                 mount
                     .store
                     .drop_table(&Self::inner_ident(inner, table.name())?)
@@ -1020,7 +995,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(table.namespace()) {
             Routed::Default => self.default.purge_table(table).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Purge)?;
+                Self::writable(mount)?;
                 mount
                     .store
                     .purge_table(&Self::inner_ident(inner, table.name())?)
@@ -1084,7 +1059,7 @@ impl CatalogStore for FederatedCatalog {
         match self.route(view.namespace()) {
             Routed::Default => self.default.load_view(view).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Views)?;
+                Self::has_views(mount)?;
                 mount
                     .store
                     .load_view(&Self::inner_ident(inner, view.name())?)
@@ -1101,8 +1076,8 @@ impl CatalogStore for FederatedCatalog {
         match self.route(view.namespace()) {
             Routed::Default => self.default.register_view(view, metadata_location).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Views)?;
-                Self::require(mount, Capability::Register)?;
+                Self::has_views(mount)?;
+                Self::writable(mount)?;
                 mount
                     .store
                     .register_view(&Self::inner_ident(inner, view.name())?, metadata_location)
@@ -1119,8 +1094,8 @@ impl CatalogStore for FederatedCatalog {
         match self.route(view.namespace()) {
             Routed::Default => self.default.create_view(view, metadata).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Views)?;
-                Self::require(mount, Capability::Write)?;
+                Self::has_views(mount)?;
+                Self::writable(mount)?;
                 mount
                     .store
                     .create_view(&Self::inner_ident(inner, view.name())?, metadata)
@@ -1142,8 +1117,8 @@ impl CatalogStore for FederatedCatalog {
                     .await
             }
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Views)?;
-                Self::require(mount, Capability::Write)?;
+                Self::has_views(mount)?;
+                Self::writable(mount)?;
                 mount
                     .store
                     .update_view(
@@ -1160,8 +1135,8 @@ impl CatalogStore for FederatedCatalog {
         match self.route(view.namespace()) {
             Routed::Default => self.default.drop_view(view).await,
             Routed::Mounted { mount, inner } => {
-                Self::require(mount, Capability::Views)?;
-                Self::require(mount, Capability::Write)?;
+                Self::has_views(mount)?;
+                Self::writable(mount)?;
                 mount
                     .store
                     .drop_view(&Self::inner_ident(inner, view.name())?)
@@ -1183,8 +1158,8 @@ impl CatalogStore for FederatedCatalog {
                     inner: to_inner,
                 },
             ) if from.name == to.name => {
-                Self::require(from, Capability::Views)?;
-                Self::require(from, Capability::Write)?;
+                Self::has_views(from)?;
+                Self::writable(from)?;
                 from.store
                     .rename_view(
                         &Self::inner_ident(from_inner, src.name())?,
@@ -1360,14 +1335,6 @@ mod tests {
         async fn register_table(&self, _: &TableIdent, _: String) -> Result<Table> {
             Err(Error::new(ErrorKind::FeatureUnsupported, "test stub"))
         }
-        async fn commit_table(
-            &self,
-            _: &TableIdent,
-            _: Vec<TableRequirement>,
-            _: Vec<TableUpdate>,
-        ) -> Result<Table> {
-            Err(Error::new(ErrorKind::FeatureUnsupported, "test stub"))
-        }
         async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
             Ok(Vec::new())
         }
@@ -1535,14 +1502,6 @@ mod tests {
             Ok(true)
         }
         async fn register_table(&self, t: &TableIdent, _: String) -> Result<Table> {
-            a_table(t.clone())
-        }
-        async fn commit_table(
-            &self,
-            t: &TableIdent,
-            _: Vec<TableRequirement>,
-            _: Vec<TableUpdate>,
-        ) -> Result<Table> {
             a_table(t.clone())
         }
         async fn commit_tables_atomic(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>> {
@@ -1756,9 +1715,9 @@ mod tests {
     fn capabilities_are_the_intersection_across_mounts() {
         let catalog = federated(vec![
             mount("prod", Capabilities::full()),
-            mount("legacy", Capabilities::read_only()),
+            mount("legacy", Capabilities::remote(true)),
         ]);
-        assert_eq!(catalog.effective_capabilities(), Capabilities::read_only());
+        assert_eq!(catalog.effective_capabilities(), Capabilities::remote(true));
     }
 
     /// And the intersection is *only* what is advertised. A refusal is
@@ -1770,7 +1729,7 @@ mod tests {
     fn a_request_asks_the_mount_it_routes_to_not_the_intersection() {
         let catalog = federated(vec![
             mount("prod", Capabilities::full()),
-            mount("legacy", Capabilities::read_only()),
+            mount("legacy", Capabilities::remote(true)),
         ]);
 
         assert!(
@@ -1803,7 +1762,7 @@ mod tests {
     async fn every_mounts_warehouse_is_listed() {
         let catalog = federated(vec![
             mount("prod", Capabilities::full()),
-            mount("legacy", Capabilities::read_only()),
+            mount("legacy", Capabilities::remote(true)),
         ]);
 
         let warehouses = catalog.warehouses("memory://native");
@@ -1819,7 +1778,7 @@ mod tests {
         let catalog = federated(vec![Mount {
             name: "partner".to_string(),
             store: Arc::new(Nowhere),
-            capabilities: Capabilities::read_only(),
+            capabilities: Capabilities::remote(true),
             owner: "acme".to_string(),
             warehouse: None,
         }]);
@@ -1945,14 +1904,6 @@ mod tests {
             async fn register_table(&self, _: &TableIdent, _: String) -> Result<Table> {
                 Err(Error::new(ErrorKind::FeatureUnsupported, "stub"))
             }
-            async fn commit_table(
-                &self,
-                _: &TableIdent,
-                _: Vec<TableRequirement>,
-                _: Vec<TableUpdate>,
-            ) -> Result<Table> {
-                Err(Error::new(ErrorKind::FeatureUnsupported, "stub"))
-            }
             async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
                 Ok(Vec::new())
             }
@@ -2053,7 +2004,7 @@ mod tests {
     async fn the_top_level_listing_includes_every_mount() {
         let catalog = federated(vec![
             mount("prod", Capabilities::full()),
-            mount("legacy", Capabilities::read_only()),
+            mount("legacy", Capabilities::remote(true)),
         ]);
 
         let page = catalog
@@ -2072,7 +2023,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_mount_refuses_writes_naming_itself() {
-        let catalog = federated(vec![mount("legacy", Capabilities::read_only())]);
+        let catalog = federated(vec![mount("legacy", Capabilities::remote(true))]);
 
         let err = catalog
             .drop_table(&TableIdent::new(ns(&["legacy", "db"]), "t".into()))
@@ -2081,14 +2032,14 @@ mod tests {
 
         assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
         assert!(err.message().contains("legacy"), "names the mount: {err}");
-        assert!(err.message().contains("writing"));
+        assert!(err.message().contains("read-only"), "{err}");
     }
 
     /// A mount with no views lists none rather than erroring: listing is how a
     /// client discovers what is there.
     #[tokio::test]
     async fn a_mount_without_views_lists_none() {
-        let catalog = federated(vec![mount("legacy", Capabilities::read_only())]);
+        let catalog = federated(vec![mount("legacy", Capabilities::remote(true))]);
         let page = catalog
             .list_views(&ns(&["legacy", "db"]), &PageRequest::first(10))
             .await

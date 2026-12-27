@@ -230,6 +230,8 @@ pub struct AppState {
     pub idempotency_cache: Arc<IdempotencyCache>,
     /// Prometheus metrics registry for observability.
     pub metrics: Arc<MetricsRegistry>,
+    /// The last readiness probe, reused for a moment by `/ready`.
+    pub readiness: Arc<crate::observability::health::ReadinessCache>,
     /// Where authorization decisions are recorded.
     pub auditor: Arc<crate::auth::Auditor>,
     /// Where table-change CloudEvents go, when configured.
@@ -439,11 +441,14 @@ impl App {
     /// its connections — delivers queued events and flushes the audit trail.
     /// Each step is bounded, so this ends within half a minute whatever the
     /// storage does. When it returns, an embedded
-    /// catalog's file can be opened again.
+    /// catalog's file can be opened again, by this process or another.
+    ///
+    /// Dropping the app is not a substitute: a router, a session and every open
+    /// connection hold a clone, and the file stays locked until the last is gone.
     ///
     /// Call it once nothing is being served. It covers every clone of this app:
     /// a catalog call made afterwards fails with
-    /// [`CatalogClosed`](crate::catalog::CatalogClosed). Calling it twice is not
+    /// [`CatalogUnavailable::Closed`](crate::catalog::CatalogUnavailable). Calling it twice is not
     /// an error.
     pub async fn shutdown(&self) {
         const CHANGES: Duration = Duration::from_secs(10);
@@ -594,6 +599,17 @@ impl App {
             .merge(protected)
             // The one limit: axum's own 2 MB default on extractors would
             // otherwise refuse a commit this server says it accepts.
+            // Innermost, so a request that hits a bug is answered `500` and
+            // counted, traced and enveloped like any other, instead of closing
+            // a connection other requests are using.
+            .layer(tower_http::catch_panic::CatchPanicLayer::custom(
+                // The panic hook has already written where and why to stderr.
+                |_| {
+                    axum::response::IntoResponse::into_response(crate::error::AppError::Internal(
+                        "a request handler panicked".to_string(),
+                    ))
+                },
+            ))
             .layer(axum::extract::DefaultBodyLimit::disable())
             .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_SIZE))
             .layer(TimeoutLayer::with_status_code(
@@ -1082,12 +1098,7 @@ impl AppBuilder {
         {
             tracing::info!("Opening Postgres catalog");
             let catalog = crate::catalog::PostgresCatalog::connect(url, warehouse_location)
-                .await
-                .map_err(|e| {
-                    crate::error::AppError::Internal(format!(
-                        "Failed to open Postgres catalog: {e}"
-                    ))
-                })?
+                .await?
                 .with_location_scope(location_scope);
             // One handle serving all three traits, so a deployment has one
             // database to configure, back up and make durable.
@@ -1114,8 +1125,10 @@ impl AppBuilder {
             Some(url) => {
                 let base = crate::location::path_from_url(url);
                 if base.contains("://") {
+                    // The scheme only: the rest of a URL can hold a password.
+                    let scheme = base.split("://").next().unwrap_or_default();
                     return Err(crate::error::AppError::Internal(format!(
-                        "Unsupported catalog URL '{url}'. The catalog is a local redb file \
+                        "Unsupported catalog URL '{scheme}://…'. The catalog is a local redb file \
                          (or Postgres, with the `catalog-postgres` feature); \
                          use `file:///path` or `memory://`. The *warehouse* may still live on \
                          object storage."
@@ -1128,10 +1141,7 @@ impl AppBuilder {
         tracing::info!(path = %db_path.display(), "Opening redb catalog");
 
         let catalog = RedbCatalog::open(&db_path, warehouse_location)
-            .await
-            .map_err(|e| {
-                crate::error::AppError::Internal(format!("Failed to open redb catalog: {e}"))
-            })?
+            .await?
             .with_location_scope(location_scope);
 
         let catalog = Arc::new(catalog);
@@ -1179,15 +1189,8 @@ impl AppBuilder {
                     // A read-only native mount is refused every mutation rather than
                     // trusted not to attempt one. The point of the flag is that
                     // another system owns that catalog.
-                    //
-                    // `read_only_native`, not `read_only`: the second is the
-                    // preset for a mount over somebody else's *catalog*, and the
-                    // one field they differ on — scan planning — is false there
-                    // because the manifests are in storage this server does not
-                    // manage. That is not true of a local catalog somebody else
-                    // writes to, and planning is a read.
                     let capabilities = if config.read_only {
-                        Capabilities::read_only_native()
+                        Capabilities::read_only()
                     } else {
                         Capabilities::full()
                     };
@@ -1306,7 +1309,7 @@ impl AppBuilder {
                     ))
                 })?;
                 let revision = store
-                    .append(seed, "system:bootstrap", Some("Seeded at startup"))
+                    .append(0, seed, "system:bootstrap", Some("Seeded at startup"))
                     .await?;
                 tracing::info!(
                     seeded_from = source,
@@ -1557,19 +1560,14 @@ impl AppBuilder {
             // A host that supplied its own signer means to serve the endpoint,
             // whether or not it wrote a `[credentials.signing]` section.
             enabled: signing_config.enabled || !request_signer.allowed_prefixes().is_empty(),
-            url_style: Some(crate::catalog::v1::sign::UrlStyle::parse(
-                &signing_config.url_style,
-            )?),
-            endpoint_host: crate::catalog::v1::sign::SigningEndpointConfig::split_endpoint(
-                signing_config.endpoint_host.as_deref(),
-            )
-            .0,
-            endpoint_tls: crate::catalog::v1::sign::SigningEndpointConfig::split_endpoint(
-                signing_config.endpoint_host.as_deref(),
-            )
-            .1,
-            fallback_region: signing_config.region.clone(),
-            presign_ttl: std::time::Duration::from_secs(signing_config.presign_ttl_seconds),
+            ..crate::catalog::v1::sign::SigningEndpointConfig::new(
+                &signing_config,
+                crate::catalog::file_io::storage_properties(),
+                self.credentials_config
+                    .as_ref()
+                    .and_then(|config| config.aws.as_ref())
+                    .map(|aws| aws.region.as_str()),
+            )?
         };
 
         // Advertised only where it works everywhere — see `AppState::vending`.
@@ -1601,6 +1599,7 @@ impl AppBuilder {
                 }
             }),
             metrics: Arc::new(MetricsRegistry::new()),
+            readiness: Arc::default(),
             auditor: self
                 .auditor
                 .unwrap_or_else(|| Arc::new(crate::auth::Auditor::disabled())),
@@ -1678,10 +1677,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            app.state().authenticator.auth_method(),
-            crate::auth::AuthMethod::Bearer,
-            "the configured JWT authenticator must be the one installed"
+        assert!(
+            app.state()
+                .authenticator
+                .authenticate(&axum::http::HeaderMap::new())
+                .await
+                .is_err(),
+            "a request without a token must not be anybody"
         );
 
         // An anonymous caller must not be permitted anything.

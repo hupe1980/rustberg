@@ -499,12 +499,6 @@ impl Obligations {
         self.row_filters.is_empty() && self.column_masks.is_empty()
     }
 
-    /// True when at least one matching permit imposed no row filter, so the
-    /// caller may see every row.
-    pub fn rows_unrestricted(&self) -> bool {
-        self.row_filters.is_empty()
-    }
-
     /// Builds the mask list from each matching permit's mask, in Cedar's order.
     ///
     /// Any permit withholding nothing voids every mask. Without label selectors
@@ -696,14 +690,6 @@ impl AuthzOutcome {
     pub fn is_allowed(&self) -> bool {
         self.decision.is_allowed()
     }
-
-    /// Whether the denial was the default rather than an explicit `forbid`.
-    ///
-    /// Deny-by-default and deny-by-rule look identical to a client and are
-    /// entirely different to whoever has to fix the policy set.
-    pub fn is_default_deny(&self) -> bool {
-        self.decision.is_denied() && self.matched_policies.is_empty()
-    }
 }
 
 /// Trait for authorization implementations.
@@ -876,7 +862,7 @@ mod tests {
     #[test]
     fn empty_obligations_are_empty() {
         assert!(Obligations::default().is_empty());
-        assert!(Obligations::default().rows_unrestricted());
+        assert!(Obligations::default().row_filters.is_empty());
         assert_eq!(Obligations::default().describe(), "no restrictions");
     }
 
@@ -887,7 +873,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!obligations.is_empty());
-        assert!(!obligations.rows_unrestricted());
+        assert!(!obligations.row_filters.is_empty());
     }
 
     #[test]
@@ -900,7 +886,7 @@ mod tests {
         // Rows are unrestricted even though a column is masked; the two are
         // independent, and conflating them would withhold credentials for a
         // column-only policy under a row-filter justification.
-        assert!(obligations.rows_unrestricted());
+        assert!(obligations.row_filters.is_empty());
     }
 
     /// `describe` reaches an error body, so it must not echo filter expressions:

@@ -9,6 +9,9 @@
 //! Organised by pair. A new feature should gain a section here rather than only
 //! its own file.
 
+#[path = "common/ctas.rs"]
+mod ctas;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -133,9 +136,8 @@ fn schema() -> serde_json::Value {
 
 /// Spark's CTAS against a table that lives in a mount.
 ///
-/// Staging records a note in the mount's own catalog, and the `assert-create`
-/// commit has to find it there — routed by a namespace whose first segment is
-/// the mount name, which the staging call also had to strip.
+/// Both calls are routed by a namespace whose first segment is the mount name,
+/// and the location the first one answers has to satisfy the second.
 #[tokio::test]
 async fn a_staged_create_works_inside_a_mount() {
     let (native, _n, _nw) = catalog("native").await;
@@ -174,6 +176,7 @@ async fn a_staged_create_works_inside_a_mount() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "staging inside a mount: {body}");
+    let staged = parse(&body);
 
     // Invisible until committed — in the mount, not just in the native catalog.
     let (status, _) = send(
@@ -190,10 +193,10 @@ async fn a_staged_create_works_inside_a_mount() {
         &app,
         Method::POST,
         "/v1/namespaces/prod%1Fdb/tables/summary",
-        Some(json!({
-            "requirements": [{ "type": "assert-create" }],
-            "updates": [{ "action": "set-properties", "updates": { "written-by": "ctas" } }]
-        })),
+        Some(ctas::creating(
+            &staged,
+            vec![json!({ "action": "set-properties", "updates": { "written-by": "ctas" } })],
+        )),
     )
     .await;
     assert_eq!(
@@ -248,7 +251,7 @@ async fn a_read_only_mount_refuses_staging() {
         .with_mounts(vec![Mount {
             name: "legacy".to_string(),
             store: legacy,
-            capabilities: Capabilities::read_only(),
+            capabilities: Capabilities::remote(true),
             owner: TENANT.to_string(),
             warehouse: Some(legacy_warehouse),
         }])
@@ -316,6 +319,104 @@ impl StorageCredentialProvider for RecordingProvider {
     fn supports_location(&self, _location: &str) -> bool {
         true
     }
+}
+
+/// Vends one credential per cloud, whatever the table.
+#[derive(Debug)]
+struct OnePerCloud;
+
+#[async_trait]
+impl StorageCredentialProvider for OnePerCloud {
+    async fn vend_credentials(
+        &self,
+        _request: &StorageCredentialRequest,
+    ) -> Result<Vec<StorageCredential>, StorageCredentialVendingError> {
+        Ok(
+            ["s3://b/t", "gs://b/t", "abfss://f@a.dfs.core.windows.net/t"]
+                .map(|prefix| StorageCredential {
+                    prefix: prefix.to_string(),
+                    config: HashMap::new(),
+                })
+                .to_vec(),
+        )
+    }
+
+    fn supports_location(&self, _location: &str) -> bool {
+        true
+    }
+}
+
+/// A job that outlives its credential has to be told where the next one is.
+#[tokio::test]
+async fn a_vended_credential_says_where_it_is_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::builder()
+        .with_warehouse_location(rustberg::location::url_from_path(dir.path()))
+        .with_default_tenant_id(TENANT)
+        .with_credential_provider(Arc::new(OnePerCloud))
+        .with_open_access()
+        .build()
+        .await
+        .expect("build app");
+    let namespace = json!({ "namespace": ["a b", "c"] });
+    send(
+        &app,
+        Method::POST,
+        "/v1/namespaces",
+        Some(json!({ "namespace": ["a b"] })),
+    )
+    .await;
+    send(&app, Method::POST, "/v1/namespaces", Some(namespace)).await;
+    let table = "/v1/namespaces/a%20b%1Fc/tables";
+    let create = json!({ "name": "events", "schema": schema() });
+    let created = send(&app, Method::POST, table, Some(create)).await;
+    assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+
+    let load = |delegation: Option<&'static str>| {
+        let mut request = Request::builder().uri(format!("{table}/events"));
+        if let Some(delegation) = delegation {
+            request = request.header("X-Iceberg-Access-Delegation", delegation);
+        }
+        app.clone()
+            .into_router()
+            .oneshot(request.body(Body::empty()).unwrap())
+    };
+    let body = |response: axum::response::Response| async {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+
+    let loaded = parse(&body(load(Some("vended-credentials")).await.unwrap()).await);
+    let mut paths = Vec::new();
+    for (index, property) in [
+        "client.refresh-credentials-endpoint",
+        "gcs.oauth2.refresh-credentials-endpoint",
+        "adls.refresh-credentials-endpoint",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let config = loaded["storage-credentials"][index]["config"]
+            .as_object()
+            .unwrap();
+        assert_eq!(config.len(), 1, "one property, the cloud's own: {config:?}");
+        paths.push(config[property].as_str().unwrap().to_string());
+    }
+
+    // Clients resolve it against the catalog URI, so it answers from there.
+    for path in paths {
+        let renewed = send(&app, Method::GET, &format!("/{path}"), None).await;
+        assert_eq!(renewed.0, StatusCode::OK, "{path}: {}", renewed.1);
+        assert_eq!(
+            parse(&renewed.1)["storage-credentials"],
+            loaded["storage-credentials"]
+        );
+    }
+
+    let plain = body(load(None).await.unwrap()).await;
+    assert!(!plain.contains("refresh-credentials"), "{plain}");
 }
 
 /// A table in a mount must get credentials.
@@ -962,7 +1063,7 @@ async fn a_staged_table_can_be_committed_in_a_transaction_within_a_mount() {
         Some(json!({ "name": "existing", "schema": schema() })),
     )
     .await;
-    let (status, _) = send(
+    let (status, body) = send(
         &app,
         Method::POST,
         "/v1/namespaces/prod%1Fdb/tables",
@@ -970,6 +1071,11 @@ async fn a_staged_table_can_be_committed_in_a_transaction_within_a_mount() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let mut create = ctas::creating(
+        &parse(&body),
+        vec![json!({ "action": "set-properties", "updates": { "k": "v" } })],
+    );
+    create["identifier"] = json!({ "namespace": ["prod", "db"], "name": "staged" });
 
     let (status, body) = send(
         &app,
@@ -982,11 +1088,7 @@ async fn a_staged_table_can_be_committed_in_a_transaction_within_a_mount() {
                     "requirements": [],
                     "updates": [{ "action": "set-properties", "updates": { "k": "v" } }]
                 },
-                {
-                    "identifier": { "namespace": ["prod", "db"], "name": "staged" },
-                    "requirements": [{ "type": "assert-create" }],
-                    "updates": [{ "action": "set-properties", "updates": { "k": "v" } }]
-                }
+                create
             ]
         })),
     )

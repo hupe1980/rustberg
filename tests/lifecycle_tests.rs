@@ -229,3 +229,217 @@ async fn shutdown_returns_although_the_event_receiver_hangs() {
     open(dir.path()).await.shutdown().await;
     held.abort();
 }
+
+// ── A second process ────────────────────────────────────────────────────────
+//
+// A file lock and a half-written file are only real between processes, so these
+// tests run this binary again as the other one.
+
+const DIR: &str = "RUSTBERG_TEST_DIR";
+
+/// Not a test: what the other process does. It opens the catalog, says how that
+/// went, and holds it until its input ends or it is killed.
+#[tokio::test]
+#[ignore = "run by the tests below, as another process"]
+async fn second_process() {
+    let Ok(dir) = std::env::var(DIR) else { return };
+    let opened = App::builder()
+        .with_catalog_url(url_from_path(std::path::Path::new(&dir).join("catalog")))
+        .with_warehouse_location(url_from_path(std::path::Path::new(&dir).join("warehouse")))
+        .build()
+        .await;
+    match &opened {
+        Ok(_) => println!("\nopened"),
+        Err(e) => println!("\nrefused: {e:?}"),
+    }
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+fn spawn(dir: &std::path::Path) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "second_process", "--ignored", "--nocapture"])
+        .env(DIR, dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Waits for the other process to say how opening went.
+fn verdict(child: &mut std::process::Child) -> String {
+    use std::io::BufRead;
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| line.unwrap())
+        .find(|line| line.starts_with("opened") || line.starts_with("refused"))
+        .expect("the other process answers")
+}
+
+fn files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The first start is when a host is most likely to be interrupted: a crash, an
+/// impatient Ctrl-C, an init container out of memory. Killed from the moment the
+/// first file appears, in steps that cover the whole creation.
+#[tokio::test]
+async fn a_catalog_whose_creation_was_killed_opens() {
+    for step in 0..24u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("catalog");
+        let mut child = spawn(dir.path());
+        while files(&catalog).is_empty() {
+            assert!(child.try_wait().unwrap().is_none(), "it never started");
+            std::hint::spin_loop();
+        }
+        std::thread::sleep(Duration::from_micros(step * 500));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let app = open(dir.path()).await;
+        assert_eq!(files(&catalog), ["catalog.redb"], "nothing is left behind");
+        app.shutdown().await;
+    }
+}
+
+/// Connections outlive a server that was told to stop, and each holds the app.
+/// The other process does not have to wait for them.
+#[tokio::test]
+async fn another_process_opens_a_catalog_that_was_shut_down() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.clone().into_router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+    connection
+        .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(connection.read(&mut [0; 1024]).await.unwrap() > 0);
+    server.abort();
+
+    let mut early = spawn(dir.path());
+    let refused = verdict(&mut early);
+    assert!(refused.starts_with("refused"), "{refused}");
+    early.wait().unwrap();
+
+    app.shutdown().await;
+    let mut next = spawn(dir.path());
+    assert_eq!(verdict(&mut next), "opened");
+    next.kill().unwrap();
+    next.wait().unwrap();
+    drop(connection);
+}
+
+/// Several first starts at once: one owns the catalog, the others are told it
+/// is in use, and nobody's catalog is replaced under them.
+#[tokio::test]
+async fn processes_creating_one_catalog_leave_one_owner() {
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut children: Vec<_> = (0..4).map(|_| spawn(dir.path())).collect();
+        let mut owners = 0;
+        for child in &mut children {
+            let said = verdict(child);
+            owners += usize::from(said == "opened");
+            assert!(said == "opened" || said.contains("CatalogInUse"), "{said}");
+        }
+        assert_eq!(owners, 1);
+        assert_eq!(files(&dir.path().join("catalog")), ["catalog.redb"]);
+        for mut child in children {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn remains_of_a_killed_start_are_removed_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog");
+    std::fs::create_dir_all(catalog.join(".catalog.redb-dir.unfinished")).unwrap();
+    for name in [
+        ".catalog.redb-a1b2c3.unfinished",
+        ".catalog.redb-notes",
+        ".other.redb-a1b2c3.unfinished",
+        "catalog.redb.bak",
+    ] {
+        std::fs::write(catalog.join(name), name).unwrap();
+    }
+
+    open(dir.path()).await.shutdown().await;
+    assert_eq!(
+        files(&catalog),
+        [
+            ".catalog.redb-dir.unfinished",
+            ".catalog.redb-notes",
+            ".other.redb-a1b2c3.unfinished",
+            "catalog.redb",
+            "catalog.redb.bak",
+        ]
+    );
+}
+
+/// A host that keeps a copy it can make again replaces a catalog it cannot
+/// read. It must never do that to one that is only busy, or behind a permission.
+#[tokio::test]
+async fn an_open_error_says_whether_waiting_or_replacing_helps() {
+    async fn refused(dir: &std::path::Path) -> AppError {
+        let app = App::builder()
+            .with_catalog_url(url_from_path(dir.join("catalog")))
+            .with_warehouse_location(url_from_path(dir.join("warehouse")))
+            .build()
+            .await;
+        app.err().expect("it does not open")
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("catalog/catalog.redb");
+    let app = open(dir.path()).await;
+    let error = refused(dir.path()).await;
+    assert!(matches!(error, AppError::CatalogInUse(_)), "{error:?}");
+    app.shutdown().await;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        locked(0o000);
+        // Root reads it regardless, and then there is nothing to refuse.
+        if std::fs::File::open(&file).is_err() {
+            let error = refused(dir.path()).await;
+            assert!(matches!(error, AppError::Internal(_)), "{error:?}");
+        }
+        locked(0o600);
+    }
+
+    let good = std::fs::read(&file).unwrap();
+    for bad in [
+        b"not a catalog".to_vec(),
+        good[..good.len() / 2].to_vec(),
+        vec![0; 4096],
+    ] {
+        std::fs::write(&file, &bad).unwrap();
+        let error = refused(dir.path()).await;
+        assert!(matches!(error, AppError::CatalogUnreadable(_)), "{error:?}");
+        assert!(std::fs::read(&file).unwrap() == bad, "it was changed");
+    }
+
+    std::fs::write(&file, &good).unwrap();
+    open(dir.path()).await.shutdown().await;
+}

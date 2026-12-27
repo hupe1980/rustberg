@@ -198,8 +198,33 @@ def bob_cannot_reach_us(alice_plan: dict) -> None:
     check(r.status_code in (403, 404), f"refused ({r.status_code})", r.text, "a restricted caller is never signed for; the plan was his only way in")
 
 
+def alice_asks_what_if() -> None:
+    step("6 · alice asks what bob sees, and what a change would do, before making it")
+    with http(ALICE) as c:
+        r = c.get(
+            "/management/v1/namespaces/demo/tables/orders/explain",
+            params={"principal": "bob", "kind": "api_key", "roles": "analyst"},
+        )
+        check(r.status_code == 200, "the server explains bob's view to alice", r.text)
+        view = r.json()
+        check(
+            view["decision"] == "allow" and "policy1" in view["matched-policies"] and "read-restrictions" in view,
+            "allowed by policy1, with the same filter and mask",
+            view,
+        )
+        current = c.get("/management/v1/policies").json()
+        without_bob = current["source"].split("// policy1", 1)[0]
+        r = c.post("/management/v1/policies/impact", json={"source": without_bob})
+        check(r.status_code == 200, "removing the analyst rule is tried, not applied", r.text)
+        losses = [x for x in r.json()["changes"] if x["change"] == "loses" and x["action"] == "Read"]
+        check(bool(losses), "it says who would lose Read on which table", r.json())
+    with http(BOB) as c:
+        check(c.get(TABLE).status_code == 200, "and bob still reads: nothing was changed")
+        check(c.get("/management/v1/policies").status_code == 403, "bob may not see the rules at all")
+
+
 def the_trail() -> None:
-    step("6 · the audit trail says what happened, and which rule did it")
+    step("7 · the audit trail says what happened, and which rule did it")
     for _ in range(20):
         if os.path.exists(AUDIT):
             break
@@ -221,7 +246,7 @@ def the_trail() -> None:
 
 
 def handover() -> None:
-    step("7 · now look at it")
+    step("8 · now look at it")
     print(f"  Open {paint('4', CONSOLE)} and sign in with each key:")
     print(f"    alice  {ALICE}")
     print(f"    bob    {BOB}")
@@ -240,6 +265,7 @@ def main() -> None:
     alice_plan = as_alice()
     as_bob()
     bob_cannot_reach_us(alice_plan)
+    alice_asks_what_if()
     the_trail()
     handover()
     print()

@@ -7,6 +7,11 @@
 //! - HTTP API endpoints (namespace and table CRUD)
 //! - Security controls (no horizontal privilege escalation)
 
+#[path = "common/ctas.rs"]
+mod ctas;
+#[path = "common/unreachable.rs"]
+mod unreachable;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http::Method;
@@ -949,7 +954,7 @@ async fn test_commit_table_snapshot_persisted() {
 #[tokio::test]
 async fn an_unreachable_catalog_is_not_reported_as_a_missing_namespace() {
     let app = App::builder()
-        .with_catalog(std::sync::Arc::new(rustberg::catalog::UnreachableStore))
+        .with_catalog(std::sync::Arc::new(unreachable::UnreachableStore))
         .with_warehouse_location("memory://test")
         .with_default_tenant_id("test-tenant")
         .with_open_access()
@@ -1407,7 +1412,7 @@ async fn test_invalid_json_body() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 // ============================================================================
-// Pagination Tests (ICE-008)
+// Pagination Tests
 // ============================================================================
 
 #[tokio::test]
@@ -1525,7 +1530,7 @@ async fn test_table_pagination() {
 }
 
 // ============================================================================
-// Idempotency Tests (ICE-007)
+// Idempotency Tests
 // ============================================================================
 
 #[tokio::test]
@@ -3871,13 +3876,13 @@ async fn stage_create_then_commit_creates_the_table() {
         Method::POST,
         "/v1/namespaces/ctas_ns/tables/summary",
         None,
-        Some(json!({
-            "requirements": [{ "type": "assert-create" }],
-            "updates": [{
+        Some(ctas::creating(
+            &staged,
+            vec![json!({
                 "action": "set-properties",
                 "updates": { "written-by": "ctas" }
-            }]
-        })),
+            })],
+        )),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "staged commit failed: {body}");
@@ -3936,8 +3941,8 @@ async fn an_abandoned_stage_reserves_nothing() {
     );
 }
 
-/// Staging is not idempotent by nature, so an `Idempotency-Key` must not replay
-/// a stale metadata location whose base the catalog has already superseded.
+/// Staging changes nothing, so there is no outcome for an `Idempotency-Key` to
+/// replay.
 #[tokio::test]
 async fn a_staged_create_is_not_replayed_from_the_idempotency_cache() {
     let (app, _state) = create_test_app_no_auth().await;
@@ -3976,15 +3981,13 @@ async fn a_staged_create_is_not_replayed_from_the_idempotency_cache() {
     assert_ne!(
         uuid(&first),
         uuid(&second),
-        "each staging must mint fresh metadata; replaying an old response would make \
-         the client commit against a base the catalog has already replaced"
+        "each staging mints fresh metadata"
     );
 }
 
-/// A commit asserting the table does not exist, with nothing staged, is a miss
-/// that says what was missing.
+/// A commit that creates a table and does not describe one says what is missing.
 #[tokio::test]
-async fn assert_create_without_staging_is_rejected() {
+async fn assert_create_without_a_schema_is_rejected() {
     let (app, _state) = create_test_app_no_auth().await;
     namespace_for_location_tests(&app, "unstaged_ns").await;
 
@@ -4003,11 +4006,8 @@ async fn assert_create_without_staging_is_rejected() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(
-        body.contains("stage"),
-        "the message should say staging was expected: {body}"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("carries no schema"), "{body}");
 }
 
 /// A `304` must be answerable without reading the metadata document.
@@ -4025,13 +4025,19 @@ async fn assert_create_without_staging_is_rejected() {
 #[tokio::test]
 async fn a_conditional_load_never_reads_the_metadata_document() {
     let warehouse = tempfile::tempdir().expect("temp dir");
-    let app = App::builder()
-        .with_warehouse_location(rustberg::location::url_from_path(warehouse.path()))
-        .with_default_tenant_id("default")
-        .with_open_access()
-        .build()
-        .await
-        .expect("build app");
+    let open = async || {
+        App::builder()
+            .with_catalog_url(rustberg::location::url_from_path(
+                warehouse.path().join("catalog"),
+            ))
+            .with_warehouse_location(rustberg::location::url_from_path(warehouse.path()))
+            .with_default_tenant_id("default")
+            .with_open_access()
+            .build()
+            .await
+            .expect("build app")
+    };
+    let app = open().await;
 
     namespace_for_location_tests(&app, "freshness").await;
     let (status, body) = make_request(
@@ -4069,6 +4075,10 @@ async fn a_conditional_load_never_reads_the_metadata_document() {
         })
         .count();
     assert!(removed > 0, "there was a metadata file to remove");
+
+    // A server that has not read the document yet: this one remembers it.
+    app.shutdown().await;
+    let app = open().await;
 
     // An unconditional load now fails: the document really was needed.
     let (status, _) = make_request(
@@ -4786,4 +4796,70 @@ async fn a_stale_row_id_assignment_is_a_conflict_not_a_bad_request() {
         body.contains("CommitFailedException"),
         "a lost race is a commit failure, which is what clients retry: {body}"
     );
+}
+
+/// A bug in one request is that request's problem.
+#[tokio::test]
+async fn a_request_that_hits_a_bug_is_answered_and_the_next_one_too() {
+    struct Buggy;
+    #[async_trait::async_trait]
+    impl rustberg::auth::Authenticator for Buggy {
+        async fn authenticate(
+            &self,
+            headers: &axum::http::HeaderMap,
+        ) -> std::result::Result<rustberg::auth::Principal, rustberg::auth::AuthError> {
+            assert!(!headers.contains_key("x-bug"), "the bug");
+            Ok(rustberg::auth::Principal::anonymous())
+        }
+    }
+    let app = App::builder()
+        .with_warehouse_location("memory://test")
+        .with_authenticator(Arc::new(Buggy))
+        .build()
+        .await
+        .unwrap()
+        .into_router();
+    let ask = |bug: bool| {
+        let mut request = Request::builder().uri("/v1/config");
+        if bug {
+            request = request.header("x-bug", "1");
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+
+    let failed = ask(true).await.unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::to_bytes(failed.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], 500, "{body}");
+    assert!(!body.to_string().contains("the bug"), "{body}");
+    assert_eq!(ask(false).await.unwrap().status(), StatusCode::OK);
+}
+
+/// Two apps in one process answer for themselves.
+#[tokio::test]
+async fn one_apps_readiness_says_nothing_about_another() {
+    let (ready, _) = create_test_app_no_auth().await;
+    let broken = App::builder()
+        .with_catalog(Arc::new(unreachable::UnreachableStore))
+        .with_warehouse_location("memory://test")
+        .with_open_access()
+        .build()
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        for (app, expected) in [
+            (&ready, StatusCode::OK),
+            (&broken, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let request = Request::builder()
+                .uri("/ready")
+                .body(Body::empty())
+                .unwrap();
+            let answer = app.clone().into_router().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), expected);
+        }
+    }
 }

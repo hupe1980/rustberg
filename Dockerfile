@@ -84,6 +84,8 @@ RUN rm -rf src/
 
 # Copy actual source, and the console the binary embeds
 COPY src/ src/
+# `generate-config` prints it, so the binary embeds it.
+COPY config.example.toml ./
 COPY --from=console /ui/dist/ ui/dist/
 
 # Touch to force rebuild

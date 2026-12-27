@@ -7,7 +7,7 @@
   import ViewAs from "./components/ViewAs.svelte";
   import Outline, { type Known, type Selection } from "./components/Outline.svelte";
   import Catalog from "./places/Catalog.svelte";
-  import Policies from "./places/Policies.svelte";
+  import Policies, { type Draft } from "./places/Policies.svelte";
   import Access from "./places/Access.svelte";
   import You from "./places/You.svelte";
   import { ApiError, get, inbox, listNamespaces, listTables, listViews, nsPath, whenUnauthorized, type Ident, type Identity, type Subject } from "./lib/api";
@@ -32,6 +32,8 @@
   // A preview of another principal's view: what the server's what-if answers about them.
   let viewAs = $state<Subject | null>(null);
   let versionsRequested = $state(0);
+  // Kept here so it outlives the page and an expired credential, for the person who wrote it.
+  let draft = $state<Draft | null>(null);
   let known = $state<Known[]>([]);
   let rootCount = $state<number | null>(null);
   let copiedLine = $state(false);
@@ -52,8 +54,19 @@
       phase = "signin";
     }
   }
-  whenUnauthorized(() => {
+  /** Nothing one person saw or was doing is left for the next. */
+  function reset() {
+    indexed = false;
     identity = null;
+    selection = undefined;
+    known = [];
+    rootCount = null;
+    viewAs = null;
+    toReview = 0;
+    paletteOpen = connectOpen = viewAsOpen = false;
+  }
+  whenUnauthorized(() => {
+    reset();
     if (phase === "ready") signinError = "Your credential was not accepted any more. Sign in again.";
     phase = "signin";
   });
@@ -69,6 +82,7 @@
     signinError = "";
     try {
       identity = await get<Identity>("/auth/context");
+      if (draft?.by !== identity.principal.id) draft = null;
       dev = false;
       phase = "ready";
       route();
@@ -80,11 +94,8 @@
 
   function signOut() {
     forget();
-    indexed = false;
-    identity = null;
-    selection = undefined;
-    known = [];
-    viewAs = null;
+    reset();
+    draft = null;
     phase = "signin";
   }
 
@@ -307,7 +318,7 @@
             </div>
           {/if}
         {:else if place === "policies"}
-          <Policies {versionsRequested} me={identity?.principal.id ?? ""} />
+          <Policies {versionsRequested} bind:draft me={identity?.principal.id ?? ""} />
         {:else if place === "access"}
           <Access {identity} {dev} {askFor} onreview={(n) => (toReview = n)} onopen={select} />
         {:else}

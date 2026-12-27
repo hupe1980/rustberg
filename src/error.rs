@@ -206,6 +206,11 @@ pub enum AppError {
     #[error("Internal server error: {0}")]
     Internal(String),
 
+    /// The catalog is there and this build cannot read it: another layout,
+    /// damage, or not a catalog. Raised when opening one; waiting does not help.
+    #[error("{0}")]
+    CatalogUnreadable(String),
+
     /// IO error during storage operations.
     #[error("Storage error: {0}")]
     StorageError(String),
@@ -213,6 +218,11 @@ pub enum AppError {
     // ========================================================================
     // 503 Service Unavailable
     // ========================================================================
+    /// Another process, or another application in this one, has the catalog
+    /// open. Raised when opening one; it works once the other lets go.
+    #[error("{0}")]
+    CatalogInUse(String),
+
     /// Service is temporarily unavailable.
     #[error("Service unavailable: {0}")]
     ServiceUnavailable(String),
@@ -324,10 +334,14 @@ impl AppError {
             AppError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
 
             // 500 Internal Server Error
-            AppError::Internal(_) | AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::Internal(_) | AppError::StorageError(_) | AppError::CatalogUnreadable(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
 
             // 503 Service Unavailable
-            AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::ServiceUnavailable(_) | AppError::CatalogInUse(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -357,8 +371,10 @@ impl AppError {
             AppError::RateLimited => RATE_LIMITED_TYPE,
             AppError::UnprocessableEntity(_) => "UnprocessableEntityException",
             AppError::Internal(_) => "InternalServerError",
-            AppError::StorageError(_) => "InternalServerError",
-            AppError::ServiceUnavailable(_) => "ServiceUnavailableException",
+            AppError::StorageError(_) | AppError::CatalogUnreadable(_) => "InternalServerError",
+            AppError::ServiceUnavailable(_) | AppError::CatalogInUse(_) => {
+                "ServiceUnavailableException"
+            }
         }
     }
 }
@@ -379,7 +395,6 @@ impl From<crate::auth::AuthError> for AppError {
             AuthError::InvalidCredentials(_)
             | AuthError::TokenExpired
             | AuthError::ApiKeyNotFound
-            | AuthError::ApiKeyDisabled
             | AuthError::InvalidToken(_) => AppError::InvalidCredentials,
             AuthError::Forbidden(msg) => AppError::Forbidden(msg),
             AuthError::External(msg) => {
@@ -398,10 +413,16 @@ impl From<iceberg::Error> for AppError {
     fn from(err: iceberg::Error) -> Self {
         use iceberg::ErrorKind;
 
-        if std::error::Error::source(&err)
-            .is_some_and(|source| source.is::<crate::catalog::CatalogClosed>())
+        if let Some(why) = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<crate::catalog::CatalogUnavailable>())
         {
-            return AppError::ServiceUnavailable(err.message().to_string());
+            use crate::catalog::CatalogUnavailable;
+            let message = err.message().to_string();
+            return match why {
+                CatalogUnavailable::Closed => AppError::ServiceUnavailable(message),
+                CatalogUnavailable::InUse => AppError::CatalogInUse(message),
+                CatalogUnavailable::Unreadable => AppError::CatalogUnreadable(message),
+            };
         }
 
         match err.kind() {
@@ -453,11 +474,13 @@ impl IntoResponse for AppError {
 
         // Sanitised on the wire in every build, and logged in every build.
         let safe_message = match &self {
-            AppError::Internal(msg) | AppError::StorageError(msg) => {
+            AppError::Internal(msg)
+            | AppError::StorageError(msg)
+            | AppError::CatalogUnreadable(msg) => {
                 tracing::error!(error = %msg, kind = self.error_type(), "Request failed");
                 "An internal error occurred. Check the server log for the cause.".to_string()
             }
-            AppError::ServiceUnavailable(msg) => {
+            AppError::ServiceUnavailable(msg) | AppError::CatalogInUse(msg) => {
                 tracing::warn!(error = %msg, "Request refused: a dependency is unavailable");
                 "Service temporarily unavailable. Please try again later.".to_string()
             }

@@ -54,9 +54,11 @@ rustberg:
 
   config: |
     [server]
-    # The pod range the ingress runs in. Without it every request is attributed
-    # to the ingress, and X-Forwarded-For is ignored.
+    # The pod range the ingress runs in; the chart requires it with an ingress.
+    # Without it every client has the ingress's address: one rate limit, one lockout.
     trusted_proxies = ["10.0.0.0/8"]
+    # Whose administrators may change policy: the tenant their credentials carry.
+    tenant_id = "acme"
 
     [server.auth]
     policy_file = "/config/catalog.cedar"
@@ -79,6 +81,16 @@ rustberg:
   policy: |
     permit(principal in Rustberg::Group::"admin", action, resource)
       when { resource.tenant == principal.tenant };
+
+    // It replaces the built-in set, so the pipeline's role is granted here too.
+    permit(
+      principal in Rustberg::Group::"writer",
+      action in [
+        Rustberg::Action::"Read", Rustberg::Action::"List",
+        Rustberg::Action::"Create", Rustberg::Action::"Update"
+      ],
+      resource
+    ) when { resource.tenant == principal.tenant };
 
   extraEnv:
     - name: RUSTBERG_KEY_SPARK
@@ -189,8 +201,10 @@ See [credential vending](@/docs/security.md#credential-vending).
 Kubernetes sends `SIGTERM` *while* it removes the pod from the Service, and
 ingress controllers learn of the removal later. Rustberg therefore keeps serving
 for `shutdown.drainDelaySeconds` (5) after the signal, then finishes requests in
-flight for up to 30 seconds. `shutdown.terminationGracePeriodSeconds` (60) has to
-cover both. There is no `preStop` hook: the image has no shell to run one.
+flight for up to 30 seconds and closes the catalog.
+`shutdown.terminationGracePeriodSeconds` (75) has to cover all of it; the chart
+refuses less than the delay plus 60. There is no `preStop` hook: the image has no
+shell to run one.
 
 ## Monitoring
 
@@ -203,6 +217,11 @@ contents. `serviceMonitor.enabled` has the Prometheus Operator scrape it.
 | `rustberg_requests_total` | counter | `method`, `route`, `status` |
 | `rustberg_request_duration_seconds` | histogram | `method`, `route` |
 | `rustberg_catalog_operations_total` | counter | `operation`, `result` |
+| `rustberg_audit_records_lost_total` | counter | |
+| `rustberg_events_dropped_total` | counter | |
+
+Alert on any increase of `rustberg_audit_records_lost_total`: the audit trail has
+a gap, and by default mutations are being refused.
 
 `route` is the template, such as `/v1/namespaces/{namespace}/tables`. Queries to
 start a dashboard from:

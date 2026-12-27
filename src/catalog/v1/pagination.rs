@@ -95,18 +95,22 @@ impl PaginationQuery {
             .unwrap_or(DEFAULT_PAGE_SIZE)
     }
 
-    /// Converts the query into a backend page request.
+    /// How much of the listing the request asks for: a page if it carries a
+    /// `pageToken`, everything if it does not.
     ///
     /// # Errors
     ///
     /// Returns [`AppError::BadRequest`] if a token was supplied but cannot be
     /// decoded. Silently restarting from page one would make a client with a
     /// corrupted token loop over the first page forever instead of failing.
-    pub fn to_request(&self) -> Result<PageRequest> {
-        Ok(PageRequest {
+    pub fn extent(&self) -> Result<Extent> {
+        if self.page_token.is_none() {
+            return Ok(Extent::All);
+        }
+        Ok(Extent::Page(PageRequest {
             after: self.decode_cursor()?,
             limit: self.effective_page_size(),
-        })
+        }))
     }
 
     /// Decodes the page token into a backend cursor.
@@ -133,24 +137,42 @@ pub fn encode_token(cursor: &str) -> String {
     URL_SAFE_NO_PAD.encode(cursor.as_bytes())
 }
 
-/// A page of results ready to serialise, with its next-page token.
+/// How much of a listing is asked for.
+#[derive(Debug, Clone)]
+pub enum Extent {
+    /// Every entry, or an error: never a part of the listing without a word.
+    All,
+    /// One page.
+    Page(PageRequest),
+}
+
+/// The part of a listing the caller may see.
 #[derive(Debug)]
 pub struct FilteredPage<T> {
     /// Items the caller may see.
     pub items: Vec<T>,
-    /// Token to fetch the next page, absent when the source is exhausted.
-    pub next_page_token: Option<String>,
+    /// The request for the next page, `None` once the listing has ended.
+    ///
+    /// Keep going until it is `None`, not until a page looks short: policy can
+    /// hide a whole page whose successors still hold matches.
+    pub next: Option<PageRequest>,
 }
 
-/// Answers a listing request: one page if it carries a `pageToken`, everything
-/// if it does not.
+impl<T> FilteredPage<T> {
+    /// [`next`](Self::next) as the `next-page-token` of an HTTP response.
+    pub fn next_page_token(&self) -> Option<String> {
+        let cursor = self.next.as_ref()?.after.as_deref()?;
+        Some(encode_token(cursor))
+    }
+}
+
+/// Collects what `extent` asks for.
 ///
 /// # Errors
 ///
-/// Whatever `fetch` returns, an undecodable token, or an unpaged listing too
-/// large to answer at once.
+/// Whatever `fetch` returns, or a listing too large to answer at once.
 pub async fn collect_listing<T, F, Fut, V, VFut>(
-    query: &PaginationQuery,
+    extent: Extent,
     fetch: F,
     visible: V,
 ) -> Result<FilteredPage<T>>
@@ -160,17 +182,18 @@ where
     V: FnMut(T) -> VFut,
     VFut: std::future::Future<Output = (bool, T)>,
 {
-    if query.page_token.is_some() {
-        return collect_page(query.to_request()?, fetch, visible).await;
-    }
+    let request = match extent {
+        Extent::Page(request) => return collect_page(request, fetch, visible).await,
+        Extent::All => PageRequest::first(MAX_PAGE_SIZE),
+    };
 
     let bounds = Bounds {
         keep: usize::MAX,
         scan: MAX_UNPAGED_SCAN,
         fetches: MAX_UNPAGED_FETCHES,
     };
-    let listing = collect(PageRequest::first(MAX_PAGE_SIZE), bounds, fetch, visible).await?;
-    if listing.next_page_token.is_some() {
+    let listing = collect(request, bounds, fetch, visible).await?;
+    if listing.next.is_some() {
         return Err(AppError::BadRequest(
             "This listing is too large for one response. Request it in pages: start with an \
              empty `pageToken=`, then follow `next-page-token`."
@@ -228,6 +251,10 @@ where
     VFut: std::future::Future<Output = (bool, T)>,
 {
     let limit = request.effective_limit();
+    let resume = |after: String| PageRequest {
+        after: Some(after),
+        limit,
+    };
     let mut cursor = request.after.clone();
     let mut kept: Vec<T> = Vec::new();
     let mut scanned = 0usize;
@@ -262,8 +289,7 @@ where
                     let more_remains = index + 1 < batch_size || !exhausted;
                     return Ok(FilteredPage {
                         items: kept,
-                        next_page_token: more_remains
-                            .then(|| encode_token(cursor.as_deref().expect("just assigned"))),
+                        next: cursor.filter(|_| more_remains).map(resume),
                     });
                 }
             }
@@ -274,7 +300,7 @@ where
             // caller learns the list has ended.
             return Ok(FilteredPage {
                 items: kept,
-                next_page_token: None,
+                next: None,
             });
         }
 
@@ -304,10 +330,9 @@ where
             // every fetch answered with no rows and no usable next token — and
             // that case returned above. Falling back to the incoming cursor
             // keeps the client's own position rather than restarting it.
-            let resume = cursor.as_deref().or(request.after.as_deref());
             return Ok(FilteredPage {
                 items: kept,
-                next_page_token: resume.map(encode_token),
+                next: cursor.or(request.after).map(resume),
             });
         }
     }
@@ -362,14 +387,14 @@ mod tests {
         .await;
 
         assert_eq!(out.items, vec!["a", "b"]);
-        assert_eq!(out.next_page_token, Some(encode_token("b")));
+        assert_eq!(out.next_page_token(), Some(encode_token("b")));
     }
 
     #[tokio::test]
     async fn an_exhausted_source_carries_no_token() {
         let out = run(PageRequest::first(10), vec![page(&["a"], None)], |_| true).await;
         assert_eq!(out.items, vec!["a"]);
-        assert!(out.next_page_token.is_none(), "the list has ended");
+        assert!(out.next.is_none(), "the list has ended");
     }
 
     /// The case the loop exists for: a whole backend page is unpermitted. Slicing
@@ -391,7 +416,7 @@ mod tests {
             vec!["ok1", "ok2"],
             "a fully filtered batch must not end the listing"
         );
-        assert!(out.next_page_token.is_none());
+        assert!(out.next.is_none());
     }
 
     /// Stopping mid-batch must resume after the last item *kept*, not after the
@@ -407,7 +432,7 @@ mod tests {
 
         assert_eq!(out.items, vec!["a", "b"]);
         assert_eq!(
-            out.next_page_token,
+            out.next_page_token(),
             Some(encode_token("b")),
             "resuming at the batch end would skip c and d"
         );
@@ -451,7 +476,7 @@ mod tests {
 
         assert!(out.items.is_empty(), "nothing was visible");
         assert!(
-            out.next_page_token.is_some(),
+            out.next.is_some(),
             "a capped scan must tell the caller to continue, or results are lost"
         );
         assert!(
@@ -497,7 +522,7 @@ mod tests {
         );
         assert!(out.items.is_empty());
         assert!(
-            out.next_page_token.is_some(),
+            out.next.is_some(),
             "a bounded page is a short page with a cursor, never the end of the list"
         );
     }
@@ -518,7 +543,7 @@ mod tests {
         .await;
 
         assert_eq!(out.items, vec!["a", "b"], "the listing continued past it");
-        assert!(out.next_page_token.is_none());
+        assert!(out.next.is_none());
     }
 
     /// The fetch must actually be asked for the page cursor, not the old one —
@@ -593,7 +618,7 @@ mod tests {
     async fn an_unpaged_listing_is_complete_or_refused() {
         async fn list(total: usize) -> Result<FilteredPage<usize>> {
             collect_listing(
-                &PaginationQuery::default(),
+                Extent::All,
                 move |request: PageRequest| async move {
                     let start = request.after.map_or(0, |a| a.parse::<usize>().unwrap() + 1);
                     let end = (start + request.limit).min(total);
@@ -614,7 +639,7 @@ mod tests {
 
         let whole = list(MAX_UNPAGED_SCAN).await.unwrap();
         assert_eq!(whole.items.len(), MAX_UNPAGED_SCAN);
-        assert!(whole.next_page_token.is_none());
+        assert!(whole.next.is_none());
 
         let err = list(MAX_UNPAGED_SCAN + 1).await.unwrap_err();
         assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
@@ -660,18 +685,20 @@ mod tests {
             page_token: Some("!!!not base64!!!".to_string()),
             page_size: None,
         };
-        let err = q.to_request().unwrap_err();
+        let err = q.extent().unwrap_err();
         assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]
-    fn no_token_starts_from_the_beginning() {
-        assert!(
-            PaginationQuery::default()
-                .to_request()
-                .unwrap()
-                .after
-                .is_none()
-        );
+    fn no_token_asks_for_everything_and_an_empty_one_for_the_first_page() {
+        assert!(matches!(
+            PaginationQuery::default().extent().unwrap(),
+            Extent::All
+        ));
+        let first = PaginationQuery::new(Some(String::new()), Some(5));
+        let Extent::Page(request) = first.extent().unwrap() else {
+            panic!("a page");
+        };
+        assert_eq!((request.after, request.limit), (None, 5));
     }
 }

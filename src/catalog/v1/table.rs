@@ -23,11 +23,12 @@ use super::freshness;
 use super::guard::{self, Authorized, Target};
 use super::idempotency::{Idempotency, Keyed, Outcome, mark_replayed};
 use super::ownership;
-use super::pagination::{PaginationQuery, collect_listing};
+use super::pagination::PaginationQuery;
 use super::snapshots::{self, SnapshotScope, SnapshotsQuery};
 use super::transaction;
 use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, Obligations, RequestFacts};
+use crate::catalog::Session;
 use crate::catalog::TableCommit;
 use crate::credentials::{StorageCredential, StorageCredentialRequest};
 use crate::error::{AppError, Result};
@@ -198,25 +199,26 @@ async fn vend_table_credentials(
         AccessLevel::FromPolicy => authorized.also_permits(state, Action::Update).await?,
     };
 
-    let request = if write_access {
-        StorageCredentialRequest::with_write_access(
-            principal.tenant_id(),
-            namespace.to_vec(),
-            table_name,
-            table_location,
-        )
-    } else {
-        StorageCredentialRequest::read_only(
-            principal.tenant_id(),
-            namespace.to_vec(),
-            table_name,
-            table_location,
-        )
-    }
+    let request = StorageCredentialRequest::new(
+        principal.tenant_id(),
+        table_name,
+        table_location,
+        write_access,
+    )
     .for_principal(principal.id());
 
     let outcome = match state.credential_provider.vend_credentials(&request).await {
-        Ok(credentials) if !credentials.is_empty() => {
+        Ok(mut credentials) if !credentials.is_empty() => {
+            // A credential lasts an hour or so and a job may not. Iceberg's
+            // clients renew one by themselves when it says where.
+            let renewal = crate::names::table_path(namespace, table_name, "credentials");
+            for credential in &mut credentials {
+                if let Some(property) = credential.renewal_property() {
+                    credential
+                        .config
+                        .insert(property.to_string(), renewal.clone());
+                }
+            }
             tracing::debug!(
                 tenant_id = principal.tenant_id(),
                 table = %table_name,
@@ -460,10 +462,9 @@ pub struct CreateTablePayload {
     pub write_order: Option<WriteOrder>,
     /// Whether to stage the table rather than create it.
     ///
-    /// A staged table is written to storage but is absent from every listing and
-    /// does not resolve to a load. It becomes real through a later `commit_table`
-    /// carrying a `NotExist` requirement — which is how Spark performs
-    /// `CREATE TABLE AS SELECT`.
+    /// The answer is the table's first metadata, and nothing is stored. A commit
+    /// that asserts the table does not exist and carries that metadata creates
+    /// it — which is how Spark performs `CREATE TABLE AS SELECT`.
     pub stage_create: Option<bool>,
     /// Table properties.
     pub properties: Option<HashMap<String, String>>,
@@ -520,11 +521,7 @@ pub struct WriteOrderField {
 pub struct LoadTableResponse {
     /// Metadata file location.
     ///
-    /// Absent when the metadata is not committed — which is exactly the staged
-    /// case. The spec is explicit that a create transaction returns metadata
-    /// that is staged but not committed, and naming a location there would
-    /// assert the catalog is serving that file as a table's current metadata
-    /// when it is not.
+    /// Absent for a staged table: no file holds its metadata yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_location: Option<String>,
     /// Table metadata.
@@ -692,36 +689,16 @@ pub async fn unregister_table(
 #[serde(rename_all = "kebab-case")]
 #[allow(dead_code)] // Spec-compliant struct; fields are for future telemetry use
 pub struct ReportMetricsRequest {
-    /// Type of report: "scan-report" or "commit-report"
+    /// `scan-report` or `commit-report`.
     pub report_type: String,
-    /// Table name (fully qualified).
-    pub table_name: String,
-    /// Snapshot ID associated with the operation.
+    /// The snapshot scanned or committed.
     pub snapshot_id: i64,
-    /// Sequence number (for commit reports).
-    #[serde(default)]
-    pub sequence_number: Option<i64>,
-    /// Operation type (for commit reports: "append", "overwrite", etc.).
+    /// What a commit did: `append`, `overwrite`, …
     #[serde(default)]
     pub operation: Option<String>,
-    /// Filter expression (for scan reports).
-    #[serde(default)]
-    pub filter: Option<serde_json::Value>,
-    /// Schema ID (for scan reports).
-    #[serde(default)]
-    pub schema_id: Option<i32>,
-    /// Projected field IDs (for scan reports).
-    #[serde(default)]
-    pub projected_field_ids: Option<Vec<i32>>,
-    /// Projected field names (for scan reports).
-    #[serde(default)]
-    pub projected_field_names: Option<Vec<String>>,
-    /// Metrics data.
+    /// The measurements.
     #[serde(default)]
     pub metrics: HashMap<String, serde_json::Value>,
-    /// Additional metadata.
-    #[serde(default)]
-    pub metadata: HashMap<String, String>,
 }
 
 /// Request for committing multiple tables atomically.
@@ -866,45 +843,17 @@ pub async fn list_tables(
     namespace: NamespacePath,
     axum::extract::Query(query): axum::extract::Query<ListTablesQuery>,
 ) -> Result<AxumJson<ListTablesResponse>> {
-    let authorized = guard::authorize(
-        &state,
-        &principal,
-        &request,
-        &namespace,
-        Target::Namespace,
-        Action::List,
-    )
-    .await?;
-
+    let page = Session::new(state.clone(), principal)
+        .with_request_context(request)
+        .tables(
+            &namespace,
+            PaginationQuery::new(query.page_token, query.page_size).extent()?,
+        )
+        .await?;
     state.metrics.catalog_list_tables.inc();
 
-    let page = collect_listing(
-        &PaginationQuery::new(query.page_token, query.page_size),
-        |page| {
-            let (state, namespace) = (&state, &namespace);
-            async move { Ok(state.catalog.list_tables(namespace, &page).await?) }
-        },
-        |ident: TableIdent| {
-            let (state, principal, facts) = (&state, &principal, &request);
-            let owner = &authorized.owner;
-            async move {
-                let visible = guard::can_see(
-                    state,
-                    principal,
-                    facts,
-                    owner,
-                    ident.namespace(),
-                    Target::Table(ident.name()),
-                )
-                .await;
-                (visible, ident)
-            }
-        },
-    )
-    .await?;
-
     Ok(AxumJson(ListTablesResponse {
-        next_page_token: page.next_page_token,
+        next_page_token: page.next_page_token(),
         identifiers: page
             .items
             .into_iter()
@@ -950,9 +899,7 @@ pub async fn create_table(
 
     let staged = payload.stage_create == Some(true);
 
-    // A staged create keeps no receipt. Each one mints fresh metadata and
-    // supersedes the last, so replaying one would hand a client a base the
-    // catalog has already replaced.
+    // A staged create changes nothing, so it has no outcome to remember.
     let idempotency = if staged {
         Idempotency::none()
     } else {
@@ -1119,16 +1066,8 @@ pub async fn create_table(
     obligations.settle_labels(&table.labels);
 
     let response_body = LoadTableResponse {
-        // A staged table has no committed metadata location, and the spec says
-        // to omit the field in exactly that case. The location is still recorded
-        // server-side — it is the base the eventual `assert-create` commit
-        // builds on — but it is not something the client is being handed as a
-        // table's current metadata.
-        metadata_location: if staged {
-            None
-        } else {
-            table.metadata_location.clone()
-        },
+        // Absent for a staged table, which has no metadata file yet.
+        metadata_location: table.metadata_location.clone(),
         config: signing_config,
         storage_credentials,
         remote_signing_config,
@@ -1147,9 +1086,7 @@ pub async fn create_table(
     // The caller now holds this exact version, so hand it the tag that names it.
     // Its next `loadTable` can then be conditional and cost nothing.
     //
-    // Not for a staged table: there is no table to load conditionally, and a tag
-    // naming a version the catalog does not acknowledge would be a promise about
-    // state that does not exist.
+    // Not for a staged table: there is no table to load conditionally.
     // Delegation is passed in for the same reason it is on `loadTable`: a
     // response carrying a freshly minted credential has no stable identity, and
     // `etag_for` answers `None` rather than naming one.
@@ -1548,38 +1485,17 @@ pub async fn rename_table(
     let src_namespace = NamespaceIdent::from_vec(payload.source.namespace.clone())?;
     let dst_namespace = NamespaceIdent::from_vec(payload.destination.namespace.clone())?;
 
-    let src = guard::authorize(
+    let owner = guard::authorize_rename(
         &state,
         &principal,
         &request,
-        &src_namespace,
-        Target::Table(&payload.source.name),
-        Action::Update,
+        (&src_namespace, Target::Table(&payload.source.name)),
+        (&dst_namespace, Target::Table(&payload.destination.name)),
     )
     .await?;
-
-    let dst = guard::authorize(
-        &state,
-        &principal,
-        &request,
-        &dst_namespace,
-        Target::Table(&payload.destination.name),
-        Action::Create,
-    )
-    .await?;
-
-    // A rename is not a mechanism for moving data between tenants. Both checks
-    // above could pass for a principal with grants in two tenants, and the
-    // resulting table would sit in one tenant's namespace while its files live
-    // under another's warehouse prefix.
-    if src.owner != dst.owner {
-        return Err(AppError::Forbidden(
-            "Cannot move tables between namespaces owned by different tenants".to_string(),
-        ));
-    }
 
     let work = {
-        let (state, owner) = (state.clone(), dst.owner);
+        let state = state.clone();
         async move {
             // Record metric
             state.metrics.catalog_rename_table.inc();

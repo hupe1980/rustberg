@@ -8,20 +8,16 @@
 //!
 //! # Why a policy filter is JSON and not SQL
 //!
-//! A SQL-shaped predicate string cannot be applied. Rustberg does not implement
-//! a SQL dialect and should not pretend to: a parser that accepted a predicate
-//! it then mis-modelled would be worse than one that never looked, because the
-//! mistake would be silent and would look like enforcement. The spec's JSON
-//! expression is already defined, already parsed here for scan planning, and
-//! already the thing an engine's own filter arrives as — so a policy written in
-//! it can be *applied* rather than merely *reported*.
+//! It has to be *applied*, and Rustberg implements no SQL dialect. The spec's JSON
+//! expression is defined, already parsed here, and what an engine's own filter
+//! arrives as.
 //!
 //! # Unsupported is widened, malformed is refused
 //!
 //! The two are different failures and get different answers.
 //!
 //! A sub-expression this catalog cannot *bind* — a transform term, a function
-//! application, a reference by field id, an operator from a newer spec — is
+//! application, an operator from a newer spec — is
 //! **widened away** rather than refused: it contributes nothing to pruning, so
 //! the result is a superset of what the predicate selects. Dropping it outright
 //! would be the dangerous version, because pruning against a predicate nobody
@@ -52,11 +48,12 @@
 //! the table does not have. Load-time validation cannot catch it — there is no
 //! table in hand then, only a predicate shape.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use iceberg::expr::{Predicate, Reference};
 use iceberg::spec::{
-    Datum, Literal, NestedFieldRef, PrimitiveLiteral, PrimitiveType, Schema, TableMetadata, Type,
+    Datum, Literal, NestedFieldRef, PrimitiveLiteral, PrimitiveType, Schema, TableMetadata,
+    Transform, Type,
 };
 use iceberg::{Error, ErrorKind, Result};
 use serde_json::{Map, Value, json};
@@ -203,6 +200,106 @@ impl<'a> ColumnHistory<'a> {
     }
 }
 
+/// The schema a scan reads a snapshot's files with, and what cannot be pruned
+/// by there.
+///
+/// `iceberg` compares a filter with a file's bounds and partition values, and for
+/// some columns that comparison answers wrongly: rows go missing, or a file a
+/// policy withholds is handed out. A comparison on one of those decides nothing —
+/// the files come back and the residual sorts the rows — and a restriction on one
+/// is graded cooperative. Pruning and grading both ask here, so a file cannot be
+/// handed out under a grade that says it was withheld.
+#[derive(Debug, Clone)]
+pub struct ScanSchema<'a> {
+    schema: &'a Schema,
+    /// Columns whose type was promoted. Older manifests hold their bounds in the
+    /// old type, and values of two types compare as unordered and unequal.
+    retyped: HashSet<i32>,
+    /// Sources of a `truncate` partition.
+    truncated: HashSet<i32>,
+    /// Required fields somewhere under an optional struct: null whenever the
+    /// struct is, which binding does not see.
+    null_with_parent: HashSet<i32>,
+}
+
+/// A schema on its own, whose columns can all be pruned by.
+impl<'a> From<&'a Schema> for ScanSchema<'a> {
+    fn from(schema: &'a Schema) -> Self {
+        fn walk(structure: &iceberg::spec::StructType, optional: bool, out: &mut HashSet<i32>) {
+            for field in structure.fields() {
+                if optional && field.required {
+                    out.insert(field.id);
+                }
+                if let Type::Struct(nested) = field.field_type.as_ref() {
+                    walk(nested, optional || !field.required, out);
+                }
+            }
+        }
+        let mut null_with_parent = HashSet::new();
+        walk(schema.as_struct(), false, &mut null_with_parent);
+        Self {
+            schema,
+            retyped: HashSet::new(),
+            truncated: HashSet::new(),
+            null_with_parent,
+        }
+    }
+}
+
+impl<'a> ScanSchema<'a> {
+    /// `schema`, as one of `metadata`'s.
+    pub fn new(schema: &'a Schema, metadata: &TableMetadata) -> Self {
+        let retyped = |id: &i32| {
+            let own = schema.field_by_id(*id).map(|field| &field.field_type);
+            metadata.schemas_iter().any(|other| {
+                other
+                    .field_by_id(*id)
+                    .is_some_and(|field| own.is_some_and(|own| **own != *field.field_type))
+            })
+        };
+        Self {
+            retyped: schema
+                .field_id_to_name_map()
+                .keys()
+                .copied()
+                .filter(retyped)
+                .collect(),
+            truncated: metadata
+                .partition_specs_iter()
+                .flat_map(|spec| spec.fields())
+                .filter(|field| matches!(field.transform, Transform::Truncate(_)))
+                .map(|field| field.source_id)
+                .collect(),
+            ..Self::from(schema)
+        }
+    }
+
+    /// Whether comparing files with this leaf says which of them can match.
+    fn prunes(&self, node: &Node) -> bool {
+        let (id, literals) = match node {
+            Node::Unary(kind, id) => {
+                if kind.ends_with("null") && self.null_with_parent.contains(id) {
+                    return false;
+                }
+                (id, [].as_slice())
+            }
+            Node::Compare(_, id, literal) => (id, std::slice::from_ref(literal)),
+            Node::Set(_, id, literals) => (id, literals.as_slice()),
+            Node::Constant(_) | Node::And(..) | Node::Or(..) | Node::Not(_) => return true,
+        };
+        // A decimal loses its scale under `truncate` and a binary value has no
+        // truncation at all; a string is measured in bytes against a width in
+        // characters.
+        let truncates = |literal: &Datum| match literal.literal() {
+            PrimitiveLiteral::Int128(_) | PrimitiveLiteral::Binary(_) => false,
+            PrimitiveLiteral::String(text) => text.is_ascii(),
+            _ => true,
+        };
+        !self.retyped.contains(id)
+            && (!self.truncated.contains(id) || literals.iter().all(truncates))
+    }
+}
+
 /// A `DataInvalid` error, which the REST layer maps to `400`.
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::DataInvalid, message.into())
@@ -308,39 +405,58 @@ impl Filter {
         .map(Self)
     }
 
-    /// The ids of every column the filter reads.
-    pub fn field_ids(&self) -> BTreeSet<i32> {
-        fn walk(node: &Node, out: &mut BTreeSet<i32>) {
+    /// The leaves of the expression.
+    fn leaves(&self) -> Vec<&Node> {
+        fn walk<'n>(node: &'n Node, out: &mut Vec<&'n Node>) {
             match node {
-                Node::Constant(_) => {}
                 Node::And(left, right) | Node::Or(left, right) => {
                     walk(left, out);
                     walk(right, out);
                 }
                 Node::Not(child) => walk(child, out),
-                Node::Unary(_, id) | Node::Compare(_, id, _) | Node::Set(_, id, _) => {
-                    out.insert(*id);
-                }
+                leaf => out.push(leaf),
             }
         }
-        let mut out = BTreeSet::new();
+        let mut out = Vec::new();
         walk(&self.0, &mut out);
         out
     }
 
-    /// The predicate over `schema`, the schema the scanned files are read with.
+    /// The ids of every column the filter reads.
+    pub fn field_ids(&self) -> BTreeSet<i32> {
+        self.leaves()
+            .into_iter()
+            .filter_map(Node::field_id)
+            .collect()
+    }
+
+    /// The ids of the columns it reads that decide nothing about the files of
+    /// `scan`.
+    pub fn unpruned_ids(&self, scan: &ScanSchema<'_>) -> BTreeSet<i32> {
+        self.leaves()
+            .into_iter()
+            .filter(|leaf| !scan.prunes(leaf))
+            .filter_map(Node::field_id)
+            .collect()
+    }
+
+    /// The predicate over the files `scan` reads.
     ///
     /// A column that schema does not have, or has in a type the literal cannot
     /// be compared with, is widened: pruning by it would be a guess.
-    pub fn widened_predicate(&self, schema: &Schema) -> Predicate {
+    pub fn widened_predicate(&self, scan: &ScanSchema<'_>) -> Predicate {
         // `None` is the strict answer only.
-        project(&self.0, schema, true, Strictness::Widen).unwrap_or(Predicate::AlwaysTrue)
+        project(&self.0, scan, true, Strictness::Widen).unwrap_or(Predicate::AlwaysTrue)
     }
 
     /// The same, or `None` when any column cannot be read there — for a
     /// restriction, which must not be widened.
-    pub fn exact_predicate(&self, schema: &Schema) -> Option<Predicate> {
-        project(&self.0, schema, true, Strictness::Bindable)
+    ///
+    /// A column that is there and cannot be pruned by is widened here too: its
+    /// files hold rows the restriction permits. [`Self::unpruned_ids`] names it,
+    /// which keeps the grade from claiming otherwise.
+    pub fn exact_predicate(&self, scan: &ScanSchema<'_>) -> Option<Predicate> {
+        project(&self.0, scan, true, Strictness::Bindable)
     }
 
     /// The filter in the spec's current grammar, with every reference an
@@ -384,14 +500,25 @@ impl Filter {
     }
 }
 
-/// Names one node's columns as `schema` does. `None` only under
+impl Node {
+    /// The column a leaf reads.
+    fn field_id(&self) -> Option<i32> {
+        match self {
+            Self::Unary(_, id) | Self::Compare(_, id, _) | Self::Set(_, id, _) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// Names one node's columns as `scan` does. `None` only under
 /// [`Strictness::Bindable`].
 fn project(
     node: &Node,
-    schema: &Schema,
+    scan: &ScanSchema<'_>,
     positive: bool,
     strictness: Strictness,
 ) -> Option<Predicate> {
+    let schema = scan.schema;
     let constant = |value| {
         if value {
             Predicate::AlwaysTrue
@@ -413,17 +540,17 @@ fn project(
         Node::Constant(value) => return Some(constant(*value)),
         Node::And(left, right) => {
             return Some(
-                project(left, schema, positive, strictness)?
-                    .and(project(right, schema, positive, strictness)?),
+                project(left, scan, positive, strictness)?
+                    .and(project(right, scan, positive, strictness)?),
             );
         }
         Node::Or(left, right) => {
             return Some(
-                project(left, schema, positive, strictness)?
-                    .or(project(right, schema, positive, strictness)?),
+                project(left, scan, positive, strictness)?
+                    .or(project(right, scan, positive, strictness)?),
             );
         }
-        Node::Not(child) => return Some(project(child, schema, !positive, strictness)?.negate()),
+        Node::Not(child) => return Some(project(child, scan, !positive, strictness)?.negate()),
         Node::Unary(kind, id) => comparable(*id, &[]).map(|(column, _)| match kind.as_str() {
             "is-null" => column.is_null(),
             "not-null" => column.is_not_null(),
@@ -449,7 +576,11 @@ fn project(
             })
         }
     };
-    leaf.or_else(|| (strictness == Strictness::Widen).then(|| constant(positive)))
+    match leaf {
+        Some(predicate) if scan.prunes(node) => Some(predicate),
+        Some(_) => Some(constant(positive)),
+        None => (strictness == Strictness::Widen).then(|| constant(positive)),
+    }
 }
 
 /// Reads the JSON grammar, resolving names one way and treating what it cannot
@@ -1026,64 +1157,6 @@ pub fn validate_policy_filter(json: &Value) -> Result<()> {
     }
 }
 
-/// Every column a predicate names, by its full name in `schema`.
-///
-/// Exact, because the grammar says where a column reference can appear. A name
-/// `schema` does not have in that spelling is returned as written, so a caller comparing names
-/// sees a column it cannot account for rather than none. A term that cannot be
-/// bound contributes nothing; a policy filter carrying one is refused by
-/// [`Filter::policy`] and grants no row.
-pub fn referenced_columns(json: &Value, schema: &Schema) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    collect_columns(json, &mut names, schema);
-    names
-}
-
-fn collect_columns(json: &Value, names: &mut BTreeSet<String>, schema: &Schema) {
-    let Some(object) = json.as_object() else {
-        return;
-    };
-    let Some(kind) = object.get("type").and_then(Value::as_str) else {
-        return;
-    };
-
-    match kind {
-        "and" | "or" => {
-            for side in ["left", "right"] {
-                if let Some(value) = object.get(side) {
-                    collect_columns(value, names, schema);
-                }
-            }
-        }
-        "not" => {
-            if let Some(value) = object.get("child") {
-                collect_columns(value, names, schema);
-            }
-        }
-        _ => {
-            for key in ["child", "term", "left"] {
-                let Some(Ok(operand)) = object.get(key).map(reference_operand) else {
-                    continue;
-                };
-                let id = match &operand {
-                    Operand::Named(name) => schema.field_id_by_name(name),
-                    Operand::Id(id) => Some(*id),
-                    Operand::Unbindable => None,
-                };
-                match (id.and_then(|id| schema.name_by_field_id(id)), operand) {
-                    (Some(name), _) => {
-                        names.insert(name.to_string());
-                    }
-                    (None, Operand::Named(name)) => {
-                        names.insert(name);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,13 +1165,13 @@ mod tests {
 
     /// A client's filter, as the predicate a scan over the same schema gets.
     fn parse_predicate(json: &Value, schema: &Schema, case: CaseSensitivity) -> Result<Predicate> {
-        Ok(Filter::request(json, schema, case)?.widened_predicate(schema))
+        Ok(Filter::request(json, schema, case)?.widened_predicate(&schema.into()))
     }
 
     /// The same for a policy's.
     fn parse_policy_predicate(json: &Value, schema: &Schema) -> Result<Predicate> {
         Filter::policy(json, &ColumnHistory::from(schema))?
-            .exact_predicate(schema)
+            .exact_predicate(&schema.into())
             .ok_or_else(|| invalid("not expressible over its own schema"))
     }
 
@@ -1325,23 +1398,6 @@ mod tests {
     fn a_bare_boolean_is_a_filter() {
         assert_eq!(parse(json!(true)).unwrap(), Predicate::AlwaysTrue);
         assert_eq!(parse(json!(false)).unwrap(), Predicate::AlwaysFalse);
-    }
-
-    /// The columns a filter names are read from the grammar, so nothing has to
-    /// be guessed — a literal that looks like a column name is not one.
-    #[test]
-    fn referenced_columns_reads_only_references() {
-        let filter = json!({
-            "type": "and",
-            "left":  { "type": "eq", "term": "region", "value": "count" },
-            "right": { "type": "is-null", "child": { "type": "reference", "name": "ts" } }
-        });
-        assert_eq!(
-            referenced_columns(&filter, &schema())
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec!["region".to_string(), "ts".to_string()]
-        );
     }
 
     /// The check a policy set is validated with at load. It knows nothing about

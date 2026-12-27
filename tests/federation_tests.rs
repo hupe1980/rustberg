@@ -71,7 +71,7 @@ async fn federation() -> Federation {
             Mount {
                 name: "legacy".to_string(),
                 store: legacy,
-                capabilities: Capabilities::read_only(),
+                capabilities: Capabilities::remote(true),
                 owner: TENANT.to_string(),
                 warehouse: Some(legacy_warehouse),
             },
@@ -878,6 +878,49 @@ async fn downstream_mounting(upstream: &Upstream) -> (App, TempDir) {
     (app, dir)
 }
 
+/// A catalog that keeps no grants cannot keep a request for one. The requester
+/// is not told, because that would say the namespace it guessed exists.
+#[tokio::test]
+async fn asking_for_access_under_a_mount_reveals_nothing() {
+    let (upstream, _up_dir) = upstream_with_a_table().await;
+    let (native, _dir) = catalog("asking").await;
+    let remote = rustberg::catalog::RestCatalog::connect(&upstream.base, None, None)
+        .await
+        .expect("connect to the upstream catalog");
+    let (key, secret) = rustberg::auth::ApiKeyBuilder::new("asker", TENANT)
+        .with_purposes(["audit"])
+        .build();
+    let app = App::builder()
+        .with_catalog(native)
+        .with_warehouse_location("memory://asking")
+        .with_default_tenant_id(TENANT)
+        .with_mounts(vec![Mount {
+            name: "partner".to_string(),
+            capabilities: remote.capabilities(),
+            store: Arc::new(remote),
+            owner: TENANT.to_string(),
+            warehouse: None,
+        }])
+        .with_api_keys(vec![key])
+        .build()
+        .await
+        .expect("build app");
+
+    for namespace in ["partner%1Fsales", "partner%1Fguessed"] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/management/v1/namespaces/{namespace}/tables/orders/grants"
+            ))
+            .header("X-API-Key", secret.as_str())
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{ "purpose": "audit", "days": 1 }"#))
+            .unwrap();
+        let response = app.clone().into_router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{namespace}");
+    }
+}
+
 /// The end-to-end claim: a table in somebody else's catalog is loadable through
 /// this one, under this one's namespace tree.
 #[tokio::test]
@@ -1270,6 +1313,34 @@ async fn canned(answers: Vec<(&'static str, serde_json::Value)>) -> Upstream {
     .await
 }
 
+/// A catalog behind a proxy that refuses control characters names its own
+/// namespace separator, and expects every path and `parent` to use it.
+#[tokio::test]
+async fn a_remote_that_names_its_namespace_separator_is_asked_with_it() {
+    let upstream = canned(vec![
+        (
+            "/v1/config",
+            json!({ "overrides": { "namespace-separator": "%2E" } }),
+        ),
+        (
+            "/v1/namespaces/sales.eu",
+            json!({ "namespace": ["sales", "eu"], "properties": {} }),
+        ),
+    ])
+    .await;
+    let (app, _dir) = downstream_mounting(&upstream).await;
+
+    let uri = "/v1/namespaces/partner%1Fsales%1Feu";
+    let (status, body) = send(&app, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // One level spelled with the separator is not those two levels: whoever may
+    // see `partner / "sales.eu"` was not asked about `partner / sales / eu`.
+    let uri = "/v1/namespaces/partner%1Fsales.eu";
+    let (status, body) = send(&app, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
 /// Every catalog has a root, so a `404` for it means the mount is asking in the
 /// wrong place. An empty listing would hide that.
 #[tokio::test]
@@ -1516,14 +1587,6 @@ async fn an_unconditional_federated_load_makes_one_remote_call() {
             l: String,
         ) -> iceberg::Result<iceberg::table::Table> {
             self.inner.register_table(t, l).await
-        }
-        async fn commit_table(
-            &self,
-            t: &iceberg::TableIdent,
-            r: Vec<iceberg::TableRequirement>,
-            u: Vec<iceberg::TableUpdate>,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            self.inner.commit_table(t, r, u).await
         }
         async fn commit_tables_atomic(
             &self,
@@ -1838,7 +1901,7 @@ async fn root_listing_pages_over_mounts_and_native_without_loss() {
             Mount {
                 name: "legacy".to_string(),
                 store: legacy,
-                capabilities: Capabilities::read_only(),
+                capabilities: Capabilities::remote(true),
                 owner: TENANT.to_string(),
                 warehouse: Some(legacy_warehouse),
             },

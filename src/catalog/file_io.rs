@@ -48,6 +48,15 @@ pub fn set_storage_properties(props: HashMap<String, String>) -> bool {
     STORAGE_PROPERTIES.set(props).is_ok()
 }
 
+/// The storage properties this process runs with; empty when none were set.
+#[must_use]
+pub fn storage_properties() -> &'static HashMap<String, String> {
+    static NONE: OnceLock<HashMap<String, String>> = OnceLock::new();
+    STORAGE_PROPERTIES
+        .get()
+        .unwrap_or_else(|| NONE.get_or_init(HashMap::new))
+}
+
 /// Builds a [`FileIO`] able to serve every storage scheme compiled into this binary.
 ///
 /// The resolving factory picks a backend from the scheme of each path it is given
@@ -59,7 +68,7 @@ pub fn set_storage_properties(props: HashMap<String, String>) -> bool {
 /// Iceberg property names (`s3.region`, `s3.endpoint`, `gcs.project-id`, …).
 pub fn build_file_io() -> Result<FileIO> {
     Ok(FileIOBuilder::new(storage_factory())
-        .with_props(STORAGE_PROPERTIES.get().cloned().unwrap_or_default())
+        .with_props(storage_properties().clone())
         .build())
 }
 

@@ -307,9 +307,16 @@ pub struct JwtAuthenticator {
     jwks_url: RwLock<Option<String>>,
     keys: RwLock<Option<CachedKeys>>,
     http_client: reqwest::Client,
-    /// When the last unknown-`kid` refetch happened, so a caller cannot turn
-    /// invented key ids into load on the identity provider.
-    last_forced_refetch: RwLock<Option<Instant>>,
+    /// The last time the provider was asked. Held while asking, so callers that
+    /// need the same answer wait for it instead of asking again.
+    last_fetch: tokio::sync::Mutex<Option<Fetch>>,
+}
+
+/// One attempt to read the provider's keys.
+struct Fetch {
+    at: Instant,
+    /// Why it failed, when it did.
+    failure: Option<String>,
 }
 
 impl std::fmt::Debug for JwtAuthenticator {
@@ -337,6 +344,12 @@ impl JwtAuthenticator {
     /// boot — which, in Kubernetes, is most of them — does not prevent the pod
     /// from starting.
     pub fn new(config: JwtConfig) -> Result<Self, AuthError> {
+        // Chosen here and not left to `jsonwebtoken`'s Cargo features: a host
+        // that enables the other backend for itself leaves the crate with two,
+        // it picks neither, and the first token would panic. An error means the
+        // host installed one already, which serves as well.
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+
         if config.issuer.is_empty() {
             return Err(AuthError::Configuration(
                 "JWT issuer is required".to_string(),
@@ -389,7 +402,7 @@ impl JwtAuthenticator {
             config,
             keys: RwLock::new(None),
             http_client,
-            last_forced_refetch: RwLock::new(None),
+            last_fetch: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -511,32 +524,23 @@ impl JwtAuthenticator {
             .map_err(|e| AuthError::External(format!("Failed to parse the {what}: {e}")))
     }
 
-    /// Shortest gap between two refetches provoked by an unknown key id.
+    /// Shortest gap between two fetches provoked by an unknown key id.
     ///
     /// A rotation is noticed within this long; a caller inventing key ids gets
     /// one upstream request per interval no matter how many tokens it sends.
-    const MIN_JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(30);
+    const UNKNOWN_KEY_INTERVAL: Duration = Duration::from_secs(30);
 
-    /// Whether an unknown-`kid` refetch may run now, claiming the slot if so.
-    fn may_refetch_jwks(&self) -> bool {
-        let now = Instant::now();
-        let mut last = self.last_forced_refetch.write();
-        match *last {
-            Some(at) if now.duration_since(at) < Self::MIN_JWKS_REFETCH_INTERVAL => false,
-            _ => {
-                *last = Some(now);
-                true
-            }
-        }
-    }
+    /// How long a failed fetch is answered from memory. Every request needs the
+    /// keys, so without this an outage of the provider is met with one more
+    /// request to it, and one full timeout, per caller.
+    const FAILURE_INTERVAL: Duration = Duration::from_secs(5);
 
-    /// Replaces the cached keys with the provider's current ones, and returns
-    /// the one `kid` names.
+    /// Replaces the cached keys with the provider's current ones.
     ///
     /// # Errors
     ///
     /// [`AuthError::External`] when the JWKS cannot be fetched or read.
-    async fn refresh_keys(&self, kid: &str) -> Result<Option<DecodingKey>, AuthError> {
+    async fn refresh_keys(&self) -> Result<(), AuthError> {
         let url = self.discover_jwks_url().await?;
         let jwks: Jwks = self.fetch_json(&url, "JWKS").await?;
 
@@ -563,12 +567,19 @@ impl JwtAuthenticator {
             }
         }
 
-        let found = keys.get(kid).cloned();
         *self.keys.write() = Some(CachedKeys {
             keys,
             expires_at: Instant::now() + self.config.jwks_cache_ttl,
         });
-        Ok(found)
+        Ok(())
+    }
+
+    /// The live key set's answer for `kid`: `None` without a live set.
+    fn cached_key(&self, kid: &str) -> Option<Option<DecodingKey>> {
+        match self.keys.read().as_ref() {
+            Some(set) if Instant::now() < set.expires_at => Some(set.keys.get(kid).cloned()),
+            _ => None,
+        }
     }
 
     /// The key `kid` names.
@@ -578,25 +589,51 @@ impl JwtAuthenticator {
     /// A provider that rotates its signing key starts signing with the new one
     /// immediately, so waiting for the cache to expire would reject every new
     /// token until then. An unknown `kid` therefore refetches at once, bounded by
-    /// [`Self::MIN_JWKS_REFETCH_INTERVAL`] so that invented key ids cannot turn
-    /// into a flood of requests at the identity provider.
+    /// [`Self::UNKNOWN_KEY_INTERVAL`] so that invented key ids cannot turn into a
+    /// flood of requests at the identity provider.
     ///
     /// # Errors
     ///
     /// [`AuthError::External`] when the provider cannot be asked;
     /// [`AuthError::InvalidToken`] when it publishes no such key.
     async fn get_decoding_key(&self, kid: &str) -> Result<DecodingKey, AuthError> {
-        let cached = match self.keys.read().as_ref() {
-            Some(set) if Instant::now() < set.expires_at => Some(set.keys.get(kid).cloned()),
-            _ => None,
-        };
-        let found = match cached {
-            Some(Some(key)) => Some(key),
-            Some(None) if !self.may_refetch_jwks() => None,
-            // Expired, never fetched, or a `kid` the cached set predates.
-            _ => self.refresh_keys(kid).await?,
-        };
-        found.ok_or_else(|| AuthError::InvalidToken("Key ID not found in JWKS".to_string()))
+        if let Some(Some(key)) = self.cached_key(kid) {
+            return Ok(key);
+        }
+
+        let unknown = || AuthError::InvalidToken("Key ID not found in JWKS".to_string());
+        let mut last = self.last_fetch.lock().await;
+        // Asked again: whoever held the lock may just have fetched it.
+        let cached = self.cached_key(kid);
+        if let Some(Some(key)) = cached {
+            return Ok(key);
+        }
+        if let Some(fetch) = last.as_ref() {
+            let age = fetch.at.elapsed();
+            match (&fetch.failure, cached.is_some()) {
+                (Some(why), live)
+                    if age < Self::FAILURE_INTERVAL
+                        || (live && age < Self::UNKNOWN_KEY_INTERVAL) =>
+                {
+                    return Err(AuthError::External(why.clone()));
+                }
+                (None, true) if age < Self::UNKNOWN_KEY_INTERVAL => return Err(unknown()),
+                _ => {}
+            }
+        }
+
+        // Noted before asking, so a caller that hangs up mid-way still counts.
+        *last = Some(Fetch {
+            at: Instant::now(),
+            failure: Some("The last request for the signing keys was abandoned".to_string()),
+        });
+        let fetched = self.refresh_keys().await;
+        *last = Some(Fetch {
+            at: Instant::now(),
+            failure: fetched.as_ref().err().map(ToString::to_string),
+        });
+        fetched?;
+        self.cached_key(kid).flatten().ok_or_else(unknown)
     }
 
     /// Maximum allowed JWT token size in bytes (16 KB).
@@ -792,10 +829,6 @@ impl Authenticator for JwtAuthenticator {
         let principal = self.claims_to_principal(&token_data.claims)?;
 
         Ok(principal)
-    }
-
-    fn auth_method(&self) -> AuthMethod {
-        AuthMethod::Bearer
     }
 }
 
@@ -1190,18 +1223,6 @@ mod tests {
         assert_eq!(principal.tenant_id(), "default");
     }
 
-    // ── JWKS refetch ──────────────────────────────────────────────────────
-
-    /// An unknown key id may provoke one refetch, and then not again for the
-    /// interval — otherwise invented key ids become load on the identity
-    /// provider, which is an amplifier handed to an unauthenticated caller.
-    #[test]
-    fn an_unknown_key_id_may_force_one_refetch_per_interval() {
-        let auth = JwtAuthenticator::new(config()).unwrap();
-        assert!(auth.may_refetch_jwks(), "the first is allowed");
-        assert!(!auth.may_refetch_jwks(), "the second is rate limited");
-    }
-
     // ── Signed tokens, verified against a JWKS served over HTTP ───────────
 
     // One token per key family, signed once by throwaway keys that were not
@@ -1244,22 +1265,39 @@ mod tests {
     struct Provider {
         url: String,
         keys: std::sync::Arc<RwLock<Vec<serde_json::Value>>>,
+        fetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Provider {
+        fn fetches(&self) -> usize {
+            self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     async fn provider(keys: Vec<serde_json::Value>) -> Provider {
         let keys = std::sync::Arc::new(RwLock::new(keys));
         let served = keys.clone();
+        let fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = fetches.clone();
+        // A provider with no keys at all is one that is down.
         let router = axum::Router::new().route(
             "/jwks",
             axum::routing::get(move || {
-                let body = serde_json::json!({ "keys": *served.read() });
-                async move { axum::Json(body) }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let keys = served.read().clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if keys.is_empty() {
+                        return Err(axum::http::StatusCode::BAD_GATEWAY);
+                    }
+                    Ok(axum::Json(serde_json::json!({ "keys": keys })))
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/jwks", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
-        Provider { url, keys }
+        Provider { url, keys, fetches }
     }
 
     fn trusting(provider: &Provider, jwks_cache_ttl: Duration) -> JwtAuthenticator {
@@ -1375,5 +1413,60 @@ mod tests {
         ])
         .await;
         assert!(present(&trusting(&provider, HOUR), ES256).await.is_ok());
+    }
+
+    /// A server starting under load asks its provider once, not once per caller.
+    #[tokio::test]
+    async fn callers_arriving_together_share_one_fetch() {
+        let provider = provider(vec![rsa_key(), ec_key()]).await;
+        let auth = trusting(&provider, HOUR);
+        let answers = futures::future::join_all((0..32).map(|_| present(&auth, ES256))).await;
+        assert!(answers.iter().all(Result::is_ok));
+        assert_eq!(provider.fetches(), 1);
+    }
+
+    /// A provider that is down says nothing about the token. The caller is told
+    /// to come back, and the provider is not asked again by every request.
+    #[tokio::test]
+    async fn a_provider_that_is_down_is_an_outage_and_not_a_bad_token() {
+        let down = provider(vec![]).await;
+        let auth = trusting(&down, HOUR);
+        for _ in 0..8 {
+            let error = present(&auth, ES256).await.unwrap_err();
+            assert!(matches!(error, AuthError::External(_)), "{error}");
+            assert_eq!(
+                error.status_code(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(down.fetches(), 1);
+
+        // Nor does an unknown key id read as unknown when nobody could look.
+        let partial = provider(vec![rsa_key()]).await;
+        let auth = trusting(&partial, HOUR);
+        assert!(present(&auth, RS256).await.is_ok());
+        *auth.last_fetch.lock().await = None;
+        partial.keys.write().clear();
+        for _ in 0..8 {
+            let error = present(&auth, ES256).await.unwrap_err();
+            assert!(matches!(error, AuthError::External(_)), "{error}");
+        }
+        assert_eq!(partial.fetches(), 2);
+        assert!(present(&auth, RS256).await.is_ok(), "known keys still work");
+    }
+
+    /// Invented key ids are free to an unauthenticated caller, so they must not
+    /// each become a request to the provider.
+    #[tokio::test]
+    async fn an_unknown_key_id_may_force_one_refetch_per_interval() {
+        let provider = provider(vec![rsa_key()]).await;
+        let auth = trusting(&provider, HOUR);
+        assert!(present(&auth, RS256).await.is_ok());
+        *auth.last_fetch.lock().await = None;
+        for _ in 0..8 {
+            let error = present(&auth, ES256).await.unwrap_err();
+            assert!(matches!(error, AuthError::InvalidToken(_)), "{error}");
+        }
+        assert_eq!(provider.fetches(), 2);
     }
 }

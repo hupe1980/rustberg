@@ -4,7 +4,7 @@ description = "Write Cedar policies for Iceberg tables: namespace grants, tenant
 weight = 4
 
 [extra]
-seo_title = "Row filters, column masks and Cedar policy for Apache Iceberg"
+seo_title = "Iceberg row filters, column masks and Cedar policy"
 +++
 ## Overview
 
@@ -37,7 +37,7 @@ Rustberg::Table::"acme␟analytics␟web␟events"
 A policy on `Namespace::"acme␟analytics"` applies to everything beneath it.
 
 The policy set sits outside that tree. There is one, governing every tenant, so
-it belongs to the operator's: the default tenant (`--tenant-id`).
+it belongs to the operator's: `[server] tenant_id`, or `--tenant-id`.
 
 ```text
 Rustberg::PolicySet::"acme"
@@ -115,6 +115,13 @@ in a listing and whether a denial is `404` or `403`. See
 A rename needs `Update` on the source and `Create` on the destination, for
 tables and views alike. It does **not** need `Delete`, so the `writer` role below
 can rename its own tables.
+
+A name can decide access, so a rename that changes who is asked needs `Manage` on
+the source as well. That is the case when it
+
+- moves the table to **another namespace**, whose rules would then apply to it, or
+- would change what the caller may read: a rule that names the table, with its
+  filter or mask, no longer matches the new name.
 
 ### Context
 
@@ -368,6 +375,17 @@ permit(
 );
 ```
 
+### What is refused at load
+
+A policy set that says something it cannot mean does not load, at startup or
+through the API. The message names the policy:
+
+- an annotation Rustberg does not know: `@row_fliter` would otherwise restrict
+  nothing. `@id`, `@description`, `@doc` and `@advice` describe a policy;
+- a filter that is not a predicate, or a mask that names no column;
+- a filter or mask on a `forbid`, which delivers no rows to restrict;
+- a policy no request can satisfy, and a template, whose slots nothing fills.
+
 ### Writing a row filter
 
 `@row_filter` carries an **Iceberg predicate** in the JSON expression grammar a
@@ -534,40 +552,14 @@ permit(principal in Rustberg::Group::"analysts",
        resource in Rustberg::Tenant::"acme");
 ```
 
-The load-time check does not ask whether the two permits can match the same
-request. The [symbolic compiler](https://docs.rs/cedar-policy-symcc) answers that
-exactly, with a counterexample, but needs an SMT solver this server does not
-carry; run it in your policy pipeline before installing a revision.
+The load-time check does not ask whether two permits can match the same request.
+[`cedar-policy-symcc`](https://docs.rs/cedar-policy-symcc) answers that exactly;
+run it in your policy pipeline, since it needs an SMT solver this server does not
+carry.
 
-The request-time warning needs no analysis: Cedar reports which policies matched
-that request.
-
-Both name the offending permits by policy id. The request-time warning is
-emitted once per resource per restriction per policy set; editing the policies
-reports again.
-
-A worked example of the mask half:
-
-```cedar
-// Intended: analysts see everything except ssn.
-@column_mask("ssn")
-permit(
-  principal in Rustberg::Group::"analysts",
-  action == Rustberg::Action::"Read",
-  resource in Rustberg::Tenant::"acme"
-);
-
-// Also grants analysts, and withholds nothing. `ssn` is now visible.
-permit(
-  principal in Rustberg::Group::"staff",
-  action == Rustberg::Action::"Read",
-  resource in Rustberg::Tenant::"acme"
-);
-```
-
-An analyst also in `staff` matches both; the intersection of `{ssn}` and `{}` is
-`{}`, so no column is withheld. Narrow or annotate the second permit. A `forbid`
-would deny the read outright rather than mask one column.
+Both warnings name the permits by policy id. The request-time one is logged once
+per resource, restriction and policy set. To take one column away from everybody,
+annotate every permit that grants it; a `forbid` would deny the whole read.
 
 ### What an annotation actually does
 
@@ -754,9 +746,14 @@ of the Iceberg API that `GET /v1/config` describes. The
 consequences, and the diff follows.
 
 One policy set governs every tenant, so only the **operator's tenant**, the
-server's default tenant (`--tenant-id`), may read or change it. A caller of any
+`[server] tenant_id` (or `--tenant-id`), may read or change it. A caller of any
 other tenant is refused with `403`, whatever its roles and whatever the rules
 say. That covers every endpoint above and `explain`.
+
+A permit with a row filter or column mask does not open the policy set (`403`):
+the rules name what the restriction hides. Anybody else whose `Read` covers the
+whole tenant can read them; leave the policy set out with
+`resource is Rustberg::Table` and its siblings, or a `forbid`.
 
 ### Changing the rules
 
@@ -773,8 +770,12 @@ curl -X PUT https://rustberg.example.com/management/v1/policies \
 The submitted text **replaces** the policy set; nothing is merged. Two people
 editing at once would undo each other, so send the `latest_sequence` you started
 from as `"expected_sequence": 7`: if a newer revision exists the answer is `409`
-and nothing changes. The check is made by the replica that takes the request;
-two changes sent to different replicas in the same instant can both pass.
+and nothing changes. The store makes the check as it writes, so of two changes
+sent to different replicas in the same instant exactly one is stored. `rollback`
+takes it too. A policy set may be up to 256 KiB.
+
+The change is recorded in the audit trail **before** it is stored. One that cannot
+be recorded is `503`, and nothing changes.
 
 It takes effect immediately on the receiving replica and within a few seconds on
 the others, which poll the store and swap atomically. A request already being
@@ -853,21 +854,17 @@ Equal means converged. A higher `latest_sequence` means this replica has not
 caught up: normally for a second or two after a change, indefinitely if it
 cannot reach the store.
 
-To check every replica, ask each pod by its own address:
+To check every replica, ask each pod by its own address, from inside the cluster.
+The *Service* answers for whichever replica the load balancer picks:
 
 ```bash
-# Which replicas have converged? The image is distroless — no shell and no curl
-# to `kubectl exec` — so ask each pod from outside, by its own address.
-for pod in $(kubectl get pods -l app=rustberg -o name); do
+for pod in $(kubectl get pods -l app.kubernetes.io/name=rustberg -o name); do
   ip=$(kubectl get "$pod" -o jsonpath='{.status.podIP}')
   curl -sf -H "Authorization: Bearer $ADMIN_KEY" \
     "http://$ip:8000/management/v1/policies" \
     | jq -c '{pod: "'"$pod"'", enforcing: .sequence, latest: .latest_sequence}'
 done
 ```
-
-Run it inside the cluster (a debug pod, or `kubectl port-forward` per pod).
-Asking the *Service* answers for whichever replica the load balancer picks.
 
 ### Sequence and version
 
@@ -924,8 +921,6 @@ ERROR A policy failed to evaluate. Cedar skips such a policy, so a forbid that
       errors=["while evaluating policy `policy1`: integer overflow"]
 ```
 
-Fix the named policy.
-
 ---
 
 ## Visibility and error codes
@@ -969,38 +964,8 @@ the resource or to policy.
 
 ---
 
-## Troubleshooting
-
-**Every request is denied.** No policy matched. Check that the principal's roles
-map to the groups your policies name — `GET /auth/context` reports the roles the
-credential carries (e.g. `analyst` vs `analysts`).
-
-**A table exists but returns 404.** Most likely no policy permits `Read` on it.
-See [Visibility and error codes](#visibility-and-error-codes).
-
-**A policy seems to be ignored.** Check the identifier encoding — segments join
-with `\u{1F}`, not `.`. `Namespace::"acme.analytics"` matches a namespace
-literally called `acme.analytics`, not the nested one.
-
-**An address-conditioned policy never matches.** Guard with `context has
-source_ip`, and set `[server] trusted_proxies` behind a proxy — otherwise the
-address is the proxy's.
-
-**No credentials come back for one table.** A matching permit probably carries
-`@row_filter` or `@column_mask`; annotated tables are not credentialed. See
-[What an annotation actually does](#what-an-annotation-actually-does).
-
-**Startup fails with a validation error.** A policy references an entity type,
-action or attribute the schema does not define; such a policy would otherwise
-never match.
-
-**Every request to one resource is denied, and the log names a policy that
-"failed to evaluate".** The policy typechecks but raises at run time. See
-[When a policy cannot be evaluated](#when-a-policy-cannot-be-evaluated).
-
----
-
 ## Related
 
 - [Authentication](@/docs/authentication.md) — how a principal and its roles are established
 - [Security](@/docs/security.md) — enforcement boundaries
+- [Troubleshooting](@/docs/troubleshooting.md#403-forbidden) — a policy that does not match

@@ -62,8 +62,8 @@ pub use error::{AuthError, AuthErrorBody, AuthErrorResponse, Result as AuthResul
 
 // Re-export middleware
 pub use middleware::{
-    AuthState, AuthenticatedPrincipal, ClientRequestId, MAX_REQUEST_ID_LEN, OptionalPrincipal,
-    REQUEST_ID_HEADER, RequestFacts, auth_middleware, is_usable_request_id, take_client_request_id,
+    AuthState, AuthenticatedPrincipal, ClientRequestId, MAX_REQUEST_ID_LEN, REQUEST_ID_HEADER,
+    RequestFacts, auth_middleware, is_usable_request_id, take_client_request_id,
 };
 
 // Re-export principal types

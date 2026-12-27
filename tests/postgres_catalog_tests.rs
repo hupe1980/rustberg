@@ -906,54 +906,34 @@ async fn opposing_multi_table_commits_do_not_deadlock() {
     }
 }
 
-/// A table staged against one replica must be committable through another.
-///
-/// This is the property that decides whether staged creation can exist at all in
-/// a clustered deployment. Holding staged metadata in process memory would make
-/// `stage-create` work on a single node and fail intermittently behind a load
-/// balancer — the worst possible failure shape, since it passes every local
-/// test. Persisting the staging note in Postgres is what makes the two replicas
-/// interchangeable, and this test is the proof.
+/// A table staged against one replica is committed through another, as a load
+/// balancer would send it.
 #[tokio::test]
 #[ignore = "requires Docker; run with --ignored"]
 async fn a_table_staged_on_one_replica_commits_on_another() {
-    use iceberg::{TableRequirement, TableUpdate};
+    use iceberg::TableUpdate;
+    use rustberg::catalog::TableCommit;
     use std::collections::HashMap;
 
     let db = TestDb::start().await;
-
-    // Two independent handles on one database, exactly as two pods would be.
     let replica_a = db.catalog().await;
     let replica_b = db.catalog().await;
 
     let ns = namespace(&replica_a, "ctas").await;
-
-    let creation = TableCreation::builder()
-        .name("summary".to_string())
-        .schema(test_schema())
-        .build();
-    replica_a
-        .stage_create_table(&ns, creation)
-        .await
-        .expect("replica A stages the table");
-
-    let ident = TableIdent::new(ns.clone(), "summary".to_string());
-
-    // Neither replica may see it yet.
+    let staged = common::given_stage(&replica_a, &ns, "summary", test_schema()).await;
+    let ident = staged.identifier().clone();
     assert!(
         !replica_b.table_exists(&ident).await.expect("exists"),
         "a staged table is invisible on every replica, not just the one that staged it"
     );
 
-    // The commit lands on the *other* replica, as a load balancer would send it.
     replica_b
-        .commit_table(
-            &ident,
-            vec![TableRequirement::NotExist],
+        .commit_tables_atomic(vec![TableCommit::create(
+            &staged,
             vec![TableUpdate::SetProperties {
                 updates: HashMap::from([("committed-by".to_string(), "replica-b".to_string())]),
             }],
-        )
+        )])
         .await
         .expect("replica B commits a table replica A staged");
 
@@ -973,60 +953,6 @@ async fn a_table_staged_on_one_replica_commits_on_another() {
             "replica {label} must see the committed snapshot"
         );
     }
-}
-
-/// Two clients staging the same name is legal — staging reserves nothing — but
-/// only one commit may win.
-#[tokio::test]
-#[ignore = "requires Docker; run with --ignored"]
-async fn two_stages_of_one_name_produce_exactly_one_table() {
-    use iceberg::{TableRequirement, TableUpdate};
-    use std::collections::HashMap;
-
-    let db = TestDb::start().await;
-    let catalog = db.catalog().await;
-    let ns = namespace(&catalog, "race").await;
-
-    for _ in 0..2 {
-        let creation = TableCreation::builder()
-            .name("contested".to_string())
-            .schema(test_schema())
-            .build();
-        catalog
-            .stage_create_table(&ns, creation)
-            .await
-            .expect("staging the same name twice is allowed");
-    }
-
-    let ident = TableIdent::new(ns, "contested".to_string());
-    let commit = |tag: &'static str| {
-        catalog.commit_table(
-            &ident,
-            vec![TableRequirement::NotExist],
-            vec![TableUpdate::SetProperties {
-                updates: HashMap::from([("winner".to_string(), tag.to_string())]),
-            }],
-        )
-    };
-
-    commit("first").await.expect("the first commit wins");
-
-    let second = commit("second").await;
-    assert!(
-        second.is_err(),
-        "the second assert-create must lose: the table now exists"
-    );
-
-    let loaded = catalog.load_table(&ident).await.expect("load succeeds");
-    assert_eq!(
-        loaded
-            .metadata()
-            .properties()
-            .get("winner")
-            .map(String::as_str),
-        Some("first"),
-        "the loser must not have overwritten the winner"
-    );
 }
 
 // ============================================================================
@@ -1069,7 +995,7 @@ async fn a_policy_change_on_one_replica_reaches_another() {
     let reader_store: Arc<dyn PolicyStore> = Arc::new(db.catalog().await);
 
     let seeded = writer
-        .append(FIRST, "system:bootstrap", None)
+        .append(0, FIRST, "system:bootstrap", None)
         .await
         .expect("seed the policy store");
 
@@ -1090,7 +1016,7 @@ async fn a_policy_change_on_one_replica_reaches_another() {
 
     // The first replica changes policy.
     let updated = writer
-        .append(SECOND, "alice", Some("grant readers"))
+        .append(seeded.sequence, SECOND, "alice", Some("grant readers"))
         .await
         .expect("append a revision");
     assert!(updated.sequence > seeded.sequence);
@@ -1121,48 +1047,33 @@ async fn a_policy_change_on_one_replica_reaches_another() {
     );
 }
 
-/// Revisions are append-only and monotonic even when two replicas write at
-/// once, or a sequence could be reused and two different rule sets would share
-/// one identity.
+/// Two replicas changing one revision at once: one change is stored and the
+/// others are told, or a rule set would be replaced that nobody reviewed.
 #[tokio::test]
 #[ignore = "requires Docker; run with --ignored"]
-async fn concurrent_policy_writes_get_distinct_sequences() {
+async fn of_concurrent_policy_writes_exactly_one_is_stored() {
     use rustberg::auth::policy_store::PolicyStore;
+    use rustberg::error::AppError;
     use std::sync::Arc;
 
     let db = TestDb::start().await;
     let a: Arc<dyn PolicyStore> = Arc::new(db.catalog().await);
     let b: Arc<dyn PolicyStore> = Arc::new(db.catalog().await);
 
-    let policy = |n: usize| {
-        format!(
-            r#"permit(principal in Rustberg::Group::"g{n}", action, resource)
-                 when {{ resource.tenant == principal.tenant }};"#
-        )
-    };
-
-    let mut handles = Vec::new();
-    for n in 0..8 {
+    let writes = (0..8).map(|n| {
         let store = if n % 2 == 0 { a.clone() } else { b.clone() };
-        let source = policy(n);
-        handles.push(tokio::spawn(async move {
-            store.append(&source, "racer", None).await
-        }));
-    }
+        async move { store.append(0, &format!("// {n}"), "racer", None).await }
+    });
+    let answers = futures::future::join_all(writes).await;
 
-    let mut sequences = Vec::new();
-    for handle in handles {
-        let revision = handle.await.expect("task").expect("append succeeds");
-        sequences.push(revision.sequence);
+    assert_eq!(answers.iter().filter(|a| a.is_ok()).count(), 1);
+    for refused in answers.iter().filter_map(|a| a.as_ref().err()) {
+        assert!(matches!(refused, AppError::CommitConflict(_)), "{refused}");
     }
+    assert_eq!(a.history(10).await.expect("history").len(), 1);
 
-    sequences.sort_unstable();
-    let unique: std::collections::BTreeSet<u64> = sequences.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        sequences.len(),
-        "two revisions shared a sequence, so one rule set overwrote another: {sequences:?}"
-    );
+    // Nor may a write skip ahead and leave a gap.
+    assert!(b.append(5, "// ahead", "racer", None).await.is_err());
 }
 
 // ── Ordering ────────────────────────────────────────────────────────────

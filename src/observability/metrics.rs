@@ -248,10 +248,29 @@ pub async fn track_requests(
 
 /// Answers `GET /metrics`.
 pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut out = state.metrics.render();
+    let lost = [
+        (
+            "rustberg_audit_records_lost_total",
+            "Audit records the sink did not take",
+            state.auditor.dropped(),
+        ),
+        (
+            "rustberg_events_dropped_total",
+            "Table events that were not delivered",
+            state.events.as_ref().map_or(0, |events| events.dropped()),
+        ),
+    ];
+    for (name, help, count) in lost {
+        let _ = write!(
+            out,
+            "\n# HELP {name} {help}\n# TYPE {name} counter\n{name} {count}\n"
+        );
+    }
     (
         StatusCode::OK,
         [("Content-Type", "text/plain; version=0.0.4")],
-        state.metrics.render(),
+        out,
     )
 }
 

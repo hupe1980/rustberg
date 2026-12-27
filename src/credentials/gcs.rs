@@ -127,6 +127,13 @@ impl SourceToken {
     fn is_reusable(&self, now: Instant) -> bool {
         self.expires_at > now + SOURCE_TOKEN_MARGIN
     }
+
+    /// The expiry on the wall clock, in milliseconds. A downscoped token ends
+    /// with the one it was derived from.
+    fn expires_at_ms(&self) -> i64 {
+        let left = self.expires_at.saturating_duration_since(Instant::now());
+        chrono::Utc::now().timestamp_millis() + left.as_millis() as i64
+    }
 }
 
 /// Trades a signed assertion for an access token.
@@ -298,24 +305,15 @@ impl GcsCredentialProvider {
         crate::location::is_vendable(&config.allowed_prefixes, location)
     }
 
-    /// Extracts the GCS prefix from a table location.
-    fn get_table_prefix(location: &str) -> String {
-        if location.ends_with('/') {
-            location.to_string()
-        } else {
-            format!("{}/", location)
-        }
-    }
-
-    /// The account's access token, exchanged again when the held one is running
+    /// The account's access token and when it expires, exchanged again when the held one is running
     /// out. The lock is held across the exchange, so callers arriving together
     /// share one.
-    async fn source_token(&self) -> Result<String, StorageCredentialVendingError> {
+    async fn source_token(&self) -> Result<(String, i64), StorageCredentialVendingError> {
         let mut held = self.source_token.lock().await;
         if let Some(source) = held.as_ref()
             && source.is_reusable(Instant::now())
         {
-            return Ok(source.token.clone());
+            return Ok((source.token.clone(), source.expires_at_ms()));
         }
 
         let unsigned = self.key.assertion(chrono::Utc::now().timestamp());
@@ -332,9 +330,9 @@ impl GcsCredentialProvider {
             &format!("{unsigned}.{signature}"),
         )
         .await?;
-        let token = source.token.clone();
+        let answer = (source.token.clone(), source.expires_at_ms());
         *held = Some(source);
-        Ok(token)
+        Ok(answer)
     }
 
     /// Splits a `gs://bucket/key/prefix` location into `(bucket, key_prefix)`.
@@ -356,10 +354,15 @@ impl GcsCredentialProvider {
     ///
     /// The boundary names the bucket as its resource and constrains objects with
     /// an `availabilityCondition` on the name prefix; `inRole:` sets the ceiling
-    /// on what is permitted there.
+    /// on what is permitted there. `objectUser` rather than `objectAdmin`, which
+    /// may also change who else can reach an object.
+    ///
+    /// Listing has a clause of its own: the resource of a `list` is the bucket,
+    /// so the object clause never matches one, and a client could read the files
+    /// it was told of but not list its own table's.
     fn access_boundary(bucket: &str, key_prefix: &str, write_access: bool) -> serde_json::Value {
         let role = if write_access {
-            "inRole:roles/storage.objectAdmin"
+            "inRole:roles/storage.objectUser"
         } else {
             "inRole:roles/storage.objectViewer"
         };
@@ -377,7 +380,9 @@ impl GcsCredentialProvider {
             Some(serde_json::json!({
                 "title": "table-prefix",
                 "expression": format!(
-                    "resource.name.startsWith('projects/_/buckets/{bucket}/objects/{key_prefix}/')"
+                    "resource.name.startsWith('projects/_/buckets/{bucket}/objects/{key_prefix}/') \
+                     || api.getAttribute('storage.googleapis.com/objectListPrefix', '')\
+                     .startsWith('{key_prefix}/')"
                 )
             }))
         };
@@ -475,12 +480,14 @@ impl StorageCredentialProvider for GcsCredentialProvider {
         // The service-account token is the ceiling, not the credential. It is
         // exchanged for one bounded to this table and this access level, so the
         // client never receives the account's full rights.
-        let source = self.source_token().await?;
+        let (source, expires_at) = self.source_token().await?;
         let boundary = Self::access_boundary(bucket, key_prefix, request.write_access);
         let scoped = self.downscope(&source, boundary).await?;
 
-        let prefix = Self::get_table_prefix(&request.table_location);
-        Ok(vec![StorageCredential::gcs(prefix, scoped)])
+        Ok(vec![
+            StorageCredential::gcs(request.prefix(), scoped)
+                .expiring("gcs.oauth2.token-expires-at", Some(expires_at)),
+        ])
     }
 
     fn supports_location(&self, location: &str) -> bool {
@@ -568,18 +575,6 @@ mod tests {
     }
 
     #[test]
-    fn test_table_prefix() {
-        assert_eq!(
-            GcsCredentialProvider::get_table_prefix("gs://bucket/warehouse/ns/table"),
-            "gs://bucket/warehouse/ns/table/"
-        );
-        assert_eq!(
-            GcsCredentialProvider::get_table_prefix("gs://bucket/warehouse/ns/table/"),
-            "gs://bucket/warehouse/ns/table/"
-        );
-    }
-
-    #[test]
     fn test_location_allowed() {
         let config = GcsConfig::new().with_allowed_prefix("gs://allowed-bucket/");
         let allowed = |loc: &str| GcsCredentialProvider::is_location_allowed(&config, loc);
@@ -652,6 +647,14 @@ mod tests {
             expr.contains("buckets/bucket/objects/wh/db/events/"),
             "{expr}"
         );
+        // A listing names the bucket, so it needs a clause that reads its prefix.
+        assert!(
+            expr.ends_with(
+                "|| api.getAttribute('storage.googleapis.com/objectListPrefix', '')\
+                 .startsWith('wh/db/events/')"
+            ),
+            "{expr}"
+        );
     }
 
     /// The apostrophe closes the CEL string literal the prefix lives in. A table
@@ -676,8 +679,8 @@ mod tests {
         );
         assert_eq!(
             expr.matches('\'').count() - expr.matches(r"\'").count(),
-            2,
-            "exactly one string literal, opened once and closed once: {expr}"
+            8,
+            "four string literals, each opened once and closed once: {expr}"
         );
     }
 
@@ -698,10 +701,10 @@ mod tests {
     }
 
     #[test]
-    fn write_request_gets_admin_role() {
+    fn write_request_gets_a_role_that_cannot_share_objects() {
         let b = GcsCredentialProvider::access_boundary("bucket", "wh/db/t", true);
         let perms = &b["accessBoundary"]["accessBoundaryRules"][0]["availablePermissions"];
-        assert_eq!(perms[0], "inRole:roles/storage.objectAdmin");
+        assert_eq!(perms[0], "inRole:roles/storage.objectUser");
     }
 
     #[test]

@@ -38,16 +38,17 @@
 //! cancelling it succeeds because there is nothing to cancel.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::expr::Predicate;
 use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, Datum, ManifestContentType, ManifestStatus,
-    PrimitiveLiteral, Schema, Struct, StructType, TableMetadata, Type,
+    PrimitiveLiteral, Schema, Struct, TableMetadata, Type,
 };
 use iceberg::table::Table;
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ use super::restrictions::RowFilter;
 use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, Obligations, RequestFacts};
 use crate::error::{AppError, Result};
-use crate::predicate::{CaseSensitivity, ColumnHistory, Filter, single_value_json};
+use crate::predicate::{CaseSensitivity, ColumnHistory, Filter, ScanSchema, single_value_json};
 
 /// Most files one plan may return.
 ///
@@ -68,6 +69,13 @@ use crate::predicate::{CaseSensitivity, ColumnHistory, Filter, single_value_json
 /// truncated: a silently short plan is a query that quietly reads less than it
 /// asked for.
 const MAX_TASKS: usize = 25_000;
+
+/// Most bytes one plan may repeat across its tasks.
+///
+/// The spec sends the residual filter and the delete references with every task,
+/// so a long `in` list or a table with many global deletes multiplies by the
+/// number of files, where [`MAX_TASKS`] alone allows gigabytes.
+const MAX_REPEATED_BYTES: usize = 64 * 1024 * 1024;
 
 // ============================================================================
 // Request
@@ -122,7 +130,29 @@ struct CompletedPlan {
     plan_id: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     delete_files: Vec<Value>,
-    file_scan_tasks: Vec<Value>,
+    file_scan_tasks: Vec<PlannedTask>,
+}
+
+/// `FileScanTask`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct PlannedTask {
+    data_file: Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    delete_file_references: Vec<usize>,
+    /// The same on every task, and held once.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_shared"
+    )]
+    residual_filter: Option<Arc<Value>>,
+}
+
+fn serialize_shared<S: serde::Serializer>(
+    value: &Option<Arc<Value>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    value.as_deref().serialize(serializer)
 }
 
 // ============================================================================
@@ -146,7 +176,6 @@ pub async fn plan_table_scan(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequestFacts(request): RequestFacts,
     table: TablePath,
-    _headers: HeaderMap,
     Json(payload): Json<PlanTableScanRequest>,
 ) -> Result<Response> {
     let (namespace, name) = (table.namespace().clone(), table.name().to_string());
@@ -260,11 +289,7 @@ async fn presign_planned_files(
     }
 
     let ttl = state.signing.presign_ttl;
-    let region = state
-        .signing
-        .fallback_region
-        .clone()
-        .unwrap_or_else(|| "us-east-1".to_string());
+    let region = state.signing.region.as_str();
 
     require_attachable_deletes(plan)?;
 
@@ -274,10 +299,10 @@ async fn presign_planned_files(
             continue;
         };
 
-        let uri = planned_file_uri(&location, path, &region, &state.signing)?;
+        let uri = planned_file_uri(&location, path, region, &state.signing)?;
         let signed = state
             .request_signer
-            .presign_get(&uri, &region, ttl)
+            .presign_get(&uri, region, ttl)
             .await
             .map_err(|e| AppError::Internal(format!("could not pre-sign '{path}': {e}")))?;
         file["file-path"] = json!(signed);
@@ -291,7 +316,7 @@ async fn presign_planned_files(
 fn planned_files_mut(plan: &mut CompletedPlan) -> impl Iterator<Item = &mut Value> {
     plan.file_scan_tasks
         .iter_mut()
-        .filter_map(|task| task.get_mut("data-file"))
+        .map(|task| &mut task.data_file)
         .chain(plan.delete_files.iter_mut())
 }
 
@@ -537,7 +562,7 @@ async fn build_plan(
     // The residual carries the policy filter too, or a cooperating engine
     // applies only half of what the plan was built from — and the half it drops
     // is the one policy cares about.
-    let residual = residual_filter(request.filter.as_ref(), policy.as_ref());
+    let residual = residual_filter(request.filter.as_ref(), policy.as_ref()).map(Arc::new);
 
     // A table with no snapshot has no files. That is a complete plan, not an
     // error: `CREATE TABLE` then `SELECT` is an ordinary sequence.
@@ -554,10 +579,12 @@ async fn build_plan(
     // are written for that schema, from field ids, so a column renamed since the
     // snapshot still prunes by its own bounds and by no other's.
     let written = snapshot.schema(metadata).map_err(AppError::from)?;
+    let readable = ScanSchema::new(&written, metadata);
     let predicates = [
-        requested.map(|filter| filter.widened_predicate(&written)),
-        policy.map(|filter| filter.predicate(&written)),
+        requested.map(|filter| filter.widened_predicate(&readable)),
+        policy.map(|filter| filter.predicate(&readable)),
     ];
+    refuse_unscoped_equality_deletes(table, snapshot).await?;
 
     // `select` is not passed on: a content file is described whole, so a
     // projection could only make the scan refuse a column newer than the
@@ -590,6 +617,23 @@ async fn build_plan(
         return Err(AppError::BadRequest(format!(
             "This scan plans more than this catalog's limit of {MAX_TASKS} files for one \
              response. Narrow the filter, or plan against a smaller snapshot."
+        )));
+    }
+
+    let references: usize = tasks.iter().map(|task| task.deletes().len()).sum();
+    let residual_bytes = residual
+        .as_ref()
+        .map_or(0, |filter| filter.to_string().len());
+    // An index and its comma, up to 100 000 delete files.
+    let repeated = residual_bytes * tasks.len() + references * 6;
+    if repeated > MAX_REPEATED_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "This scan plans {} files, and every one of them repeats the filter and its \
+             delete files: {} MB, over this catalog's limit of {} MB for one response. \
+             Shorten the filter, narrow it to fewer files, or compact the table's deletes.",
+            tasks.len(),
+            repeated / (1024 * 1024),
+            MAX_REPEATED_BYTES / (1024 * 1024),
         )));
     }
 
@@ -645,26 +689,17 @@ async fn build_plan(
             }
         };
 
-        let mut entry = Map::new();
-        entry.insert("data-file".to_string(), data_file);
-
-        if !task.deletes().is_empty() {
-            let references: Vec<usize> = task
+        file_scan_tasks.push(PlannedTask {
+            data_file,
+            delete_file_references: task
                 .deletes()
                 .iter()
                 .map(|delete| delete_index[&ContentKey::of_delete(delete)])
-                .collect();
-            entry.insert("delete-file-references".to_string(), json!(references));
-        }
-
-        // The same residual on every task, rather than one narrowed per file.
-        // That is always correct — the client applies it — and never claims a
-        // pruning that did not happen.
-        if let Some(residual) = residual.as_ref() {
-            entry.insert("residual-filter".to_string(), residual.clone());
-        }
-
-        file_scan_tasks.push(Value::Object(entry));
+                .collect(),
+            // Not narrowed per file. That is always correct — the client applies
+            // it — and never claims a pruning that did not happen.
+            residual_filter: residual.clone(),
+        });
     }
 
     Ok(CompletedPlan {
@@ -673,6 +708,60 @@ async fn build_plan(
         delete_files,
         file_scan_tasks,
     })
+}
+
+/// Refuses a snapshot whose equality deletes the scan would not attach.
+///
+/// A delete written under a spec that partitions by nothing applies to every
+/// file. `iceberg` recognises such a spec by its having no fields, and a table
+/// whose partition fields were all dropped in format v1 has a spec of `void`
+/// ones instead — so its deletes would reach no older file and deleted rows
+/// would come back.
+///
+/// # Errors
+///
+/// [`AppError::NotSupported`] saying what to run.
+async fn refuse_unscoped_equality_deletes(
+    table: &Table,
+    snapshot: &iceberg::spec::SnapshotRef,
+) -> Result<()> {
+    let voided: HashSet<i32> = table
+        .metadata()
+        .partition_specs_iter()
+        .filter(|spec| spec.is_unpartitioned() && !spec.fields().is_empty())
+        .map(|spec| spec.spec_id())
+        .collect();
+    if voided.is_empty() {
+        return Ok(());
+    }
+
+    let list = table
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .map_err(AppError::from)?;
+    for manifest in list.entries().iter().filter(|manifest| {
+        manifest.content == ManifestContentType::Deletes
+            && voided.contains(&manifest.partition_spec_id)
+    }) {
+        let manifest = table
+            .manifest_reader()
+            .read(manifest)
+            .await
+            .map_err(AppError::from)?;
+        if manifest.entries().iter().any(|entry| {
+            entry.status() != ManifestStatus::Deleted
+                && entry.data_file().content_type() == DataContentType::EqualityDeletes
+        }) {
+            return Err(AppError::NotSupported(
+                "This table has equality deletes written after its partition fields were \
+                 dropped, and a plan made here would miss the older files they apply to. \
+                 Rewrite the table's data files so the deletes are applied, and plan again."
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Names a plan that is already finished.
@@ -810,44 +899,27 @@ fn mask_field_ids(columns: &ColumnHistory<'_>, mask: &crate::auth::Mask) -> Hash
     // is in the schema; there is no need to guess at it.
     let nested: Vec<i32> = columns
         .schemas()
-        .flat_map(|schema| ids.iter().flat_map(|id| descendant_ids(schema, *id)))
+        .flat_map(|schema| {
+            let parents = parent_ids(schema);
+            let within: Vec<i32> = parents
+                .keys()
+                .copied()
+                .filter(|id| has_ancestor_in(&parents, *id, &ids))
+                .collect();
+            within
+        })
         .collect();
     ids.extend(nested);
     ids
 }
 
-/// Every field id nested beneath `id`, by walking the schema's own structure.
+/// Whether any field enclosing `id` is in `ids`.
 ///
-/// A struct's fields, a list's element and both halves of a map. Empty for a
-/// primitive, and for an id this schema does not have.
-pub(crate) fn descendant_ids(schema: &Schema, id: i32) -> Vec<i32> {
-    fn walk(field: &iceberg::spec::NestedFieldRef, out: &mut Vec<i32>) {
-        match &*field.field_type {
-            Type::Struct(structure) => {
-                for nested in structure.fields() {
-                    out.push(nested.id);
-                    walk(nested, out);
-                }
-            }
-            Type::List(list) => {
-                out.push(list.element_field.id);
-                walk(&list.element_field, out);
-            }
-            Type::Map(map) => {
-                out.push(map.key_field.id);
-                walk(&map.key_field, out);
-                out.push(map.value_field.id);
-                walk(&map.value_field, out);
-            }
-            Type::Primitive(_) | Type::Variant(_) => {}
-        }
-    }
-
-    let mut out = Vec::new();
-    if let Some(field) = schema.field_by_id(id) {
-        walk(field, &mut out);
-    }
-    out
+/// Walks up the schema's nesting until it reaches a top-level field, which has
+/// no parent and therefore terminates the loop.
+pub(super) fn has_ancestor_in(parents: &HashMap<i32, i32>, id: i32, ids: &HashSet<i32>) -> bool {
+    std::iter::successors(parents.get(&id), |parent| parents.get(parent))
+        .any(|parent| ids.contains(parent))
 }
 
 /// Each field id mapped to the id of the field that encloses it.
@@ -1043,7 +1115,7 @@ struct Encoder<'a> {
     /// The schema bounds are typed by.
     schema: &'a Schema,
     /// Each partition spec's tuple type; see [`partition_types`].
-    partition_types: HashMap<i32, StructType>,
+    partition_types: HashMap<i32, Vec<Option<Type>>>,
     /// The fields the client asked statistics for.
     stats_fields: Option<HashSet<i32>>,
 }
@@ -1070,7 +1142,9 @@ impl Encoder<'_> {
             "partition".to_string(),
             Value::Array(partition_json(
                 file.partition(),
-                self.partition_types.get(&spec_id),
+                self.partition_types
+                    .get(&spec_id)
+                    .map_or(&[], Vec::as_slice),
             )?),
         );
         out.insert(
@@ -1191,79 +1265,49 @@ fn data_file_of(task: &FileScanTask) -> Result<(DataFile, i32)> {
 /// plan and keyed by spec id: a snapshot holds files written under specs the
 /// table has since evolved away from, and each carries the tuple of its own.
 ///
-/// A spec whose source column the current schema no longer has cannot be bound,
-/// and is simply absent here — [`partition_json`] then falls back to the untyped
-/// form rather than failing a plan over a column nobody asked about.
-fn partition_types(metadata: &TableMetadata) -> HashMap<i32, StructType> {
-    let schema = metadata.current_schema();
+/// A source column is looked up in every schema the table has had: files outlive
+/// a dropped column, and carry its values.
+fn partition_types(metadata: &TableMetadata) -> HashMap<i32, Vec<Option<Type>>> {
+    let columns = ColumnHistory::from(metadata);
     metadata
         .partition_specs_iter()
-        .filter_map(|spec| match spec.partition_type(schema) {
-            Ok(fields) => Some((spec.spec_id(), fields)),
-            Err(e) => {
-                tracing::debug!(
-                    spec_id = spec.spec_id(),
-                    error = %e,
-                    "a partition spec cannot be bound to the current schema; its files' \
-                     partition values are encoded from the literal alone"
-                );
-                None
-            }
+        .map(|spec| {
+            let types = spec
+                .fields()
+                .iter()
+                .map(|field| {
+                    let source = columns.field(field.source_id)?;
+                    field.transform.result_type(&source.field_type).ok()
+                })
+                .collect();
+            (spec.spec_id(), types)
         })
         .collect()
 }
 
 /// Encodes partition values as the spec's ordered list of primitive values.
 ///
-/// `fields` is the partition tuple's declared type — see [`partition_types`] for
+/// `types` is the partition tuple's declared type — see [`partition_types`] for
 /// why the literal is not enough on its own.
-fn partition_json(partition: &Struct, fields: Option<&StructType>) -> Result<Vec<Value>> {
-    let declared = fields.map(StructType::fields).unwrap_or_default();
-
+///
+/// # Errors
+///
+/// [`AppError::Internal`] for a value whose type the metadata does not say.
+fn partition_json(partition: &Struct, types: &[Option<Type>]) -> Result<Vec<Value>> {
     partition
         .iter()
         .enumerate()
-        .map(|(index, literal)| match (literal, declared.get(index)) {
+        .map(|(index, literal)| match (literal, types.get(index)) {
             (None, _) => Ok(Value::Null),
-            (Some(literal), Some(field)) => {
-                single_value_json(literal.clone(), &field.field_type).map_err(AppError::from)
+            (Some(literal), Some(Some(declared))) => {
+                single_value_json(literal.clone(), declared).map_err(AppError::from)
             }
-            (Some(literal), None) => literal_json(literal),
+            _ => Err(AppError::Internal(
+                "a file carries a partition value for a column no schema of this table has"
+                    .to_string(),
+            )),
         })
         .collect()
-}
-
-/// Encodes one literal whose declared type could not be resolved.
-///
-/// The fallback for the case [`partition_types`] describes. Correct for every
-/// type whose single-value form *is* its natural JSON — numbers, strings,
-/// booleans — and hex for the binary ones; the temporal and decimal types are
-/// the ones it cannot get right, which is why it is a fallback and not the path.
-fn literal_json(literal: &iceberg::spec::Literal) -> Result<Value> {
-    use iceberg::spec::{Literal, PrimitiveLiteral};
-
-    let Literal::Primitive(primitive) = literal else {
-        return Err(AppError::Internal(
-            "a partition value is not a primitive".to_string(),
-        ));
-    };
-
-    Ok(match primitive {
-        PrimitiveLiteral::Boolean(v) => json!(v),
-        PrimitiveLiteral::Int(v) => json!(v),
-        PrimitiveLiteral::Long(v) => json!(v),
-        PrimitiveLiteral::Float(v) => json!(v.0),
-        PrimitiveLiteral::Double(v) => json!(v.0),
-        PrimitiveLiteral::String(v) => json!(v),
-        PrimitiveLiteral::Binary(v) => json!(to_hex(v)),
-        PrimitiveLiteral::Int128(v) => json!(v.to_string()),
-        PrimitiveLiteral::UInt128(v) => json!(v.to_string()),
-        other => {
-            return Err(AppError::Internal(format!(
-                "unsupported partition value: {other:?}"
-            )));
-        }
-    })
 }
 
 /// Inserts a `CountMap`, restricted to the fields the client asked about.
@@ -1472,7 +1516,7 @@ mod tests {
         let types = partition_types(&metadata);
         let spec_id = metadata.default_partition_spec_id();
 
-        let encoded = partition_json(&tuple(), types.get(&spec_id)).expect("encodes");
+        let encoded = partition_json(&tuple(), &types[&spec_id]).expect("encodes");
 
         assert_eq!(encoded[0], json!("2024-01-01"), "a date is a date string");
         assert_eq!(
@@ -1487,14 +1531,36 @@ mod tests {
         );
     }
 
-    /// The fallback, for a spec that cannot be bound to the current schema. It
-    /// is wrong for exactly the types above, which is why it is a fallback and
-    /// not the path — but a plan for the columns nobody asked about is better
-    /// than no plan at all.
+    /// Files outlive a dropped column and still carry its values, which are typed
+    /// by the schema that had it.
     #[test]
-    fn an_unbindable_spec_falls_back_to_the_literal() {
-        let encoded = partition_json(&tuple(), None).expect("encodes");
-        assert_eq!(encoded[0], json!(19_723));
+    fn a_dropped_source_column_still_types_its_partition_values() {
+        let before = metadata();
+        let dropped = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::optional(9, "k", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .expect("schema");
+        let mut document = serde_json::to_value(&before).expect("document");
+        document["schemas"]
+            .as_array_mut()
+            .expect("schemas")
+            .push(serde_json::to_value(&dropped).expect("schema"));
+        document["current-schema-id"] = json!(1);
+        document["partition-specs"]
+            .as_array_mut()
+            .expect("specs")
+            .push(json!({ "spec-id": 7, "fields": [] }));
+        document["default-spec-id"] = json!(7);
+        let after: TableMetadata = serde_json::from_value(document).expect("metadata");
+
+        let types = partition_types(&after);
+        let encoded =
+            partition_json(&tuple(), &types[&before.default_partition_spec_id()]).expect("encodes");
+        assert_eq!(encoded[0], json!("2024-01-01"));
+        assert_eq!(encoded[2], json!("14.20"));
     }
 
     /// A null partition value stays null whichever path encodes it.
@@ -1504,8 +1570,8 @@ mod tests {
         let types = partition_types(&metadata);
         let tuple = Struct::from_iter([None, None, None]);
 
-        let encoded = partition_json(&tuple, types.get(&metadata.default_partition_spec_id()))
-            .expect("encodes");
+        let encoded =
+            partition_json(&tuple, &types[&metadata.default_partition_spec_id()]).expect("encodes");
         assert_eq!(encoded, vec![Value::Null, Value::Null, Value::Null]);
     }
 
@@ -1599,7 +1665,8 @@ mod tests {
             column_masks: Vec::new(),
         };
 
-        let predicate = bind(&schema, &obligations).map(|policy| policy.predicate(&schema));
+        let predicate =
+            bind(&schema, &obligations).map(|policy| policy.predicate(&(&schema).into()));
         assert_eq!(
             predicate,
             Some(Predicate::AlwaysFalse),
@@ -1622,7 +1689,7 @@ mod tests {
 
         let predicate = bind(&schema, &obligations)
             .expect("a filter")
-            .predicate(&schema);
+            .predicate(&(&schema).into());
         assert_ne!(
             predicate,
             Predicate::AlwaysFalse,
@@ -1881,11 +1948,7 @@ mod tests {
     fn signing_config() -> super::super::sign::SigningEndpointConfig {
         super::super::sign::SigningEndpointConfig {
             enabled: true,
-            url_style: Some(super::super::sign::UrlStyle::Auto),
-            endpoint_host: None,
-            endpoint_tls: true,
-            fallback_region: None,
-            presign_ttl: std::time::Duration::from_secs(900),
+            ..Default::default()
         }
     }
 
@@ -2030,10 +2093,11 @@ mod tests {
             status: "completed",
             plan_id: "p".to_string(),
             delete_files: vec![encode(delete)],
-            file_scan_tasks: vec![json!({
-                "data-file": Value::Object(data),
-                "delete-file-references": [0],
-            })],
+            file_scan_tasks: vec![PlannedTask {
+                data_file: Value::Object(data),
+                delete_file_references: vec![0],
+                residual_filter: None,
+            }],
         }
     }
 
@@ -2057,13 +2121,13 @@ mod tests {
 
         let task = &plan.file_scan_tasks[0];
         assert!(
-            task["data-file"]["file-path"]
+            task.data_file["file-path"]
                 .as_str()
                 .unwrap()
                 .starts_with("https://")
         );
-        for index in task["delete-file-references"].as_array().unwrap() {
-            let delete = &plan.delete_files[usize::try_from(index.as_u64().unwrap()).unwrap()];
+        for index in &task.delete_file_references {
+            let delete = &plan.delete_files[*index];
             assert!(
                 delete["file-path"]
                     .as_str()
@@ -2116,6 +2180,18 @@ mod tests {
         data: Vec<DataFile>,
         deletes: Vec<DataFile>,
     ) -> (tempfile::TempDir, Table) {
+        planned_table_with(schemas, json!([]), 0, data, deletes).await
+    }
+
+    /// The same, partitioned by `spec`, with the snapshot naming `snapshot_schema`
+    /// while its manifests were still written under the first schema.
+    async fn planned_table_with(
+        schemas: &[Vec<Value>],
+        spec: Value,
+        snapshot_schema: i32,
+        data: Vec<DataFile>,
+        deletes: Vec<DataFile>,
+    ) -> (tempfile::TempDir, Table) {
         use iceberg::spec::{ManifestListWriter, ManifestWriterBuilder};
 
         let schemas: Vec<Value> = schemas
@@ -2132,9 +2208,9 @@ mod tests {
             "last-column-id": 100,
             "current-schema-id": schemas.len() - 1,
             "schemas": schemas,
-            "partition-specs": [{ "spec-id": 0, "fields": [] }],
+            "partition-specs": [{ "spec-id": 0, "fields": spec }],
             "default-spec-id": 0,
-            "last-partition-id": 999,
+            "last-partition-id": 1010,
             "sort-orders": [{ "order-id": 0, "fields": [] }],
             "default-sort-order-id": 0,
             "next-row-id": 100,
@@ -2177,7 +2253,7 @@ mod tests {
             "sequence-number": 1,
             "timestamp-ms": 1_700_000_000_000_i64,
             "manifest-list": list_path,
-            "schema-id": 0,
+            "schema-id": snapshot_schema,
             "first-row-id": 0,
             "added-rows": 100,
             "summary": { "operation": "append" },
@@ -2254,7 +2330,7 @@ mod tests {
     async fn tasks(table: &Table, request: Value, obligations: Obligations) -> usize {
         build_plan(table, &filter_request(request), &obligations)
             .await
-            .expect("plans")
+            .unwrap_or_else(|e| panic!("{e:?}"))
             .file_scan_tasks
             .len()
     }
@@ -2288,11 +2364,11 @@ mod tests {
             assert_eq!(plan.delete_files.len(), 2, "{:?}", plan.delete_files);
             assert_eq!(plan.file_scan_tasks.len(), 2);
             for task in &plan.file_scan_tasks {
-                let references = task["delete-file-references"].as_array().expect("deletes");
-                assert_eq!(references.len(), 1, "{task}");
-                let delete = &plan.delete_files[references[0].as_u64().unwrap() as usize];
+                let references = &task.delete_file_references;
+                assert_eq!(references.len(), 1, "{task:?}");
+                let delete = &plan.delete_files[references[0]];
                 assert_eq!(
-                    delete["referenced-data-file"], task["data-file"]["file-path"],
+                    delete["referenced-data-file"], task.data_file["file-path"],
                     "each task keeps its own vector"
                 );
             }
@@ -2504,6 +2580,207 @@ mod tests {
             tasks(&reused, json!(true), filtering(eq("region", "EU"))).await,
             0
         );
+    }
+
+    fn typed(id: i32, name: &str, ty: Value, required: bool) -> Value {
+        json!({ "id": id, "name": name, "required": required, "type": ty })
+    }
+
+    /// A one-row file holding only `value`, in the partition `value` when there
+    /// is one.
+    fn file_of(path: &str, id: i32, value: Datum, partition: Option<Literal>) -> DataFile {
+        let partition: Vec<_> = partition.into_iter().map(Some).collect();
+        iceberg::spec::DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_string())
+            .file_format(iceberg::spec::DataFileFormat::Parquet)
+            .record_count(1)
+            .file_size_in_bytes(10)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter(partition))
+            .value_counts(HashMap::from([(id, 1)]))
+            .null_value_counts(HashMap::from([(id, 0)]))
+            .lower_bounds(HashMap::from([(id, value.clone())]))
+            .upper_bounds(HashMap::from([(id, value)]))
+            .build()
+            .expect("data file")
+    }
+
+    /// A file from before `int` became `long` holds its bounds as `int`, and a
+    /// `long` literal is neither below, above nor equal to one: `n > 5` lost the
+    /// file and its rows with it.
+    #[tokio::test]
+    async fn a_promoted_column_loses_no_rows() {
+        let table = async |spec: Value, partition: Option<Literal>| {
+            planned_table_with(
+                &[
+                    vec![typed(1, "n", json!("int"), false)],
+                    vec![typed(1, "n", json!("long"), false)],
+                ],
+                spec,
+                1,
+                vec![file_of(
+                    "memory://wh/db/t/a.parquet",
+                    1,
+                    Datum::int(7),
+                    partition,
+                )],
+                Vec::new(),
+            )
+            .await
+        };
+        let (_a, plain) = table(json!([]), None).await;
+        let (_b, partitioned) = table(
+            json!([{ "source-id": 1, "field-id": 1000, "name": "n", "transform": "identity" }]),
+            Some(Literal::int(7)),
+        )
+        .await;
+
+        for filter in [
+            json!({ "type": "gt", "term": "n", "value": 5 }),
+            json!({ "type": "eq", "term": "n", "value": 7 }),
+            json!({ "type": "in", "term": "n", "values": [6, 7] }),
+            json!({ "type": "not", "child": { "type": "lt", "term": "n", "value": 5 } }),
+        ] {
+            for table in [&plain, &partitioned] {
+                assert_eq!(
+                    tasks(table, filter.clone(), Obligations::default()).await,
+                    1,
+                    "{filter}"
+                );
+            }
+        }
+    }
+
+    /// `zip` is required, and null all the same where `address` is.
+    #[tokio::test]
+    async fn a_required_field_is_null_with_its_optional_struct() {
+        let zip = typed(2, "zip", json!("string"), true);
+        let address = json!({ "type": "struct", "fields": [zip] });
+        let (_dir, table) = planned_table(
+            &[vec![field(3, "k"), typed(1, "address", address, false)]],
+            vec![data_file("memory://wh/db/t/a.parquet", 3, "x")],
+            Vec::new(),
+        )
+        .await;
+        let is_null = json!({ "type": "is-null", "term": "address.zip" });
+        let not_null = json!({ "type": "not-null", "term": "address.zip" });
+        for filter in [is_null, json!({ "type": "not", "child": not_null })] {
+            assert_eq!(
+                tasks(&table, filter.clone(), Obligations::default()).await,
+                1,
+                "{filter}"
+            );
+        }
+    }
+
+    /// Three ways a `truncate` partition answered wrongly: a decimal lost its
+    /// scale and failed the plan, a binary value had no truncation at all, and a
+    /// prefix was measured in bytes against a width in characters.
+    #[tokio::test]
+    async fn a_truncated_partition_neither_fails_a_plan_nor_loses_rows() {
+        let decimal = PrimitiveType::Decimal {
+            precision: 9,
+            scale: 2,
+        };
+        for (ty, value, partition, filter) in [
+            (
+                json!("decimal(9, 2)"),
+                Datum::decimal_from_str("14.20")
+                    .and_then(|datum| datum.to(&Type::Primitive(decimal)))
+                    .expect("decimal"),
+                Literal::decimal(1420),
+                json!({ "type": "eq", "term": "c", "value": "14.20" }),
+            ),
+            (
+                json!("binary"),
+                Datum::binary([1, 2, 3, 4]),
+                Literal::binary(vec![1, 2, 3]),
+                json!({ "type": "eq", "term": "c", "value": "01020304" }),
+            ),
+            (
+                json!("string"),
+                Datum::string("éab"),
+                Literal::string("éab"),
+                json!({ "type": "starts-with", "term": "c", "value": "éa" }),
+            ),
+        ] {
+            let (_dir, table) = planned_table_with(
+                &[vec![typed(1, "c", ty.clone(), false)]],
+                json!([{ "source-id": 1, "field-id": 1000, "name": "c_trunc", "transform": "truncate[3]" }]),
+                0,
+                vec![file_of("memory://wh/db/t/a.parquet", 1, value, Some(partition))],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(
+                tasks(&table, filter, Obligations::default()).await,
+                1,
+                "{ty}"
+            );
+        }
+    }
+
+    /// Every task repeats the residual, so the length of a filter is multiplied
+    /// by the number of files.
+    #[tokio::test]
+    async fn a_filter_too_long_for_its_files_is_refused() {
+        let files = (0..200)
+            .map(|n| data_file(&format!("memory://wh/db/t/{n}.parquet"), 1, "EU"))
+            .collect();
+        let (_dir, table) = planned_table(&[vec![field(1, "region")]], files, Vec::new()).await;
+        let list = |length: usize| {
+            let mut values = vec!["x".repeat(1000); length];
+            values.push("EU".to_string());
+            json!({ "type": "in", "term": "region", "values": values })
+        };
+        let restricted = || filtering(eq("region", "EU"));
+
+        assert_eq!(tasks(&table, list(10), restricted()).await, 200);
+        let refused = build_plan(&table, &filter_request(list(400)), &restricted()).await;
+        assert!(matches!(refused, Err(AppError::BadRequest(_))));
+        assert_eq!(
+            tasks(&table, list(400), Obligations::default()).await,
+            200,
+            "without a policy there is no residual to repeat"
+        );
+    }
+
+    /// Dropping the partition field of a v1 table leaves a `void` one. Deletes
+    /// written then apply to the whole table, and the scan would not say so.
+    #[tokio::test]
+    async fn equality_deletes_under_a_voided_spec_are_not_lost_silently() {
+        let void =
+            json!([{ "source-id": 1, "field-id": 1000, "name": "k_void", "transform": "void" }]);
+        let delete = |content| {
+            iceberg::spec::DataFileBuilder::default()
+                .content(content)
+                .file_path("memory://wh/db/t/d.parquet".to_string())
+                .file_format(iceberg::spec::DataFileFormat::Parquet)
+                .record_count(1)
+                .file_size_in_bytes(10)
+                .partition_spec_id(0)
+                .partition(Struct::from_iter([None]))
+                .equality_ids(Some(vec![1]))
+                .build()
+                .expect("delete file")
+        };
+        for (content, planned) in [
+            (DataContentType::EqualityDeletes, false),
+            (DataContentType::PositionDeletes, true),
+        ] {
+            let (_dir, table) = planned_table_with(
+                &[vec![field(1, "k")]],
+                void.clone(),
+                0,
+                Vec::new(),
+                vec![delete(content)],
+            )
+            .await;
+            let request = filter_request(json!(true));
+            let plan = build_plan(&table, &request, &Obligations::default()).await;
+            assert_eq!(plan.is_ok(), planned, "{content:?}: {plan:?}");
+        }
     }
 
     fn published(table: &Table, filter: Value) -> Value {

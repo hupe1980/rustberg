@@ -13,29 +13,14 @@
 //! where the filter and the partition spec are both in hand. It names the table,
 //! the columns, and which kind of enforcement the deployment has.
 //!
-//! Columns are read **exactly**, by [`crate::predicate::referenced_columns`]: a
-//! row filter is an Iceberg JSON predicate, whose grammar says where a column can
-//! appear.
-//!
-//! Case is compared exactly, as Iceberg binds names by default and the planner
-//! here does. Folding it would report a filter on `region` as aligned with a
-//! partition source called `Region`, which the binder will not bind at all.
+//! Which columns a filter names is read from the same bound filter the plan prunes
+//! by, by field id, so the grade and the files cannot mean two columns.
 
 use std::collections::BTreeSet;
 
-use iceberg::spec::{TableMetadata, Transform};
+use iceberg::spec::{Schema, TableMetadata, Transform};
 
-/// Column names a filter references.
-///
-/// Delegates to [`crate::predicate::referenced_columns`]: one grammar, read one
-/// way, so the columns this warns about are exactly the columns the planner
-/// prunes on.
-pub fn referenced_columns(
-    filter: &serde_json::Value,
-    metadata: &TableMetadata,
-) -> BTreeSet<String> {
-    crate::predicate::referenced_columns(filter, metadata.current_schema())
-}
+use crate::predicate::{ColumnHistory, Filter, ScanSchema};
 
 /// How strongly a caller's restrictions hold on one table.
 ///
@@ -118,8 +103,8 @@ impl Enforcement {
                 .join(", ");
             steps.push(format!(
                 "ALTER TABLE {table} {fields} — then rewrite the files written before it. The \
-                 grade turns architectural when no live file was written under a spec that \
-                 does not partition on {}.",
+                 grade turns architectural when every live file was written under a spec that \
+                 partitions on {}, with the type it has today.",
                 columns.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
@@ -155,11 +140,12 @@ fn structured_string(text: &str) -> String {
     }
 }
 
-/// Grades a caller's obligations on one table.
+/// Grades a caller's obligations on one table, over files read with `written`,
+/// the schema of the served snapshot.
 ///
-/// `live_specs` is the set of partition spec ids the served snapshot's live
-/// manifests were written under — `None` for a table with no snapshot, which
-/// has no files and is graded by its default spec.
+/// `live_specs` is the set of partition spec ids that snapshot's live manifests
+/// were written under — `None` for a table with no snapshot, which has no files
+/// and is graded by its default spec.
 ///
 /// # Why the served snapshot, and not every spec the table has had
 ///
@@ -171,9 +157,13 @@ fn structured_string(text: &str) -> String {
 /// underclaims forever — that list never forgets a spec, so an operator who
 /// repartitioned and rewrote every file would still be told `cooperative`, and
 /// the remedy would be a lie.
+///
+/// A filter that cannot be bound to this table grants no row, so it hands out no
+/// file and weakens nothing.
 #[must_use]
 pub fn enforcement(
     metadata: &TableMetadata,
+    written: &Schema,
     obligations: &crate::auth::Obligations,
     live_specs: Option<&BTreeSet<i32>>,
 ) -> Enforcement {
@@ -181,45 +171,34 @@ pub fn enforcement(
         return Enforcement::None;
     }
 
-    let aligned = aligned_columns(metadata, live_specs);
-    let mut opaque = false;
-    let mut columns = BTreeSet::new();
-    for filter in &obligations.row_filters {
-        let referenced = referenced_columns(filter, metadata);
-        // A filter that names no column is either a constant — which selects
-        // all files or none, and is enforced by selection — or a term this
-        // catalog cannot read. The second is never graded architectural: what
-        // cannot be read cannot be shown to separate files.
-        if referenced.is_empty() && !is_constant(filter) {
-            opaque = true;
-        }
-        columns.extend(referenced.into_iter().filter(|c| !aligned.contains(c)));
-    }
+    let history = ColumnHistory::from(metadata);
+    let scan = ScanSchema::new(written, metadata);
+    let aligned = aligned_columns(metadata, written, live_specs);
+
+    let columns: BTreeSet<String> = obligations
+        .row_filters
+        .iter()
+        .filter_map(|json| Filter::policy(json, &history).ok())
+        .flat_map(|filter| {
+            let unpruned = filter.unpruned_ids(&scan);
+            filter
+                .field_ids()
+                .into_iter()
+                .filter(|id| !aligned.contains(id) || unpruned.contains(id))
+                .collect::<Vec<_>>()
+        })
+        .map(|id| history.name(id))
+        .collect();
     let masked = !obligations.column_masks.is_empty();
 
-    if columns.is_empty() && !masked && !opaque {
+    if columns.is_empty() && !masked {
         Enforcement::Architectural
     } else {
         Enforcement::Cooperative { columns, masked }
     }
 }
 
-/// `true`, `false`, or their object forms.
-fn is_constant(filter: &serde_json::Value) -> bool {
-    match filter {
-        serde_json::Value::Bool(_) => true,
-        serde_json::Value::Object(map) => {
-            map.len() == 1
-                && matches!(
-                    map.get("type").and_then(serde_json::Value::as_str),
-                    Some("true" | "false")
-                )
-        }
-        _ => false,
-    }
-}
-
-/// Columns every live spec partitions by identity.
+/// Columns every live spec partitions by identity, by field id.
 ///
 /// **Identity transforms only.** Every other transform is lossy — `days(ts)`
 /// puts a whole day in one file, `bucket(16, id)` a sixteenth of all ids — so a
@@ -232,142 +211,38 @@ fn is_constant(filter: &serde_json::Value) -> bool {
 /// the metadata does not know: it aligns nothing.
 fn aligned_columns(
     metadata: &TableMetadata,
+    written: &Schema,
     live_specs: Option<&BTreeSet<i32>>,
-) -> BTreeSet<String> {
-    let default = [metadata.default_partition_spec_id()];
-    let ids: Vec<i32> = match live_specs {
-        Some(ids) => ids.iter().copied().collect(),
-        None => default.to_vec(),
-    };
-
-    let mut per_spec = ids.iter().map(|id| identity_columns(metadata, *id));
-    let Some(first) = per_spec.next() else {
-        return identity_columns(metadata, metadata.default_partition_spec_id());
-    };
-    per_spec.fold(first, |acc, next| {
-        acc.intersection(&next).cloned().collect()
-    })
+) -> BTreeSet<i32> {
+    let default = BTreeSet::from([metadata.default_partition_spec_id()]);
+    live_specs
+        .filter(|ids| !ids.is_empty())
+        .unwrap_or(&default)
+        .iter()
+        .map(|id| identity_columns(metadata, written, *id))
+        .reduce(|all, next| all.intersection(&next).copied().collect())
+        .unwrap_or_default()
 }
 
-/// Source columns one spec partitions by identity, by full name.
+/// Source columns one spec partitions by identity.
 ///
-/// **Source names, and full ones.** A spec may name an identity field `reg`
-/// while the filter says `region`, so the source column is what is compared —
-/// via `Schema::name_by_field_id`, which gives the dotted path. `NestedField::
-/// name` is the leaf only, and would match a partition on `user.region` against
-/// an unrelated top-level `region` while missing the filter that named it.
-fn identity_columns(metadata: &TableMetadata, spec_id: i32) -> BTreeSet<String> {
-    let schema = metadata.current_schema();
-    let Some(spec) = metadata.partition_spec_by_id(spec_id) else {
-        return BTreeSet::new();
-    };
-    spec.fields()
+/// None at all when `written` has lost the source of *any* field of the spec: a
+/// scan then prunes by none of that spec's partition values, so its files are
+/// handed out whatever the other fields say.
+fn identity_columns(metadata: &TableMetadata, written: &Schema, spec_id: i32) -> BTreeSet<i32> {
+    metadata
+        .partition_spec_by_id(spec_id)
+        .map(|spec| spec.fields())
+        .filter(|fields| {
+            fields
+                .iter()
+                .all(|field| written.field_by_id(field.source_id).is_some())
+        })
+        .unwrap_or_default()
         .iter()
         .filter(|field| field.transform == Transform::Identity)
-        .filter_map(|field| schema.name_by_field_id(field.source_id))
-        .map(str::to_string)
+        .map(|field| field.source_id)
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-    use serde_json::json;
-    use std::sync::Arc;
-
-    /// The columns these tests reference, so an `IdReference` has something to
-    /// resolve against.
-    fn schema() -> Arc<Schema> {
-        Arc::new(
-            Schema::builder()
-                .with_fields(vec![
-                    NestedField::optional(1, "region", Type::Primitive(PrimitiveType::String))
-                        .into(),
-                    NestedField::optional(2, "a", Type::Primitive(PrimitiveType::String)).into(),
-                    NestedField::optional(3, "b", Type::Primitive(PrimitiveType::Long)).into(),
-                    NestedField::optional(4, "c", Type::Primitive(PrimitiveType::Long)).into(),
-                    NestedField::optional(5, "ts", Type::Primitive(PrimitiveType::Long)).into(),
-                ])
-                .build()
-                .expect("schema builds"),
-        )
-    }
-
-    fn cols(filter: serde_json::Value) -> Vec<String> {
-        crate::predicate::referenced_columns(&filter, &schema())
-            .into_iter()
-            .collect()
-    }
-
-    #[test]
-    fn a_comparison_names_its_column() {
-        assert_eq!(
-            cols(json!({ "type": "eq", "term": "region", "value": "EU" })),
-            vec!["region".to_string()]
-        );
-    }
-
-    /// The literal is not a column, however much it looks like one.
-    #[test]
-    fn a_literal_is_not_a_column() {
-        assert_eq!(
-            cols(json!({ "type": "eq", "term": "region", "value": "team" })),
-            vec!["region".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_nested_expression_names_every_column_in_it() {
-        assert_eq!(
-            cols(json!({
-                "type": "and",
-                "left":  { "type": "not-null", "child": { "type": "reference", "name": "a" } },
-                "right": { "type": "or",
-                           "left":  { "type": "in", "term": "b", "values": [1, 2] },
-                           "right": { "type": "not",
-                                      "child": { "type": "gt", "term": "c", "value": 3 } } }
-            })),
-            vec!["a".to_string(), "b".to_string(), "c".to_string()]
-        );
-    }
-
-    /// A reference by **field id** names its column. `IdReference` is the form
-    /// the spec prefers and the one `read-restrictions` mandates, so reading it
-    /// as nothing would silently suppress the alignment warning for every filter
-    /// written the modern way.
-    #[test]
-    fn a_reference_by_field_id_names_its_column() {
-        assert_eq!(
-            cols(json!({
-                "type": "eq",
-                "left": { "type": "reference", "id": 1 },
-                "right": { "type": "literal", "value": "EU" }
-            })),
-            vec!["region".to_string()]
-        );
-    }
-
-    /// A term this catalog cannot bind contributes no column. That suppresses
-    /// the alignment warning rather than provoking it — safe only because such a
-    /// *policy* filter is refused outright at plan time, so there is no
-    /// enforcement claim left to be wrong about.
-    #[test]
-    fn an_unbindable_term_names_nothing() {
-        assert!(
-            cols(json!({
-                "type": "eq",
-                "term": { "type": "transform", "transform": "day", "term": "ts" },
-                "value": 1
-            }))
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_constant_names_nothing() {
-        assert!(cols(json!(true)).is_empty());
-        assert!(cols(json!({ "type": "true" })).is_empty());
-    }
 }
 
 // ============================================================================
@@ -510,7 +385,11 @@ mod alignment_tests {
                 "{transform:?} does not separate rows by column value"
             );
 
-            let filter = json!({ "type": "eq", "term": column, "value": "EU" });
+            let value = match column {
+                "ts" => "2026-01-01T00:00:00",
+                _ => "EU",
+            };
+            let filter = json!({ "type": "eq", "term": column, "value": value });
             assert_eq!(
                 unaligned_columns_for_test(&filter, &metadata)
                     .into_iter()
@@ -620,22 +499,24 @@ mod alignment_tests {
         );
     }
 
-    /// Case is compared exactly, on both sides.
-    ///
-    /// Folding either side would make a filter on `region` look aligned with a
-    /// partition source spelled `Region` — the dangerous direction: the planner
-    /// binds case-sensitively and would not bind that filter at all, while this
-    /// reported architectural enforcement.
+    /// A policy's names are read the way the plan reads them, which is without
+    /// regard to case where that leaves one column.
     #[test]
-    fn a_differently_cased_column_is_not_aligned() {
-        let filter = serde_json::json!({ "type": "eq", "term": "Region", "value": "EU" });
-        assert_eq!(
-            unaligned_columns_for_test(&filter, &metadata(Some("region")))
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec!["Region".to_string()],
-            "a name the binder will not bind cannot be an enforcement boundary"
-        );
+    fn a_column_is_graded_as_the_one_the_plan_reads() {
+        for spelled in ["region", "Region"] {
+            let filter = json!({ "type": "eq", "term": spelled, "value": "EU" });
+            assert_eq!(
+                grade(&metadata(Some("region")), &only_filter(&filter), None),
+                Enforcement::Architectural,
+                "{spelled}"
+            );
+        }
+        let by_id = json!({
+            "type": "eq",
+            "left": { "type": "reference", "id": 2 },
+            "right": { "type": "literal", "value": "a@b.c" }
+        });
+        assert!(unaligned_columns_for_test(&by_id, &metadata(Some("region"))).contains("email"));
     }
 
     /// A mixed filter is only as strong as its weakest column.
@@ -672,7 +553,19 @@ mod alignment_tests {
     }
 
     fn default_identity_columns(metadata: &TableMetadata) -> BTreeSet<String> {
-        identity_columns(metadata, metadata.default_partition_spec_id())
+        let schema = metadata.current_schema();
+        identity_columns(metadata, schema, metadata.default_partition_spec_id())
+            .into_iter()
+            .map(|id| schema.name_by_field_id(id).expect("a column").to_string())
+            .collect()
+    }
+
+    fn grade(
+        metadata: &TableMetadata,
+        obligations: &crate::auth::Obligations,
+        live: Option<&BTreeSet<i32>>,
+    ) -> Enforcement {
+        enforcement(metadata, metadata.current_schema(), obligations, live)
     }
 
     fn only_filter(filter: &serde_json::Value) -> crate::auth::Obligations {
@@ -688,7 +581,7 @@ mod alignment_tests {
         filter: &serde_json::Value,
         metadata: &TableMetadata,
     ) -> BTreeSet<String> {
-        match enforcement(metadata, &only_filter(filter), None) {
+        match grade(metadata, &only_filter(filter), None) {
             Enforcement::Cooperative { columns, .. } => columns,
             _ => BTreeSet::new(),
         }
@@ -720,7 +613,7 @@ mod alignment_tests {
         let filter = json!({ "type": "eq", "term": "region", "value": "EU" });
 
         assert_eq!(
-            enforcement(&metadata, &only_filter(&filter), Some(&live)),
+            grade(&metadata, &only_filter(&filter), Some(&live)),
             Enforcement::Cooperative {
                 columns: ["region".to_string()].into(),
                 masked: false
@@ -738,7 +631,7 @@ mod alignment_tests {
         let filter = json!({ "type": "eq", "term": "region", "value": "EU" });
 
         assert_eq!(
-            enforcement(&metadata, &only_filter(&filter), Some(&live)),
+            grade(&metadata, &only_filter(&filter), Some(&live)),
             Enforcement::Architectural,
         );
     }
@@ -751,7 +644,7 @@ mod alignment_tests {
         let filter = json!({ "type": "eq", "term": "region", "value": "EU" });
 
         assert!(matches!(
-            enforcement(&metadata, &only_filter(&filter), Some(&live)),
+            grade(&metadata, &only_filter(&filter), Some(&live)),
             Enforcement::Cooperative { .. }
         ));
     }
@@ -766,7 +659,7 @@ mod alignment_tests {
         };
 
         assert_eq!(
-            enforcement(&metadata, &obligations, None),
+            grade(&metadata, &obligations, None),
             Enforcement::Cooperative {
                 columns: BTreeSet::new(),
                 masked: true
@@ -774,31 +667,100 @@ mod alignment_tests {
         );
     }
 
-    /// A term this catalog cannot read names no column, and is not thereby
-    /// aligned.
+    /// What selects all files or none is enforced by selecting. That includes a
+    /// filter this table cannot carry, which grants no row.
     #[test]
-    fn an_unreadable_filter_is_never_architectural() {
+    fn a_filter_that_selects_no_file_is_architectural() {
         let metadata = metadata(Some("region"));
-        let filter = json!({
-            "type": "eq",
-            "term": { "type": "transform", "transform": "day", "term": "ts" },
-            "value": 1
-        });
+        for filter in [
+            json!(false),
+            json!({ "type": "eq", "term": "no_such_column", "value": 1 }),
+        ] {
+            assert_eq!(
+                grade(&metadata, &only_filter(&filter), None),
+                Enforcement::Architectural,
+                "{filter}"
+            );
+        }
+    }
+
+    /// Specs and schemas as a document, for the tables a builder will not make.
+    fn evolved(specs: serde_json::Value, schemas: serde_json::Value) -> TableMetadata {
+        serde_json::from_value(json!({
+            "format-version": 2,
+            "table-uuid": uuid::Uuid::new_v4(),
+            "location": "memory://wh/db/t",
+            "last-sequence-number": 1,
+            "last-updated-ms": 1_700_000_000_000_i64,
+            "last-column-id": 10,
+            "current-schema-id": schemas.as_array().map_or(0, |all| all.len() - 1),
+            "schemas": schemas,
+            "partition-specs": specs,
+            "default-spec-id": specs.as_array().map_or(0, |all| all.len() - 1),
+            "last-partition-id": 1001,
+            "sort-orders": [{ "order-id": 0, "fields": [] }],
+            "default-sort-order-id": 0,
+        }))
+        .expect("metadata")
+    }
+
+    /// A scan prunes by none of a spec's partition values once one of its source
+    /// columns is gone, so files of the forbidden region are handed out too.
+    #[test]
+    fn a_spec_that_lost_a_source_column_aligns_nothing() {
+        let field = |id: i32, name: &str| json!({ "id": id, "name": name, "required": false, "type": "string" });
+        let metadata = evolved(
+            json!([{ "spec-id": 0, "fields": [
+                { "source-id": 1, "field-id": 1000, "name": "region", "transform": "identity" },
+                { "source-id": 2, "field-id": 1001, "name": "x", "transform": "identity" }
+            ]}, { "spec-id": 1, "fields": [
+                { "source-id": 1, "field-id": 1000, "name": "region", "transform": "identity" }
+            ]}]),
+            json!([
+                { "type": "struct", "schema-id": 0, "fields": [field(1, "region"), field(2, "x")] },
+                { "type": "struct", "schema-id": 1, "fields": [field(1, "region")] }
+            ]),
+        );
+        let live = BTreeSet::from([0, 1]);
+        let filter = only_filter(&json!({ "type": "not-eq", "term": "region", "value": "US" }));
         assert!(matches!(
-            enforcement(&metadata, &only_filter(&filter), None),
+            enforcement(&metadata, metadata.current_schema(), &filter, Some(&live)),
             Enforcement::Cooperative { .. }
         ));
+        let before = metadata.schema_by_id(0).expect("schema");
         assert_eq!(
-            enforcement(&metadata, &only_filter(&json!(false)), None),
+            enforcement(&metadata, before, &filter, Some(&live)),
             Enforcement::Architectural,
-            "a constant selects all files or none"
+            "a snapshot from before the drop still prunes by it"
+        );
+    }
+
+    /// Files from before a promotion hold the partition value in the old type,
+    /// which never equals one in the new: `tenant != 7` selected tenant 7's.
+    #[test]
+    fn a_promoted_partition_column_aligns_nothing() {
+        let schema = |id: i32, ty: &str| {
+            json!({ "type": "struct", "schema-id": id, "fields": [
+                { "id": 1, "name": "tenant", "required": false, "type": ty }
+            ]})
+        };
+        let metadata = evolved(
+            json!([{ "spec-id": 0, "fields": [
+                { "source-id": 1, "field-id": 1000, "name": "tenant", "transform": "identity" }
+            ]}]),
+            json!([schema(0, "int"), schema(1, "long")]),
+        );
+        let filter = json!({ "type": "not-eq", "term": "tenant", "value": 7 });
+        assert_eq!(
+            unaligned_columns_for_test(&filter, &metadata),
+            BTreeSet::from(["tenant".to_string()])
         );
     }
 
     #[test]
     fn no_obligations_is_none() {
         assert_eq!(
-            enforcement(&metadata(None), &crate::auth::Obligations::default(), None),
+            grade(&metadata(None), &crate::auth::Obligations::default(), None),
             Enforcement::None
         );
     }

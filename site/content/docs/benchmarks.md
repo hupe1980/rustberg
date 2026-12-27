@@ -42,9 +42,11 @@ rustc 1.101.0. Read them as an order of magnitude.
 | **`loadTable`** (full HTTP stack) | 208 µs | **228 µs** | 93 µs | 195 µs | < 5 ms |
 | `loadTable` answered `304` | 145 µs | 174 µs | 74 µs | 131 µs | — |
 | Policy compile + validate (startup) | 932 µs | 973 µs | 567 µs | 799 µs | — |
-| Cold start (build → first answer) | 5 ms | **196 ms** | 39 ms | 89 ms | < 100 ms |
+| Cold start (build → first answer) | 5 ms | **196 ms** | 62 ms | 129 ms | < 100 ms |
 
-Cold start is sampled 20 times, so its p99 is the slowest single start. The
+Cold start is sampled 20 times, so its p99 is the slowest single start. It creates
+a catalog and flushes it to disk, which macOS takes longer over; its Mac figures
+are the median of three runs on 2026-12-27. The
 targets are design goals; every pull request is held to looser ceilings
 ([Gated in CI](#gated-in-ci)).
 
@@ -58,7 +60,7 @@ skips a network round trip
 | | Value |
 |---|---|
 | Idle RSS | **20 MB** on Linux, gated at < 50 MB in CI; 14–17 MB on macOS (`ps` against a `--dev` server) |
-| Binary (`--all-features`, stripped) | ~25 MB |
+| Binary (`--all-features`, stripped) | ~32 MB |
 
 Reproduce with:
 
@@ -114,8 +116,9 @@ No benchmark asserts these:
 
 A catalog request spends its time in:
 
-1. **Object storage.** `loadTable` reads a metadata JSON file; a commit writes
-   one. On S3 that round trip is single-digit to tens of milliseconds, one to two
+1. **Object storage.** The first `loadTable` of a table version reads its metadata
+   file, which is then kept in memory (64 MiB at most, for all tables); a commit
+   writes one. On S3 that round trip is single-digit to tens of milliseconds, one to two
    orders of magnitude above Rustberg's work. Deploy in the bucket's region.
 2. **The catalog registry.** redb: a local B-tree read, microseconds. Postgres: a
    network round trip.

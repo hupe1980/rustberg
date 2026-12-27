@@ -547,6 +547,27 @@ impl LocationBound {
         ))
     }
 
+    /// The same, for a table that a commit creates.
+    ///
+    /// Also accepts the location this catalog itself chooses while the ordinary
+    /// one is in use: that path, a dash and a UUID. The commit sends back what
+    /// `stage-create` answered, and nothing remembers the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`iceberg::ErrorKind::DataInvalid`] when `location` falls outside.
+    pub fn ensure_created(&self, location: &str) -> iceberg::Result<()> {
+        let chosen_here = location
+            .trim_end_matches('/')
+            .strip_prefix(&self.root)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|id| id.len() == 36 && uuid::Uuid::try_parse(id).is_ok());
+        if chosen_here {
+            return Ok(());
+        }
+        self.ensure_iceberg(location)
+    }
+
     /// Confines every location a **table commit** carries, given where the
     /// table's files are *now*.
     ///

@@ -43,9 +43,6 @@ pub trait Authenticator: Send + Sync {
     /// if authentication fails. Returns `Err(AuthError::Unauthenticated)` if
     /// no credentials are present.
     async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal>;
-
-    /// Returns the authentication method this authenticator handles.
-    fn auth_method(&self) -> AuthMethod;
 }
 
 // ============================================================================
@@ -63,10 +60,6 @@ impl Authenticator for AllowAllAuthenticator {
     async fn authenticate(&self, _headers: &HeaderMap) -> Result<Principal> {
         Ok(Principal::anonymous())
     }
-
-    fn auth_method(&self) -> AuthMethod {
-        AuthMethod::None
-    }
 }
 
 // ============================================================================
@@ -82,10 +75,6 @@ pub struct DenyAllAuthenticator;
 impl Authenticator for DenyAllAuthenticator {
     async fn authenticate(&self, _headers: &HeaderMap) -> Result<Principal> {
         Err(AuthError::Unauthenticated)
-    }
-
-    fn auth_method(&self) -> AuthMethod {
-        AuthMethod::None
     }
 }
 
@@ -251,21 +240,12 @@ impl Authenticator for ApiKeyAuthenticator {
                 .ok_or(AuthError::ApiKeyNotFound)?
         };
 
-        // Check if the key is enabled
-        if !api_key.enabled {
-            return Err(AuthError::ApiKeyDisabled);
-        }
-
         // Check expiration
         if api_key.is_expired() {
             return Err(AuthError::TokenExpired);
         }
 
         Ok(Self::key_to_principal(&api_key))
-    }
-
-    fn auth_method(&self) -> AuthMethod {
-        AuthMethod::ApiKey
     }
 }
 
@@ -317,14 +297,6 @@ impl Authenticator for ChainAuthenticator {
 
         Err(last_error)
     }
-
-    fn auth_method(&self) -> AuthMethod {
-        // Return the method of the first authenticator
-        self.authenticators
-            .first()
-            .map(|a| a.auth_method())
-            .unwrap_or(AuthMethod::None)
-    }
 }
 
 #[cfg(test)]
@@ -340,7 +312,6 @@ mod tests {
                 .build_with_key("rb_same_secret")
         };
         let (first, second) = (build(), build());
-        assert_ne!(first.id, second.id, "the bookkeeping id is per build");
 
         let (a, b) = (
             ApiKeyAuthenticator::key_to_principal(&first),
@@ -564,10 +535,6 @@ mod tests {
     impl Authenticator for Failing {
         async fn authenticate(&self, _: &HeaderMap) -> Result<Principal> {
             Err((self.0)())
-        }
-
-        fn auth_method(&self) -> AuthMethod {
-            AuthMethod::Bearer
         }
     }
 

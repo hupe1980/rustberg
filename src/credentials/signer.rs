@@ -52,15 +52,15 @@ pub enum SigningError {
 pub struct SignRequest<'a> {
     /// HTTP method, uppercase.
     pub method: &'a str,
-    /// The full request URI, **exactly as the client sent it**.
+    /// The full request URI, in the spelling the caller checked.
     ///
-    /// Not a re-serialised parse of it: a signature covers the bytes on the
-    /// wire, and a URL library that normalises a path or reorders a query
-    /// produces a signature for a request the client will not make.
+    /// Signed and handed back byte for byte. A signer that normalised it again
+    /// would sign another request than the one that was authorized.
     pub uri: &'a str,
     /// Region the client will send the request to.
     pub region: &'a str,
-    /// Headers the client will send.
+    /// Headers the client will send. Those the storage service acts on are
+    /// signed; `Host` is always the one in `uri`.
     pub headers: &'a HeaderMultiMap,
     /// Request body, when the client supplied one.
     ///
@@ -184,30 +184,26 @@ mod sigv4 {
     use aws_sigv4::sign::v4;
     use std::time::{Duration, SystemTime};
 
-    /// Headers excluded from the signature.
+    /// Whether a header the client will send goes into the signature.
     ///
-    /// Each is either rewritten in flight or added by the SDK after signing, so
-    /// including it produces a signature for headers that will not arrive:
+    /// SigV4 requires `host`, `content-type`, `content-md5` and every `x-amz-*`
+    /// header, and S3 refuses a request with an `x-amz-*` header its signature
+    /// does not cover. Everything else — `range`, `user-agent`,
+    /// `amz-sdk-invocation-id` — may be rewritten on a retry or by a proxy, and
+    /// signing it only makes requests fail that would have been fine.
     ///
-    /// - `range` is set per retry by the client after it has the signature.
-    /// - `x-amz-date` is *replaced* by the one this signature is computed with.
-    /// - `amz-sdk-invocation-id` and `amz-sdk-retry` change on every retry, and
-    ///   the AWS SDKs deliberately leave them out of the canonical request for
-    ///   exactly that reason.
-    ///
-    /// Getting this list wrong fails one way only — `SignatureDoesNotMatch` from
-    /// S3, which names no field — so it is pinned by test rather than by hope.
-    const UNSIGNED_HEADERS: &[&str] = &[
-        "range",
-        "x-amz-date",
-        "amz-sdk-invocation-id",
-        "amz-sdk-retry",
-        // Added by this signer itself; signing over the client's own value would
-        // sign a header the response then overwrites.
-        "authorization",
-        "x-amz-content-sha256",
-        "x-amz-security-token",
-    ];
+    /// Left out although S3 acts on them, because this signer supplies them:
+    /// `host`, which comes from the URI that was authorized and never from a
+    /// header beside it, since it decides which bucket S3 reads; and the three
+    /// `x-amz-*` headers it adds with values of its own.
+    fn is_signed(name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "content-type" | "content-md5" => true,
+            "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token" => false,
+            other => other.starts_with("x-amz-"),
+        }
+    }
 
     /// AWS SigV4 signer for S3 and S3-compatible storage.
     pub struct AwsSigV4Signer {
@@ -326,7 +322,7 @@ mod sigv4 {
             let headers: Vec<(String, String)> = request
                 .headers
                 .iter()
-                .filter(|(name, _)| !UNSIGNED_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+                .filter(|(name, _)| is_signed(name))
                 .flat_map(|(name, values)| {
                     values
                         .iter()
@@ -487,6 +483,60 @@ mod presign_tests {
         // The object it names must survive untouched, or the URL fetches
         // something other than the file the plan selected.
         assert_eq!(parsed.path(), "/db/t/data/f.parquet", "{url}");
+    }
+
+    /// The host decides which bucket S3 reads, and the caller of this primitive
+    /// checked the one in the URI. A `Host` the client names beside it would be
+    /// signed in its place.
+    #[tokio::test]
+    async fn the_signed_host_is_the_one_in_the_uri() {
+        let headers = HeaderMultiMap::from([
+            (
+                "Host".to_string(),
+                vec!["other-bucket.s3.amazonaws.com".to_string()],
+            ),
+            ("User-Agent".to_string(), vec!["engine/1.0".to_string()]),
+            ("Accept-Encoding".to_string(), vec!["identity".to_string()]),
+            (
+                "x-amz-storage-class".to_string(),
+                vec!["STANDARD_IA".to_string()],
+            ),
+        ]);
+        let sign = async |headers: &HeaderMultiMap| {
+            signer()
+                .sign(SignRequest {
+                    method: "PUT",
+                    uri: "https://wh.s3.eu-west-1.amazonaws.com/db/t/data/f.parquet",
+                    region: "eu-west-1",
+                    headers,
+                    body: None,
+                })
+                .await
+                .expect("signs")
+                .headers["authorization"][0]
+                .clone()
+        };
+
+        let authorization = sign(&headers).await;
+        assert!(
+            authorization.contains(
+                "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-storage-class,"
+            ),
+            "only what the storage service acts on is signed: {authorization}"
+        );
+
+        let mut without_host = headers.clone();
+        without_host.remove("Host");
+        // Signatures carry the second they were made in; a pair that straddles
+        // one differs for that reason alone.
+        let same = {
+            let mut same = false;
+            for _ in 0..3 {
+                same |= sign(&headers).await == sign(&without_host).await;
+            }
+            same
+        };
+        assert!(same, "a host the client names must not reach the signature");
     }
 
     /// A different TTL is a different signature, not the same one with a longer

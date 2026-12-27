@@ -134,12 +134,6 @@ impl Principal {
         &self.roles
     }
 
-    /// Checks if the principal has a specific role.
-    #[inline]
-    pub fn has_role(&self, role: &str) -> bool {
-        self.roles.contains(role)
-    }
-
     /// Purposes this credential attests.
     #[inline]
     pub fn purposes(&self) -> &std::collections::BTreeSet<String> {
@@ -322,9 +316,9 @@ mod tests {
         .with_role("reader")
         .build();
 
-        assert!(principal.has_role("admin"));
-        assert!(principal.has_role("reader"));
-        assert!(!principal.has_role("writer"));
+        assert!(principal.roles().contains("admin"));
+        assert!(principal.roles().contains("reader"));
+        assert!(!principal.roles().contains("writer"));
     }
 
     #[test]

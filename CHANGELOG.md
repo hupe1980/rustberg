@@ -6,6 +6,125 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the major version is `0`, a minor bump may carry breaking changes.
 
+## [0.9.0] - 2026-12-27
+
+Security and correctness across the server, and three fixes for programs that
+embed it. Configuration files, Helm values and policy sets may need the changes
+marked *Breaking*.
+
+### Security
+
+- **Remote signing** could be led to another bucket: by a `Host` header sent
+  beside the URI, or by a host S3 does not know, which it reads as a bucket name.
+  The signature now covers the host of the URI that was checked, and only S3's own
+  endpoints or the configured one are accepted.
+- **Remote signing is a closed list.** Each of twelve S3 operations has its query
+  parameters and `x-amz-*` headers; anything else is `400` naming it.
+- **A policy that reads as a restriction and restricts nothing does not load:** a
+  misspelled annotation, a mask that names no column or label, a restriction on a
+  `forbid`, a template, a policy no request can satisfy.
+- **A row filter on a column whose type was promoted, or on a dropped partition
+  source,** could hand out files it should have withheld, graded `architectural`.
+- **A caller restricted by a row filter or column mask can no longer read the policy
+  set**, which names what the restriction hides.
+- **Moving a table or view to another namespace** needs `Manage` on it: it changes
+  which policies apply.
+- Names, tenants, subjects and roles cannot contain characters that render as
+  nothing, line separators, or spaces other than the ordinary one.
+- A vended GCS credential can no longer change who else may reach an object.
+- An unsupported catalog URL is reported without its password.
+- Approving or revoking a grant is recorded before it takes effect. Asking for
+  access under a mount no longer reveals which tables exist there.
+
+### Added
+
+- `AppError::CatalogInUse` and `AppError::CatalogUnreadable`: a host can tell a
+  catalog that is busy from one it cannot read, without searching the message. A
+  permission or I/O failure is neither.
+- `[server] tenant_id` names the operator's tenant in the configuration file.
+- **Certificates renew without a restart**: the files are read again every minute.
+- **The audit file can be rotated** by renaming it; no signal is needed.
+- `rustberg_audit_records_lost_total` and `rustberg_events_dropped_total`.
+- Vended credentials carry the property their client renews them by, and their
+  expiry, on S3, GCS and Azure.
+- Policy rollback takes `expected_sequence`, as an update does.
+- `purpose` on an in-process request, for a principal that has several.
+- `[server] host` may be a host name.
+
+### Changed
+
+- **Breaking (configuration):** outside `--dev` the warehouse location is required,
+  as the catalog location was.
+- **Breaking (configuration):** `[credentials.signing]` takes `endpoint`, a URL,
+  and `path_style` in place of `endpoint_host` and `url_style`.
+- **Breaking (policies):** see *Security*. `@id`, `@description`, `@doc` and
+  `@advice` are the annotations that only describe. A policy text is at most
+  256 KiB.
+- **Breaking (API):** a token that cannot be checked because the identity provider
+  is down is `503`, not `401`. Assigning a UUID to a table or view that has another
+  is `409`. A plan too large to repeat its filter for every file is refused.
+- **Breaking (Helm):** an ingress needs `rustberg.server.trusted_proxies`. The
+  grace period defaults to 75 seconds and must leave 60 after the shutdown delay.
+  Memory is 256 MiB requested, 1 GiB at most; there is no CPU limit.
+- **Breaking (library):** `Session::list_namespaces`, `list_tables` and
+  `list_views` return everything the caller may see. The `_page` forms return one
+  page, whose `next` is the request for the following one. `session::page`,
+  `session::page_after` and `FilteredPage::next_page_token` as a field are gone;
+  start with `PageRequest::first`.
+- **Breaking (library):** `CatalogClosed` is `CatalogUnavailable::Closed`.
+  `Capabilities` is `write`, `views` and `scan_planning`.
+  `TableCommit::create` takes the staged table, and
+  `PolicyStore::append` the revision it follows. Removed `Capability`,
+  `UnreachableStore`, `OptionalPrincipal`, `Authenticator::auth_method`,
+  `RustbergConfig::{sample, to_toml}`, `HealthStatus::unhealthy` and the unused
+  fields of `ApiKey`.
+- `--dev` with a configuration file keeps the catalog in memory unless the file
+  names one.
+- `generate-config` prints the annotated example, and never overwrites a file.
+- A `rest` mount uses the namespace separator its remote announces.
+- **Faster:** metadata in use is kept in memory (64 MiB at most), so a load, plan,
+  signature or commit no longer reads and parses it again. Listings read labels
+  once per page and policy restrictions once per policy set.
+- redb 5, jsonwebtoken 12, google-cloud-auth 1.20. The catalog file format is
+  unchanged.
+
+### Fixed
+
+- **Paging through a `Session` never got past the first page**, or ended early and
+  left entries out without saying so.
+- **A process killed during its first start left a catalog file that no later start
+  could open.** The file now appears only once it is complete. Delete one that an
+  older version left behind; it never held anything.
+- **Scan plans lost rows** when a filter named a column promoted from `int` to
+  `long` or alike, a required field of an optional struct, or the source of a
+  `truncate` partition over decimals, binary values or non-ASCII text. A plan whose
+  equality deletes would not reach older files is refused.
+- **A redb listing could hang or lose entries** beside a name with characters such
+  as emoji.
+- **A Postgres commit whose outcome is unknown** no longer deletes the metadata it
+  may have recorded.
+- Staged tables no longer live in one replica's memory: any replica can commit
+  them.
+- **In the container image and the Linux releases,** `rustberg bench` crashed, and a
+  policy set could be refused at startup with "recursion limit reached".
+- A request that hits a bug is answered `500`; before, it ended the process.
+- One identity-provider outage no longer costs every request a full timeout, and
+  callers arriving together share one key fetch.
+- Storing answers for `Idempotency-Key` is bounded at 128 MiB.
+- Remote signing works for virtual-host endpoints with a port, batch deletes up to
+  2 MiB, and AWS China and GovCloud.
+- GCS vended credentials can list their own table.
+- The impact review says when it did not look at the whole catalog.
+- `/ready` reports the application it belongs to when a process holds several.
+- **Console:** signing out or an expired session clears what the last user saw. A
+  policy draft survives leaving the page and is saved against the revision it
+  began from. Dialogs keep the keyboard focus inside.
+- A host that enables `jsonwebtoken`'s other cryptography backend no longer makes
+  the first bearer token panic.
+- `/ready` succeeds when the warehouse is a whole bucket.
+- A commit to a missing table names it once, in the wording Java clients
+  recognise.
+
 ## [0.8.0] - 2026-12-26
 
 A security and correctness release, with a smaller library and configuration

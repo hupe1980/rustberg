@@ -14,9 +14,9 @@ rule that decided it. Cedar policy on every request; one Rust binary.
 [API reference](https://hupe1980.github.io/rustberg/docs/api/) ·
 [Security](https://hupe1980.github.io/rustberg/docs/security/)
 
-<img src="https://img.shields.io/badge/tests-1332%20%2B%20110%20console%20%2B%2073%20client-brightgreen" alt="1332 Rust tests, 110 console tests, 73 client conformance tests">
+<img src="https://img.shields.io/badge/tests-1358%20%2B%20116%20console%20%2B%2073%20client-brightgreen" alt="1358 Rust tests, 116 console tests, 73 client conformance tests">
 <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="unsafe forbidden">
-<img src="https://img.shields.io/badge/binary-~25%20MB-blue" alt="~25 MB binary">
+<img src="https://img.shields.io/badge/binary-~32%20MB-blue" alt="~32 MB binary">
 <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="Apache-2.0 OR MIT">
 
 </div>
@@ -39,7 +39,10 @@ docker compose --profile demo run --build --rm demo
   ✓ each one a pre-signed URL
 5 · bob asks the catalog to sign a read of a US file
   ✓ refused (403)
-6 · the audit trail says what happened, and which rule did it
+6 · alice asks what bob sees, and what a change would do, before making it
+  ✓ it says who would lose Read on which table
+  ✓ bob may not see the rules at all
+7 · the audit trail says what happened, and which rule did it
   ✓ bob's read was decided by policy1 — the analyst rule
 ```
 
@@ -54,11 +57,10 @@ A complete Iceberg REST catalog, not a proxy in front of one: `redb` for the
 embedded case and Postgres for the clustered one, both doing the compare-and-swap
 commit themselves and both held to a single conformance suite.
 
-Engines connect to one endpoint with one
-identity; Rustberg authenticates the caller, authorizes every operation against
-[Cedar](https://www.cedarpolicy.com/) policy, hands out storage access scoped to
-what that policy allows, and records the decision. Catalogs somebody else runs
-can be mounted behind the same endpoint and the same policy — read-only.
+Engines connect to one endpoint with one identity. Every operation is decided by
+[Cedar](https://www.cedarpolicy.com/) policy, storage access is scoped to what it
+allows, and the decision is recorded. Other catalogs can be mounted behind the same
+endpoint and policy, read-only.
 
 ```
    Spark · Trino · DuckDB · PyIceberg · Flink
@@ -95,8 +97,8 @@ WARN     X-API-Key: rb_sOYl2CxcSLwECS2K8Ri8Y14JgqsBpYydrX7hZqVRxrc
 WARN     curl -H 'X-API-Key: rb_sOYl…' http://localhost:8000/v1/config
 ```
 
-The key lives in memory only, so a restart mints a new one — configure
-`[[server.auth.api_keys]]` or OIDC for anything lasting.
+A restart mints a new one; configure `[[server.auth.api_keys]]` or OIDC for
+anything lasting.
 
 Open **<http://localhost:8000/ui/>** and paste the key: the built-in
 [console](https://hupe1980.github.io/rustberg/docs/console/) shows the catalog
@@ -118,7 +120,7 @@ catalog.create_namespace("analytics")
 ```
 
 Without `--dev` Rustberg runs in production mode: it needs an explicit
-`--catalog-url` and refuses wildcard CORS.
+`--catalog-url` and `--warehouse`, and refuses wildcard CORS.
 
 <details>
 <summary><strong>🐳 Docker, Helm, and building from source</strong></summary>
@@ -171,8 +173,8 @@ cargo build --release --all-features
   daemon to react to.
 - **A console that shows what you may see**, built in at `/ui`.
 - **Federation, a binary or a crate.** Mount other catalogs under one endpoint,
-  or embed the same operations in-process behind the same guard, with a shutdown
-  that frees the catalog file.
+  or embed the same operations in-process behind the same guard, with complete
+  listings, errors to match on, and a shutdown that frees the catalog file.
 - **A retry is safe.** A change finishes although its client hangs up, and a
   repeated `Idempotency-Key` runs once, whichever replica gets it.
 
@@ -190,16 +192,6 @@ permit(
   action    in [Rustberg::Action::"Create", Rustberg::Action::"Update"],
   resource  in Rustberg::Namespace::"acme\u{1F}analytics\u{1F}web"
 ) when { context.utc_hour < 6 || context.utc_hour > 20 };
-
-// Nothing in production is reachable from outside the VPC.
-// `context has source_ip` matters: without it, a request whose address is
-// unknown would satisfy the exemption and the restriction would not apply.
-forbid(
-  principal, action,
-  resource in Rustberg::Tenant::"prod"
-) unless {
-  context has source_ip && context.source_ip.isInRange(ip("10.0.0.0/8"))
-};
 ```
 
 → [Authorization](https://hupe1980.github.io/rustberg/docs/authorization/)
@@ -271,7 +263,7 @@ ceiling for each.
 
 ```bash
 just test          # cargo test --all-features
-just lint          # clippy -D warnings, rustfmt
+just check         # the whole local gate: format, clippy, docs, tests
 just site          # serve the documentation site (requires zola)
 just ui            # build the console (Node 24); just ui-dev for live reload
 just shots         # retake the console screenshots

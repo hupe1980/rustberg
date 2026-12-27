@@ -34,8 +34,9 @@
 //! resource would silently match another. Name validation rejects `␟`, so the
 //! encoding is injective and truncation is exact.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use cedar_policy::{
@@ -49,6 +50,7 @@ use super::authz::{
 };
 use super::error::{AuthError, Result};
 use super::principal::PrincipalType;
+use crate::labels::LabelSelector;
 
 /// Separator joining path segments inside an entity id.
 ///
@@ -56,7 +58,6 @@ use super::principal::PrincipalType;
 /// and it has to be: an entity id a policy names is built from the same parts a
 /// request builds one from, so two spellings of this would make a policy cover a
 /// resource nobody can reach and miss the one it was written for.
-use crate::labels::LabelSelector;
 use crate::names::PART_SEPARATOR as SEP;
 
 /// Cedar schema for the catalog's entities and actions.
@@ -157,6 +158,18 @@ pub const COLUMN_MASK_ANNOTATION: &str = "column_mask";
 /// a permit carrying either is a masking permit.
 pub const MASK_LABEL_ANNOTATION: &str = "mask_label";
 
+/// Annotations that say something to a person and nothing to the server.
+const DESCRIPTIVE_ANNOTATIONS: [&str; 4] = ["id", "description", "doc", "advice"];
+
+/// What one permit's annotations restrict, read when the policy set is loaded.
+#[derive(Debug, Default)]
+struct Restriction {
+    /// The rows it grants; `None` is every row.
+    rows: Option<serde_json::Value>,
+    /// The fields it withholds; an empty mask is none.
+    mask: Mask,
+}
+
 /// How deep a policy's expressions may nest. Generous for anything a person
 /// writes, and far below the depth at which Cedar's recursive parser,
 /// validator and evaluator would exhaust the stack — the management API takes
@@ -179,6 +192,8 @@ pub struct NamedPrincipals {
 pub struct CedarAuthorizer {
     engine: CedarEngine,
     policies: PolicySet,
+    /// The permits that carry a restriction.
+    restrictions: HashMap<PolicyId, Restriction>,
     schema: Schema,
     /// Content-derived identifier for this policy set, recorded with every
     /// audited decision. Computed once; read on every request.
@@ -216,13 +231,15 @@ impl CedarAuthorizer {
             .map_err(|e| AuthError::Configuration(format!("Invalid Cedar policy: {e}")))?;
 
         let result = Validator::new(schema.clone()).validate(&policies, ValidationMode::Strict);
-        // Cedar reports an action that can never apply as a warning; it is refused like an error, because
-        // the permit it sits in would load and silently grant nothing.
+        // Cedar reports a policy that can never apply as a warning. It is refused
+        // like an error: a permit that silently grants nothing is a nuisance, and
+        // a forbid that silently forbids nothing is a hole.
         let errors: Vec<String> = result
             .validation_errors()
             .map(|e| e.to_string())
             .chain(result.validation_warnings().filter_map(|w| match w {
-                ValidationWarning::InvalidActionApplication(_) => Some(w.to_string()),
+                ValidationWarning::InvalidActionApplication(_)
+                | ValidationWarning::ImpossiblePolicy(_) => Some(w.to_string()),
                 _ => None,
             }))
             .collect();
@@ -233,11 +250,20 @@ impl CedarAuthorizer {
             )));
         }
 
-        Self::validate_row_filters(&policies)?;
+        if let Some(template) = policies.templates().next() {
+            return Err(AuthError::Configuration(format!(
+                "policy '{}' is a template: it has a slot ('?principal' or '?resource') that \
+                 nothing here fills, so it would never apply. Name the principal or resource.",
+                template.id()
+            )));
+        }
+
+        let restrictions = Self::read_restrictions(&policies)?;
 
         let authorizer = Self {
             engine: CedarEngine::new(),
             policies,
+            restrictions,
             schema,
             policy_set_version: Self::compute_policy_set_version(policy_src),
             // The two operators that read a tag are identifiers, which Cedar
@@ -248,12 +274,12 @@ impl CedarAuthorizer {
         Ok(authorizer)
     }
 
-    /// Refuses a policy set whose `@row_filter` is not a readable predicate.
+    /// Reads what each permit's annotations restrict.
     ///
-    /// A row filter is an Iceberg [JSON predicate](crate::predicate), and one
-    /// that cannot be read is a restriction that would silently not apply —
-    /// the same failure an untypecheckable `forbid` is, and it gets the same
-    /// answer.
+    /// Everything that would leave a restriction silently unapplied is refused
+    /// instead, as an untypecheckable `forbid` is: a filter or mask that cannot
+    /// be read, one that names nothing, one on a `forbid`, and an annotation
+    /// this server does not know, which is what a misspelled one looks like.
     ///
     /// Shape only. Whether a column exists is a question about a table, and one
     /// policy covers tables that do not exist yet.
@@ -261,29 +287,72 @@ impl CedarAuthorizer {
     /// # Errors
     ///
     /// [`AuthError::Configuration`] naming the policy and what it got wrong.
-    fn validate_row_filters(policies: &PolicySet) -> Result<()> {
+    fn read_restrictions(policies: &PolicySet) -> Result<HashMap<PolicyId, Restriction>> {
+        let mut restrictions = HashMap::new();
         for policy in policies.policies() {
-            let Some(filter) = policy.annotation(ROW_FILTER_ANNOTATION) else {
+            let refuse =
+                |what: String| AuthError::Configuration(format!("policy '{}' {what}", policy.id()));
+            let mut restriction = Restriction::default();
+            for (name, value) in policy.annotations() {
+                match name {
+                    ROW_FILTER_ANNOTATION => {
+                        let filter = serde_json::from_str(value).map_err(|e| {
+                            refuse(format!(
+                                "has a @row_filter that is not JSON: {e}. A row filter is an \
+                                 Iceberg predicate expression, for example \
+                                 {{\"type\":\"eq\",\"term\":\"region\",\"value\":\"EU\"}}."
+                            ))
+                        })?;
+                        crate::predicate::validate_policy_filter(&filter).map_err(|e| {
+                            refuse(format!("has a @row_filter that is not a predicate: {e}"))
+                        })?;
+                        restriction.rows = Some(filter);
+                    }
+                    COLUMN_MASK_ANNOTATION => {
+                        restriction.mask.columns = entries(value).map(str::to_string).collect();
+                        if restriction.mask.columns.is_empty() {
+                            return Err(refuse("has a @column_mask that names no column.".into()));
+                        }
+                    }
+                    MASK_LABEL_ANNOTATION => {
+                        for entry in entries(value) {
+                            let selector = LabelSelector::parse(entry).ok_or_else(|| {
+                                refuse(format!(
+                                    "has a @mask_label with '{entry}', which names no label. \
+                                     Write 'key' or 'key=value'."
+                                ))
+                            })?;
+                            restriction.mask.labels.insert(selector);
+                        }
+                        if restriction.mask.labels.is_empty() {
+                            return Err(refuse("has a @mask_label that names no label.".into()));
+                        }
+                    }
+                    name if DESCRIPTIVE_ANNOTATIONS.contains(&name) => {}
+                    name => {
+                        return Err(refuse(format!(
+                            "has an unknown annotation @{name}. The ones that restrict are \
+                             @{ROW_FILTER_ANNOTATION}, @{COLUMN_MASK_ANNOTATION} and \
+                             @{MASK_LABEL_ANNOTATION}; to describe a policy, use @{}.",
+                            DESCRIPTIVE_ANNOTATIONS.join(", @")
+                        )));
+                    }
+                }
+            }
+
+            if restriction.rows.is_none() && restriction.mask.is_empty() {
                 continue;
-            };
-
-            let json: serde_json::Value = serde_json::from_str(filter).map_err(|e| {
-                AuthError::Configuration(format!(
-                    "policy '{}' has a @row_filter that is not JSON: {e}. A row filter is \
-                     an Iceberg predicate expression, for example \
-                     {{\"type\":\"eq\",\"term\":\"region\",\"value\":\"EU\"}}.",
-                    policy.id()
-                ))
-            })?;
-
-            crate::predicate::validate_policy_filter(&json).map_err(|e| {
-                AuthError::Configuration(format!(
-                    "policy '{}' has a @row_filter that is not a predicate: {e}",
-                    policy.id()
-                ))
-            })?;
+            }
+            if policy.effect() == cedar_policy::Effect::Forbid {
+                return Err(refuse(
+                    "is a forbid that carries a restriction. A forbid refuses the whole request, \
+                     so the restriction would never apply: put it on the permit."
+                        .into(),
+                ));
+            }
+            restrictions.insert(policy.id().clone(), restriction);
         }
-        Ok(())
+        Ok(restrictions)
     }
 
     /// Notes at load time that this policy set can void its own row filters.
@@ -355,9 +424,13 @@ impl CedarAuthorizer {
                     if policy.effect() != cedar_policy::Effect::Permit {
                         continue;
                     }
-                    let annotated_here = policy.annotation(restriction).is_some()
-                        || (restriction == COLUMN_MASK_ANNOTATION
-                            && policy.annotation(MASK_LABEL_ANNOTATION).is_some());
+                    let annotated_here = self.restrictions.get(policy.id()).is_some_and(|r| {
+                        if restriction == ROW_FILTER_ANNOTATION {
+                            r.rows.is_some()
+                        } else {
+                            !r.mask.is_empty()
+                        }
+                    });
                     if annotated_here {
                         annotated += 1;
                     } else {
@@ -429,23 +502,29 @@ impl CedarAuthorizer {
         Self::new(DEFAULT_POLICIES)
     }
 
-    fn uid(entity_type: &str, id: &str) -> Result<EntityUid> {
-        let type_name = EntityTypeName::from_str(&format!("Rustberg::{entity_type}"))
-            .map_err(|e| AuthError::Internal(format!("Invalid entity type: {e}")))?;
-        Ok(EntityUid::from_type_name_and_id(
-            type_name,
-            EntityId::from_str(id).unwrap_or_else(|_| unreachable!("EntityId parse is infallible")),
-        ))
-    }
-
-    fn action_uid(action: &Action) -> Result<EntityUid> {
-        let name = action.cedar_name();
-        let type_name = EntityTypeName::from_str("Rustberg::Action")
-            .map_err(|e| AuthError::Internal(format!("Invalid action type: {e}")))?;
-        Ok(EntityUid::from_type_name_and_id(
-            type_name,
-            EntityId::from_str(name).unwrap_or_else(|_| unreachable!()),
-        ))
+    fn uid(entity_type: &'static str, id: &str) -> EntityUid {
+        // Parsing a type name costs more than building the entity it names, and
+        // there are nine of them.
+        static TYPES: LazyLock<HashMap<&str, EntityTypeName>> = LazyLock::new(|| {
+            [
+                "Tenant",
+                "Namespace",
+                "Table",
+                "View",
+                "PolicySet",
+                "Group",
+                "User",
+                "ApiKey",
+                "Action",
+            ]
+            .into_iter()
+            .map(|name| {
+                let full = EntityTypeName::from_str(&format!("Rustberg::{name}"));
+                (name, full.expect("a type of the schema"))
+            })
+            .collect()
+        });
+        EntityUid::from_type_name_and_id(TYPES[entity_type].clone(), EntityId::new(id))
     }
 
     /// Builds the resource entity and every ancestor it has.
@@ -468,13 +547,13 @@ impl CedarAuthorizer {
         };
 
         // Root.
-        let tenant_uid = Self::uid("Tenant", tenant)?;
+        let tenant_uid = Self::uid("Tenant", tenant);
         entities.push(build(tenant_uid.clone(), HashSet::new())?);
 
         // The policy set hangs directly off the tenant and has no namespace
         // path, so it is resolved before the namespace chain is walked.
         if ctx.resource.resource_type == ResourceType::PolicySet {
-            let uid = Self::uid("PolicySet", tenant)?;
+            let uid = Self::uid("PolicySet", tenant);
             entities.push(build(uid.clone(), HashSet::from([tenant_uid]))?);
             return Ok((uid, entities));
         }
@@ -489,7 +568,7 @@ impl CedarAuthorizer {
         for level in &namespace {
             path.push(SEP);
             path.push_str(level);
-            let uid = Self::uid("Namespace", &path)?;
+            let uid = Self::uid("Namespace", &path);
             entities.push(build(uid.clone(), HashSet::from([parent.clone()]))?);
             parent = uid;
         }
@@ -504,7 +583,7 @@ impl CedarAuthorizer {
                 };
                 path.push(SEP);
                 path.push_str(name);
-                let uid = Self::uid(leaf_type, &path)?;
+                let uid = Self::uid(leaf_type, &path);
                 let entity = if leaf_type == "Table" {
                     Entity::new_with_tags(
                         uid.clone(),
@@ -534,7 +613,7 @@ impl CedarAuthorizer {
             PrincipalType::ApiKey => "ApiKey",
             _ => "User",
         };
-        let uid = Self::uid(kind, ctx.principal.id())?;
+        let uid = Self::uid(kind, ctx.principal.id());
 
         let mut entities = Vec::new();
         let mut groups = HashSet::new();
@@ -542,7 +621,7 @@ impl CedarAuthorizer {
         // Roles are the principal's groups. They come from the token or the API
         // key, so no lookup is needed here either.
         for role in ctx.principal.roles() {
-            let group = Self::uid("Group", role)?;
+            let group = Self::uid("Group", role);
             entities.push(Entity::new_no_attrs(group.clone(), HashSet::new()));
             groups.insert(group);
         }
@@ -616,7 +695,7 @@ impl CedarAuthorizer {
 
         let request = Request::new(
             principal_uid,
-            Self::action_uid(&ctx.action)?,
+            Self::uid("Action", ctx.action.cedar_name()),
             resource_uid,
             context,
             // Passing the schema makes Cedar reject a request that does not fit
@@ -633,11 +712,11 @@ impl CedarAuthorizer {
         // matched; on a denial they are the *forbids* that matched, and an empty
         // list means nothing forbade the request and nothing permitted it
         // either. Both are worth being able to tell apart afterwards.
-        let matched_policies: Vec<String> = response
-            .diagnostics()
-            .reason()
-            .map(|id| id.to_string())
-            .collect();
+        // Sorted, because Cedar reports them in no order and two evaluations of one
+        // request have to come out equal.
+        let mut matched: Vec<&PolicyId> = response.diagnostics().reason().collect();
+        matched.sort_unstable();
+        let matched_policies: Vec<String> = matched.iter().map(|id| id.to_string()).collect();
 
         // A policy that fails to *evaluate* is a policy Cedar skipped.
         //
@@ -681,12 +760,29 @@ impl CedarAuthorizer {
         }
 
         match response.decision() {
-            Decision::Allow => Ok(AuthzOutcome {
-                decision: AuthzDecision::Allow,
-                obligations: self
-                    .collect_obligations(response.diagnostics().reason(), &ctx.resource.path()),
-                matched_policies,
-            }),
+            Decision::Allow => {
+                let obligations = self.collect_obligations(&matched, ctx);
+                // The rules have no rows to filter and name what a restriction
+                // hides, so an answer could not carry one. Decided here, so the
+                // review of a change says the same as the endpoint.
+                if ctx.resource.resource_type == ResourceType::PolicySet && !obligations.is_empty()
+                {
+                    return Ok(AuthzOutcome {
+                        decision: AuthzDecision::Deny(
+                            "The permits that match carry a row filter or column mask, and the \
+                             policy set cannot be shown with either applied."
+                                .to_string(),
+                        ),
+                        obligations: Obligations::default(),
+                        matched_policies,
+                    });
+                }
+                Ok(AuthzOutcome {
+                    decision: AuthzDecision::Allow,
+                    obligations,
+                    matched_policies,
+                })
+            }
             Decision::Deny => {
                 // The message distinguishes the two shapes of denial, because
                 // they send an operator to different places: a forbid that
@@ -797,106 +893,54 @@ impl CedarAuthorizer {
     }
 
     /// Gathers row filters and column masks from the policies that matched.
-    ///
-    /// `resource` names what was being decided, so that a filter voided by a
-    /// broad permit can be reported against it — see [`Self::warn_voided`].
-    fn collect_obligations<'a>(
-        &self,
-        matched: impl Iterator<Item = &'a PolicyId>,
-        resource: &str,
-    ) -> Obligations {
+    fn collect_obligations(&self, matched: &[&PolicyId], ctx: &AuthzContext) -> Obligations {
+        if matched.iter().all(|id| !self.restrictions.contains_key(id)) {
+            return Obligations::default();
+        }
+
         let mut row_filters = Vec::new();
-        let mut mask_sets: Vec<Mask> = Vec::new();
-        // Recorded as flags and lists rather than by clearing as we go, because
-        // Cedar does not promise an order for matched policies: clearing would
-        // make the result depend on whether the unannotated permit happened to
-        // be visited first.
-        let mut unfiltered_permits: Vec<String> = Vec::new();
-        let mut unmasked_permits: Vec<String> = Vec::new();
-        let mut any_mask = false;
-
+        let mut masks: Vec<Mask> = Vec::new();
+        let mut unfiltered: Vec<String> = Vec::new();
+        let mut unmasked: Vec<String> = Vec::new();
         for id in matched {
-            match self.policies.annotation(id, ROW_FILTER_ANNOTATION) {
-                // Validated at load, so this cannot fail here — and if it
-                // somehow did, treating the filter as absent would *widen* the
-                // grant. Dropping the permit's row contribution is the safe
-                // direction: the caller keeps whatever the other permits allow.
-                //
-                // Only the *row* contribution: the two restrictions are
-                // independent and are read independently. Skipping the rest of
-                // the loop body here would drop this permit out of the mask
-                // intersection as well, and that error runs in the *safe*
-                // direction — an intersection over fewer sets withholds more —
-                // so nothing would report it.
-                Some(filter) => match serde_json::from_str(filter) {
-                    Ok(predicate) => row_filters.push(predicate),
-                    Err(e) => tracing::error!(
-                        policy = %id,
-                        error = %e,
-                        "A @row_filter that passed validation no longer parses; ignoring \
-                         this permit's row grant"
-                    ),
-                },
-                // An unannotated permit grants every row, and union with
-                // "unrestricted" is unrestricted.
-                None => unfiltered_permits.push(id.to_string()),
+            let restriction = self.restrictions.get(id);
+            match restriction.and_then(|r| r.rows.clone()) {
+                Some(filter) => row_filters.push(filter),
+                None => unfiltered.push(id.to_string()),
             }
-
-            // Empty entries are dropped rather than becoming a column named "".
-            // `@column_mask("")` and a trailing comma are both things an
-            // operator writes, and a mask on a column no table has would make
-            // every table look restricted — refused a credential and a
-            // signature — for no reason anyone could find in the policy file.
-            let mask = Mask {
-                columns: self
-                    .policies
-                    .annotation(id, COLUMN_MASK_ANNOTATION)
-                    .into_iter()
-                    .flat_map(|mask| mask.split(','))
-                    .map(str::trim)
-                    .filter(|column| !column.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-                labels: self
-                    .policies
-                    .annotation(id, MASK_LABEL_ANNOTATION)
-                    .into_iter()
-                    .flat_map(|mask| mask.split(','))
-                    .filter_map(LabelSelector::parse)
-                    .collect(),
-                field_ids: BTreeSet::new(),
-            };
-            // A permit that withholds nothing grants every column, and the
-            // intersection with the empty set is empty — exactly as voiding as
-            // the row-filter case, and quieter.
+            let mask = restriction.map(|r| r.mask.clone()).unwrap_or_default();
             if mask.is_empty() {
-                unmasked_permits.push(id.to_string());
-            } else {
-                any_mask = true;
+                unmasked.push(id.to_string());
             }
-            mask_sets.push(mask);
+            masks.push(mask);
         }
 
         // Each condition below is the *fact* that a restriction was voided, not
         // a guess at one: these permits matched this request, at least one
-        // carried the annotation, and at least one did not.
-        if !unfiltered_permits.is_empty() && !row_filters.is_empty() {
-            self.warn_voided(resource, "@row_filter", &unfiltered_permits);
+        // carried the annotation, and at least one did not. A permit without a
+        // filter grants every row, and one without a mask grants every column.
+        if !unfiltered.is_empty() && !row_filters.is_empty() {
+            self.warn_voided(&ctx.resource.path(), "@row_filter", &unfiltered);
             row_filters.clear();
         }
-        if !unmasked_permits.is_empty() && any_mask {
-            self.warn_voided(resource, "@column_mask", &unmasked_permits);
+        if !unmasked.is_empty() && unmasked.len() < masks.len() {
+            self.warn_voided(&ctx.resource.path(), "@column_mask", &unmasked);
         }
 
         // Intersection: a field is withheld only if every matching permit
         // withholds it.
-        let column_masks = Obligations::intersect_masks(mask_sets);
+        let column_masks = Obligations::intersect_masks(masks);
 
         Obligations {
             row_filters,
             column_masks,
         }
     }
+}
+
+/// The entries of a comma-separated annotation. A trailing comma adds none.
+fn entries(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|e| !e.is_empty())
 }
 
 /// Resources already reported as having had a filter voided.
@@ -1370,30 +1414,67 @@ mod tests {
         );
     }
 
-    /// A mask naming nothing must not become a mask on a column called "".
-    ///
-    /// It would make every table look restricted — refused a credential and a
-    /// signature — for a reason nobody could find in the policy file.
+    /// A policy that reads as a restriction and would restrict nothing does not
+    /// load.
     #[test]
-    fn an_empty_column_mask_restricts_nothing() {
-        for annotation in [r#"@column_mask("")"#, r#"@column_mask(" , ")"#] {
-            let authz = CedarAuthorizer::new(&format!(
-                r#"{annotation}
-                   permit(
-                     principal in Rustberg::Group::"analysts",
-                     action == Rustberg::Action::"Read",
-                     resource in Rustberg::Tenant::"acme"
-                   );"#
-            ))
-            .unwrap();
+    fn a_restriction_that_would_not_apply_is_refused_at_load() {
+        let permit = r#"permit(principal, action == Rustberg::Action::"Read", resource);"#;
+        let forbid = r#"forbid(principal, action == Rustberg::Action::"Read", resource);"#;
+        for (policy, says) in [
+            (format!(r#"@colum_mask("ssn") {permit}"#), "@colum_mask"),
+            (format!(r#"@row_filters("{{}}") {permit}"#), "@row_filters"),
+            (format!(r#"@column_mask("") {permit}"#), "names no column"),
+            (
+                format!(r#"@column_mask(" , ") {permit}"#),
+                "names no column",
+            ),
+            (format!(r#"@mask_label("") {permit}"#), "names no label"),
+            (format!(r#"@mask_label("tier,=pii") {permit}"#), "'=pii'"),
+            (format!(r#"@column_mask("ssn") {forbid}"#), "is a forbid"),
+            (
+                r#"permit(principal == ?principal, action, resource);"#.to_string(),
+                "is a template",
+            ),
+            (
+                r#"forbid(principal, action, resource is Rustberg::View)
+                   when { resource.hasTag("pii") };"#
+                    .to_string(),
+                "impossible",
+            ),
+        ] {
+            match CedarAuthorizer::new(&policy) {
+                Err(AuthError::Configuration(message)) => {
+                    assert!(message.contains(says), "{policy}: {message}");
+                }
+                other => panic!("{policy}: {other:?}"),
+            }
+        }
 
-            let outcome = authz
-                .evaluate(&table_ctx("acme", &["ns"], "t", Action::Read))
-                .unwrap();
-            assert!(
-                outcome.obligations.is_empty(),
-                "{annotation} names no column, so it withholds none"
-            );
+        for described in ["id", "description", "doc", "advice"] {
+            CedarAuthorizer::new(&format!(r#"@{described}("why") {permit}"#)).unwrap();
+        }
+        CedarAuthorizer::new(&format!(r#"@column_mask("ssn,") {permit}"#)).unwrap();
+    }
+
+    /// Cedar reports matched policies in no order. Two evaluations of one request
+    /// have to agree all the same: a policy review compares them.
+    #[test]
+    fn one_request_always_gets_the_same_outcome() {
+        let policies: String = (0..6)
+            .map(|i| {
+                format!(
+                    r#"@row_filter("{{\"type\":\"eq\",\"term\":\"n\",\"value\":{i}}}")
+                       permit(principal, action, resource);"#
+                )
+            })
+            .collect();
+        let authz = CedarAuthorizer::new(&policies).unwrap();
+        let ctx = table_ctx("acme", &["ns"], "t", Action::Read);
+        let outcome = authz.evaluate(&ctx).unwrap();
+        for _ in 0..20 {
+            let again = authz.evaluate(&ctx).unwrap();
+            assert_eq!(again.obligations, outcome.obligations);
+            assert_eq!(again.matched_policies, outcome.matched_policies);
         }
     }
 
@@ -1452,7 +1533,7 @@ mod tests {
             obligations.row_filters,
             vec![serde_json::json!({ "type": "eq", "term": "region", "value": "EU" })]
         );
-        assert!(!obligations.rows_unrestricted());
+        assert!(!obligations.row_filters.is_empty());
     }
 
     /// Permits grant, so their filters compose as a union.
@@ -1510,7 +1591,7 @@ mod tests {
             .obligations;
 
         assert!(
-            obligations.rows_unrestricted(),
+            obligations.row_filters.is_empty(),
             "a broad unannotated permit must void the filters, not be ignored"
         );
     }

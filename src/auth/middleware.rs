@@ -3,6 +3,7 @@
 //! This module provides middleware that authenticates incoming requests,
 //! enforces rate limits, emits audit logs, and injects the Principal into request extensions.
 
+use crate::error::AppError;
 use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Request, State},
@@ -228,7 +229,11 @@ pub async fn auth_middleware(
             // The address comes from the same resolution the rate limiter used,
             // so a policy and a rate limit can never disagree about who the
             // caller is.
-            let purpose = match resolve_purpose(request.headers(), principal.purposes()) {
+            let asked = request
+                .headers()
+                .get(PURPOSE_HEADER)
+                .map(|v| v.to_str().map(str::trim).unwrap_or(""));
+            let purpose = match resolve_purpose(asked, principal.purposes()) {
                 Ok(purpose) => purpose,
                 Err(refused) => return refused.into_response(),
             };
@@ -305,6 +310,10 @@ fn extract_client_ip(request: &Request<Body>, resolver: &RemoteIp) -> Option<IpA
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+
+    if request.headers().contains_key(X_FORWARDED_FOR) {
+        resolver.warn_if_unbelieved(peer);
+    }
 
     // Skipped entirely when no proxy is trusted: the headers cannot change the
     // answer, and cloning them per request to prove that would be waste.
@@ -522,33 +531,35 @@ pub const PURPOSE_HEADER: &str = "rustberg-purpose";
 /// The purpose a request acts for: one its credential attests, never one it
 /// merely claims.
 ///
-/// The header **selects**; the credential **attests**. A purpose a caller could
-/// name freely would let it pick whichever one escapes a `forbid`, so a header
-/// naming a purpose the credential does not carry is refused. A credential with
-/// exactly one purpose acts for it without the header; with several, a request
-/// must say which, because acting for none would slip past every policy that
-/// tests one.
-fn resolve_purpose(
-    headers: &axum::http::HeaderMap,
+/// The caller **selects**; the credential **attests**. A purpose a caller could
+/// name freely would let it pick whichever one escapes a `forbid`, so a purpose
+/// the credential does not carry is refused. A credential with exactly one
+/// purpose acts for it unasked; with several, a request must say which, because
+/// acting for none would slip past every policy that tests one.
+///
+/// # Errors
+///
+/// [`AppError::Forbidden`], naming the purposes there are to choose from. They
+/// are the caller's own, so nothing is revealed.
+pub(crate) fn resolve_purpose(
+    asked: Option<&str>,
     attested: &std::collections::BTreeSet<String>,
-) -> Result<Option<String>, AuthError> {
-    let asked = headers
-        .get(PURPOSE_HEADER)
-        .map(|v| v.to_str().map(str::trim).unwrap_or(""));
+) -> Result<Option<String>, AppError> {
+    let listed = || attested.iter().cloned().collect::<Vec<_>>().join(", ");
     match asked {
         Some(asked) if attested.contains(asked) => Ok(Some(asked.to_string())),
-        Some(asked) => Err(AuthError::Forbidden(format!(
+        Some(asked) => Err(AppError::Forbidden(format!(
             "This credential does not attest the purpose {asked:?}. It acts for: {}.",
             if attested.is_empty() {
                 "no purpose".to_string()
             } else {
-                attested.iter().cloned().collect::<Vec<_>>().join(", ")
+                listed()
             }
         ))),
-        None if attested.len() > 1 => Err(AuthError::Forbidden(format!(
+        None if attested.len() > 1 => Err(AppError::Forbidden(format!(
             "This credential acts for several purposes ({}); name one in the \
              `Rustberg-Purpose` header.",
-            attested.iter().cloned().collect::<Vec<_>>().join(", ")
+            listed()
         ))),
         None => Ok(attested.iter().next().cloned()),
     }
@@ -577,38 +588,6 @@ fn raw_parameter(query: &str) -> Option<&str> {
 
 impl std::ops::Deref for RequestFacts {
     type Target = RequestContext;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-// ============================================================================
-// Optional Principal Extractor
-// ============================================================================
-
-/// Extractor for optionally authenticated principals.
-///
-/// Returns Some(Principal) if authenticated, None otherwise.
-/// Does not fail if authentication is missing.
-#[derive(Debug, Clone)]
-pub struct OptionalPrincipal(pub Option<Principal>);
-
-impl<S> FromRequestParts<S> for OptionalPrincipal
-where
-    S: Send + Sync,
-{
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(OptionalPrincipal(
-            parts.extensions.get::<Principal>().cloned(),
-        ))
-    }
-}
-
-impl std::ops::Deref for OptionalPrincipal {
-    type Target = Option<Principal>;
 
     fn deref(&self) -> &Self::Target {
         &self.0

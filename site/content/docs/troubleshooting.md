@@ -6,6 +6,9 @@ weight = 16
 [extra]
 seo_title = "Troubleshooting an Iceberg REST catalog, by symptom"
 +++
+Commands against `/v1`, `/auth` and `/management` need your credential:
+`-H "Authorization: Bearer $API_KEY"`, left out below where it is not the point.
+
 ## Startup Issues
 
 ### macOS: "Cannot Be Opened" or "Unverified Developer"
@@ -41,8 +44,8 @@ chmod +x ./rustberg-darwin-aarch64
 # Find process using port
 lsof -i :8000
 
-# Use different port
-./rustberg --port 8182
+# Use a different port, beside what you already pass
+./rustberg --config config.toml --port 8182
 ```
 
 **Check 2: Storage permissions**
@@ -57,20 +60,22 @@ aws sts get-caller-identity
 aws s3 ls s3://my-bucket/
 ```
 
-**Check 3: Config file syntax**
+**Check 3: What the server says**
+
+The last line on stderr names what is missing or wrong, with the setting that
+fixes it: a configuration key nobody knows, no catalog or warehouse location, no
+decision about TLS.
 
 ```bash
-# Validate TOML
-./rustberg --config config.toml 2>&1 | head -20
+./rustberg --config config.toml 2>&1 | grep "Failed"
 ```
 
 ### CORS Origin Not Allowed
 
-**Symptom:** Server exits with a "CORS allows all origins" error.
+**Symptom:** The server exits at startup.
 
 ```
-❌ CORS allows all origins ("*") - not allowed in production
-   Configure server.cors.allowed_origins in your config file
+❌ Failed to start: server.cors.allowed_origins = ["*"] is allowed only with --dev.
 ```
 
 **Fix 1:** Configure explicit origins in `config.toml`:
@@ -202,13 +207,13 @@ directory is created if missing:
 
 ```bash
 # Relative path (creates ./warehouse in current directory)
-./rustberg --warehouse file://warehouse
+./rustberg --dev --warehouse file://warehouse
 
 # Absolute path
-./rustberg --warehouse file:///var/lib/rustberg/warehouse
+./rustberg --dev --warehouse file:///var/lib/rustberg/warehouse
 
 # Bare relative path also works
-./rustberg --warehouse warehouse
+./rustberg --dev --warehouse warehouse
 ```
 
 Then check permissions:
@@ -252,8 +257,25 @@ Both backends stamp their store (a `rustberg_schema_version` row in Postgres, a
 `CREATE TABLE IF NOT EXISTS` cannot reshape an existing store.
 
 **Fix:** Point `catalog_url` at a fresh database or file, or drop the
-`rustberg_*` relations and restart. Rustberg is pre-release and ships no
-migrations.
+`rustberg_*` relations and restart. There are no migrations; the tables' files stay
+in the warehouse and can be [registered](@/docs/api.md#register-table) again.
+
+### Refuses to start: "the catalog … is in use"
+
+**Cause:** Another process has the redb file open; only one can. Often a previous
+pod that is still terminating, or a program that embeds Rustberg and dropped its
+`App` without [shutting it down](@/docs/library.md#shutting-down).
+
+**Fix:** Stop the other process. To run more than one, use
+[Postgres](@/docs/storage.md#which-backend).
+
+### Refuses to start: "… is not a catalog"
+
+**Cause:** The file at `catalog_url` is something else, or a version before 0.9
+was killed while creating it: such a file never held anything.
+
+**Fix:** If it was never in service, delete it and start again. Otherwise restore
+a [backup](@/docs/storage.md#backup-and-restore).
 
 ### 404 during an outage
 
@@ -318,7 +340,8 @@ same table answering `Rustberg-Enforcement: cooperative;columns="…"`.
 **Cause:** Not an error. Row filters are enforced by withholding files, which
 separates rows only on columns **every live file** is identity-partitioned on.
 Transformed partitions are *not* aligned (`days(ts)` puts a whole day in one
-file), and neither are files written before you added the partition field.
+file), and neither are files written before you added the partition field, or while
+the column had a narrower type, or under a spec whose source column was dropped.
 
 ```bash
 # The grade, and why
@@ -404,14 +427,12 @@ curl -H "Authorization: Bearer $ADMIN_KEY" \
 |---|---|---|
 | `400`, "not usable" | The Cedar text does not parse or typecheck | The message names the rule |
 | `400`, "no longer be permitted" | The new rules would lock you out of policy changes | Grant yourself `Manage` on the policy set. It is checked against *this* request, so a `context.source_ip` condition uses your current address |
-| `403` | You may not administer policy | You need `Manage` on `Rustberg::PolicySet`, and a credential of the server's default tenant (`--tenant-id`) |
+| `403` | You may not administer policy | You need `Manage` on `Rustberg::PolicySet`, and a credential of the operator's tenant (`[server] tenant_id`; `default` unless set) |
 | `409` | Somebody changed policy after the `expected_sequence` you sent | Read the current set, redo your change on it, send its `latest_sequence` |
 | `501` | This deployment evaluates no policy | You are running `--no-auth` |
-| `503` | The revision was appended but could not be audited, so it is not in force | Fix the audit sink and retry; the revision is in the history |
+| `503` | The change could not be audited, so it was not made | Fix the audit sink and retry |
 
-A refused change installs nothing; `400`, `403` and `409` append no revision. After a
-`503`, `GET /management/v1/policies` shows an enforced sequence behind the
-store's latest.
+A refused change stores and installs nothing.
 
 To undo an applied change:
 
@@ -745,12 +766,13 @@ journalctl -u rustberg | grep "Loaded configuration"
 
 Other responses:
 
-- **`403` naming the table location:** usually a wrong `url_style`, so the
-  bucket is mis-read and refused.
-- **`400` naming an operation:** not signable. Object access, multipart upload,
-  `DeleteObjects` and `ListObjectsV2` are signed; access-changing sub-resources
-  (`?acl`, `?tagging`, `?retention`, …) and headers (`x-amz-acl`,
-  `x-amz-grant-*`, `x-amz-object-lock-*`) are not. An `x-amz-copy-source` outside the table is a `403`.
+- **`400` "is not a host this catalog signs for":** clients reach the store under
+  another name than this server. Set `endpoint` under `[credentials.signing]` to
+  the name they use.
+- **`400` naming an operation:** the request, or a parameter or header on it, is
+  not on [the list](@/docs/api.md#what-is-signed-and-what-is-refused).
+- **`403` naming the table location:** the request, or its `x-amz-copy-source`,
+  addresses an object outside the table.
 - **`400` naming a repeated query parameter:** S3 does not specify which value
   wins (for `prefix`: one table or the whole bucket). No AWS SDK does this; fix
   whatever built the URI.
@@ -764,10 +786,9 @@ Other responses:
 **Symptom:** requests hang rather than failing, after a period of normal
 operation. Nothing in the logs.
 
-**Cause:** Audit records go to **stdout** as JSON Lines, on the request path. An undrained
-stdout pipe fills its 64 KB buffer and then blocks requests, at a
-traffic-dependent threshold. Container runtimes,
-systemd and `| jq` drain correctly; wrapper scripts collecting output may not.
+**Cause:** Audit records go to **stdout**, on the request path. A pipe nobody reads
+fills its 64 KB buffer and then blocks requests. Container runtimes, systemd and
+`| jq` read it; a wrapper script that collects output may not.
 
 **Fix:** Point the audit sink at a file:
 
@@ -787,9 +808,9 @@ fails.
 | Status | Meaning | Fix |
 |---|---|---|
 | `409` | Someone created the name between stage and commit | Re-run |
-| `404` naming staging | The commit carried `assert-create` but nothing was staged | Usually a connection reused across a restart; re-run |
 | `404` naming the namespace | The namespace was dropped while staged | Recreate the namespace |
-| `400` | The metadata or updates were rejected | The message names the schema or location at fault |
+| `400` saying it carries no schema | The client's commit does not describe the table it creates | Update the client library |
+| `400` otherwise | The metadata or updates were rejected | The message names the schema or location at fault |
 
 Uncommitted staged tables reserve nothing and need no cleanup.
 
@@ -838,8 +859,9 @@ See [what determines your latency](@/docs/benchmarks.md#what-determines-your-lat
 
 ### Memory grows
 
-With the embedded catalog, idempotency receipts are held in memory for 24 hours, so
-many keyed mutations take space. On Postgres they are stored in the database.
+It levels off. Table metadata is cached up to 64 MiB, and with the embedded catalog
+[idempotency receipts](@/docs/api.md#how-long-a-result-is-kept) up to 128 MiB. A scan
+plan over a large table needs its manifests in memory while it runs.
 
 ---
 

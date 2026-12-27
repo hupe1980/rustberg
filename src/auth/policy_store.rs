@@ -37,7 +37,7 @@ use std::fmt::Debug;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 /// One revision of the policy set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,13 +102,22 @@ pub trait PolicyStore: Debug + Send + Sync {
     /// The newest revision, or `None` when policy has never been written.
     async fn current(&self) -> Result<Option<PolicyRevision>>;
 
-    /// Appends `source` as a new revision and returns it.
+    /// Appends `source` as the revision after `after` (0 for the first one)
+    /// and returns it.
+    ///
+    /// Checked where it is written, so of two replicas changing one revision
+    /// exactly one succeeds.
     ///
     /// Always appends, even when the content is unchanged from the current
     /// revision: the log records *that someone made a change*, and swallowing a
     /// no-op write would erase the fact that an operator touched policy at all.
+    ///
+    /// # Errors
+    ///
+    /// [`replaced`] when `after` is not the newest revision.
     async fn append(
         &self,
+        after: u64,
         source: &str,
         author: &str,
         note: Option<&str>,
@@ -119,6 +128,14 @@ pub trait PolicyStore: Debug + Send + Sync {
 
     /// One revision by sequence, or `None` when there is no such revision.
     async fn get(&self, sequence: u64) -> Result<Option<PolicyRevision>>;
+}
+
+/// The refusal of a change made against a revision that is no longer the newest.
+pub fn replaced(after: u64) -> AppError {
+    AppError::CommitConflict(format!(
+        "This change was made against revision {after}, which is no longer the newest. Nothing \
+         was changed; review it against the current rules."
+    ))
 }
 
 /// A stable identifier for policy text.

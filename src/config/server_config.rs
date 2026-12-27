@@ -62,6 +62,12 @@ pub struct ServerConfig {
     #[serde(default = "default_port")]
     pub port: u16,
 
+    /// The operator's tenant: only its callers may administer policy, and a
+    /// credential that names no tenant belongs to it. Unset is `default`, or
+    /// whatever `--tenant-id` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+
     /// Authentication configuration
     #[serde(default)]
     pub auth: AuthConfig,
@@ -129,6 +135,7 @@ impl Default for ServerConfig {
             ui: UiConfig::default(),
             trusted_proxies: Vec::new(),
             shutdown_delay_seconds: 0,
+            tenant_id: None,
         }
     }
 }
@@ -646,7 +653,9 @@ pub struct SigningConfig {
     /// Region to sign for when a client does not name one.
     ///
     /// A client normally sends the region it resolved, and that value is used.
-    /// This is the fallback for clients that send an empty one.
+    /// This is the fallback for clients that send none, and the region of the
+    /// URLs a scan plan pre-signs. Defaults to `s3.region` of
+    /// `[storage.properties]`, then `credentials.aws.region`, then `us-east-1`.
     #[serde(default)]
     pub region: Option<String>,
 
@@ -662,31 +671,22 @@ pub struct SigningConfig {
     #[serde(default = "default_presign_ttl_seconds")]
     pub presign_ttl_seconds: u64,
 
-    /// How to read a bucket out of a request URI: `auto`, `path` or
-    /// `virtual-host`.
+    /// The S3 endpoint requests are signed for, as `http://host:port` or
+    /// `https://host:port`; a bare host means HTTPS.
     ///
-    /// `auto` recognises AWS's own hostnames and falls back to path style for
-    /// anything else, which is what MinIO, Ceph and R2 deployments use. Set it
-    /// explicitly when a custom endpoint serves virtual-host style, because
-    /// guessing wrong here fails **closed** — the bucket is read from the wrong
-    /// place, the location does not match the table, and the request is
-    /// refused rather than mis-signed.
-    #[serde(default = "default_url_style")]
-    pub url_style: String,
-
-    /// Host of a custom S3 endpoint, when one is used. Prefix it with
-    /// `http://` for an endpoint without TLS (MinIO or RustFS on a private
-    /// network): the pre-signed URLs a restricted scan plan returns use that
-    /// scheme. A bare host means HTTPS.
-    ///
-    /// Lets `auto` tell `minio:9000/bucket/key` (path style) from
-    /// `bucket.minio:9000/key` (virtual-host style) on the same endpoint.
+    /// Defaults to `s3.endpoint` of `[storage.properties]`, and without that to
+    /// AWS. Set it when clients reach the store under another name than this
+    /// server does. Requests to any other host are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint_host: Option<String>,
-}
+    pub endpoint: Option<String>,
 
-fn default_url_style() -> String {
-    "auto".to_string()
+    /// Whether that endpoint takes the bucket in the path (`host/bucket/key`)
+    /// rather than in the host (`bucket.host/key`).
+    ///
+    /// Defaults to `s3.path-style-access` of `[storage.properties]`, and without
+    /// that to `true`, which is what MinIO, Ceph and R2 serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_style: Option<bool>,
 }
 
 impl Default for SigningConfig {
@@ -694,8 +694,8 @@ impl Default for SigningConfig {
         Self {
             enabled: false,
             region: None,
-            url_style: default_url_style(),
-            endpoint_host: None,
+            endpoint: None,
+            path_style: None,
             presign_ttl_seconds: default_presign_ttl_seconds(),
         }
     }
@@ -841,14 +841,17 @@ pub struct TlsConfigFile {
 pub struct StorageConfig {
     /// Where the catalog database lives.
     ///
-    /// - `file:///path/to/dir` — a directory holding `catalog.redb` (default)
+    /// - `file:///path/to/dir` — a directory holding `catalog.redb`
     /// - `postgres://…` — a shared catalog, for more than one replica
     /// - `memory://` — ephemeral, discarded on shutdown; for tests only
     ///
+    /// There is no default: a server that is not told where its catalog lives
+    /// does not start, except in development mode, where it is ephemeral.
+    ///
     /// Object-store URLs are for the *warehouse*, and are rejected here: see
     /// [`warehouse_location`](Self::warehouse_location).
-    #[serde(default = "default_catalog_url")]
-    pub catalog_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_url: Option<String>,
 
     /// Warehouse location for table data and metadata.
     ///
@@ -900,16 +903,12 @@ fn default_location_scope() -> String {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            catalog_url: default_catalog_url(),
+            catalog_url: None,
             warehouse_location: None,
             location_scope: default_location_scope(),
             properties: HashMap::new(),
         }
     }
-}
-
-fn default_catalog_url() -> String {
-    "file:///var/lib/rustberg/data".to_string()
 }
 
 /// Rate limiting configuration from file.
@@ -1178,57 +1177,6 @@ impl RustbergConfig {
 
         Ok(())
     }
-
-    /// Serializes configuration to TOML.
-    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
-        toml::to_string_pretty(self)
-    }
-
-    /// Generates a sample configuration file.
-    pub fn sample() -> String {
-        let sample = Self {
-            server: ServerConfig {
-                host: "0.0.0.0".to_string(),
-                port: 8000,
-                auth: AuthConfig::default(),
-                cors: CorsConfig::default(),
-                ui: UiConfig::default(),
-                trusted_proxies: Vec::new(),
-                shutdown_delay_seconds: 0,
-            },
-            tls: TlsConfigFile {
-                cert_path: Some("/path/to/cert.pem".to_string()),
-                key_path: Some("/path/to/key.pem".to_string()),
-                insecure_http: false,
-            },
-            storage: StorageConfig {
-                location_scope: default_location_scope(),
-                catalog_url: default_catalog_url(),
-                warehouse_location: Some("s3://my-bucket/warehouse".to_string()),
-                properties: HashMap::from([
-                    ("s3.region".to_string(), "us-east-1".to_string()),
-                    (
-                        "s3.access-key-id".to_string(),
-                        "env:RUSTBERG_S3_ACCESS_KEY_ID".to_string(),
-                    ),
-                ]),
-            },
-            rate_limit: RateLimitConfigFile::default(),
-            logging: LoggingConfig::default(),
-            audit: AuditConfig::default(),
-            // The sample ships vending off. It needs a real role ARN or key
-            // file, and a sample that looks configured but names a role nobody
-            // owns fails at startup for a reason the operator did not choose.
-            events: None,
-            grants: GrantsConfig::default(),
-            credentials: CredentialsConfig::default(),
-            // No mounts in the sample: federation is opt-in, and a sample
-            // naming catalogs nobody has would fail at startup.
-            mount: std::collections::HashMap::new(),
-        };
-
-        sample.to_toml().unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -1252,7 +1200,7 @@ mod tests {
     fn plain_storage_properties_pass_through() {
         let storage = StorageConfig {
             location_scope: default_location_scope(),
-            catalog_url: default_catalog_url(),
+            catalog_url: None,
             warehouse_location: None,
             properties: HashMap::from([
                 (
@@ -1278,7 +1226,7 @@ mod tests {
     fn an_env_property_is_read_from_the_environment() {
         let storage = StorageConfig {
             location_scope: default_location_scope(),
-            catalog_url: default_catalog_url(),
+            catalog_url: None,
             warehouse_location: None,
             properties: HashMap::from([(
                 "s3.access-key-id".to_string(),
@@ -1301,7 +1249,7 @@ mod tests {
     fn a_missing_env_property_names_itself_and_its_setting() {
         let storage = StorageConfig {
             location_scope: default_location_scope(),
-            catalog_url: default_catalog_url(),
+            catalog_url: None,
             warehouse_location: None,
             properties: HashMap::from([(
                 "s3.secret-access-key".to_string(),
@@ -1342,6 +1290,7 @@ mod tests {
         let config = ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 9000,
+            tenant_id: None,
             shutdown_delay_seconds: 0,
             auth: AuthConfig {
                 policy_file: None,
@@ -1397,7 +1346,10 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 9000);
         assert!(config.tls.insecure_http);
-        assert!(config.storage.catalog_url.starts_with("file://"));
+        assert_eq!(
+            config.storage.catalog_url.as_deref(),
+            Some("file:///tmp/rustberg")
+        );
         assert_eq!(config.rate_limit.requests_per_second, 50);
         assert_eq!(config.logging.level, "debug");
     }
@@ -1451,23 +1403,32 @@ mod tests {
         }
     }
 
+    /// A commented setting in the example is a promise too: uncommenting one is
+    /// how it is meant to be used.
     #[test]
-    fn test_rustberg_config_sample() {
-        let sample = RustbergConfig::sample();
-        assert!(sample.contains("[server]"));
-        assert!(sample.contains("[tls]"));
-        assert!(sample.contains("[storage]"));
+    fn every_commented_setting_in_the_example_exists() {
+        let example = include_str!("../../config.example.toml");
+        let (mut toml, mut settings) = (String::new(), 0);
+        for line in example.lines() {
+            let line = line.strip_prefix("# ").unwrap_or(line);
+            let is_setting = line.starts_with('[')
+                || line.split_once('=').is_some_and(|(name, _)| {
+                    let name = name.trim().trim_matches('"');
+                    !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+                });
+            if is_setting {
+                toml.push_str(line);
+                toml.push('\n');
+                settings += 1;
+            }
+        }
+        assert!(settings > 60, "{settings}");
+        toml::from_str::<RustbergConfig>(&toml).unwrap_or_else(|e| panic!("{e}\n{toml}"));
     }
 
-    #[test]
-    fn test_rustberg_config_roundtrip() {
-        let config = RustbergConfig::default();
-        let toml_str = config.to_toml().unwrap();
-        let parsed = RustbergConfig::parse_str(&toml_str).unwrap();
-
-        assert_eq!(config.server.host, parsed.server.host);
-        assert_eq!(config.server.port, parsed.server.port);
-    }
     // ── API keys from configuration ──────────────────────────────────────
 
     #[test]
@@ -1670,14 +1631,15 @@ key_env = "RUSTBERG_KEY_CI"
         assert!(err.to_string().contains("backend"), "{err}");
     }
 
-    /// An unset `[storage]` section must still name a durable path. If it
-    /// defaulted to nothing, the server would fall back to a temp catalog and
-    /// lose every table on restart.
+    /// A file that names no catalog says so. A default path here would be
+    /// indistinguishable from one the operator chose, and `--dev` would write
+    /// its ephemeral catalog there.
     #[test]
-    fn storage_defaults_to_a_durable_path() {
+    fn a_file_that_names_no_catalog_has_none() {
         let config = RustbergConfig::parse_str("[server]\nport = 8000\n").unwrap();
-        assert_eq!(config.storage.catalog_url, "file:///var/lib/rustberg/data");
+        assert_eq!(config.storage.catalog_url, None);
     }
+
     /// Every optional feature is checked on its own in CI.
     ///
     /// The workflow's matrix is a hand-written list — a GitHub Actions matrix

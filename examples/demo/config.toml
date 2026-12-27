@@ -2,6 +2,8 @@
 [server]
 host = "0.0.0.0"
 port = 8000
+# alice administers policy, so the operator's tenant is hers.
+tenant_id = "acme"
 
 [server.auth]
 policy_file = "/etc/rustberg/policies.cedar"
@@ -39,7 +41,4 @@ provider = "none"
 
 [credentials.signing]
 enabled             = true
-region              = "us-east-1"
-url_style           = "path"
-endpoint_host       = "http://s3:9000"
 presign_ttl_seconds = 900

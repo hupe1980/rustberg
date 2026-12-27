@@ -66,6 +66,7 @@
     node.open = open ?? !node.open;
     if (node.open && !node.loaded && !node.loading) {
       node.loading = true;
+      node.error = undefined;
       try {
         const [children, tables, views] = await Promise.all([
           listNamespaces(ns),

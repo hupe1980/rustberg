@@ -864,3 +864,44 @@ async fn concurrent_changes_to_one_revision_install_exactly_once() {
         "{statuses:?}"
     );
 }
+
+/// A row filter and a mask say what a caller may not know. The rules name both,
+/// and have no rows to filter, so a permit that restricts does not open them —
+/// written the ordinary way, over everything in the tenant.
+#[tokio::test]
+async fn a_restricted_reader_cannot_read_the_rules() {
+    let (admin_key, admin) = key("admin", "admin");
+    let (analyst_key, analyst) = key("bob", "analyst");
+    let app = App::builder()
+        .with_warehouse_location("memory://test")
+        .with_default_tenant_id("acme")
+        .with_policies(format!(
+            r#"{ADMIN_POLICIES}
+            @column_mask("ssn")
+            permit(
+              principal in Rustberg::Group::"analyst",
+              action in [Rustberg::Action::"Read", Rustberg::Action::"List"],
+              resource
+            ) when {{ resource.tenant == principal.tenant }};"#
+        ))
+        .with_api_keys(vec![admin_key, analyst_key])
+        .build()
+        .await
+        .expect("build app");
+
+    for (method, uri, body) in [
+        (Method::GET, "/management/v1/policies", None),
+        (Method::GET, "/management/v1/policies/history", None),
+        (Method::GET, "/management/v1/policies/revisions/1", None),
+        (
+            Method::POST,
+            "/management/v1/policies/impact",
+            Some(json!({ "source": ADMIN_POLICIES })),
+        ),
+    ] {
+        let (status, answer) = send(&app, method.clone(), uri, &analyst, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {answer}");
+        let (status, answer) = send(&app, method.clone(), uri, &admin, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {uri}: {answer}");
+    }
+}

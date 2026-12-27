@@ -175,6 +175,12 @@ crash-loop with an error only visible in its logs.
 {{- if and (gt $replicas 1) (not (include "rustberg.hasCredentials" .)) -}}
 {{- fail "More than one replica needs configured credentials: without them each pod mints its own admin key, and a key from one is refused by the others. Configure [[server.auth.api_keys]] or [server.auth.jwt] in rustberg.config, or run one replica." -}}
 {{- end -}}
+{{- if and .Values.ingress.enabled (not (regexMatch `(?m)^\s*trusted_proxies\s*=\s*\[\s*["'\n]` $config)) -}}
+{{- fail "ingress.enabled needs [server] trusted_proxies in rustberg.config, for example [\"10.0.0.0/8\"]: the range the ingress controller's pods run in. Without it every client has the ingress's address, so they share one rate limit and one lockout." -}}
+{{- end -}}
+{{- if lt (int .Values.shutdown.terminationGracePeriodSeconds) (add 60 (int .Values.shutdown.drainDelaySeconds) | int) -}}
+{{- fail "shutdown.terminationGracePeriodSeconds must be at least shutdown.drainDelaySeconds + 60, or the pod is killed while it drains." -}}
+{{- end -}}
 {{- if and .Values.rustberg.server.tls.enabled (not .Values.rustberg.server.tls.certSecretName) -}}
 {{- fail "rustberg.server.tls.enabled needs rustberg.server.tls.certSecretName, a kubernetes.io/tls Secret." -}}
 {{- end -}}

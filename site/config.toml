@@ -6,8 +6,6 @@ author = "hupe1980"
 
 compile_sass = true
 build_search_index = true
-generate_feeds = true
-feed_filenames = ["atom.xml"]
 
 # Every page is written as one document; `taxonomies` would add index pages
 # nobody links to.

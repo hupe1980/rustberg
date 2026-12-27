@@ -14,6 +14,7 @@
 pub mod capabilities;
 pub mod federated;
 pub mod file_io;
+mod initial;
 mod metadata_file;
 mod native;
 pub mod purge;
@@ -28,15 +29,16 @@ pub mod v1;
 
 use axum::Router;
 
-pub use capabilities::{Capabilities, Capability};
+pub use capabilities::Capabilities;
 pub use federated::{FederatedCatalog, Mount};
 pub use redb::RedbCatalog;
 pub use rest::RestCatalog;
 pub use session::Session;
 pub use store::{
-    CatalogClosed, CatalogStore, DEFAULT_PAGE_SIZE, Entry, MAX_PAGE_SIZE, Page, PageRequest,
-    StorageHealthStatus, TableCommit, UnreachableStore,
+    CatalogStore, CatalogUnavailable, DEFAULT_PAGE_SIZE, Entry, MAX_PAGE_SIZE, Page, PageRequest,
+    StorageHealthStatus, TableCommit,
 };
+pub use v1::pagination::FilteredPage;
 
 #[cfg(feature = "catalog-postgres")]
 pub use postgres::PostgresCatalog;

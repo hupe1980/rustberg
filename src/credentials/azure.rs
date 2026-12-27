@@ -2,18 +2,13 @@
 //!
 //! # Why this is not an account key
 //!
-//! The obvious Azure implementation is to hand the client `adls.account-key`.
-//! That is not vending, and it is worse than declining: an account key grants
-//! full control of the *entire storage account* — every container, every blob,
-//! delete included — to anyone permitted to read one table. It cannot be scoped,
-//! and it does not expire.
+//! An `adls.account-key` gives full control of the *entire storage account*, cannot
+//! be scoped and does not expire.
 //!
-//! A **user-delegation SAS** is the real thing. It is signed with a key Azure
-//! issues through Microsoft Entra, carries an explicit expiry, and is scoped to
-//! a path prefix. The permissions it grants are the *intersection* of what the
-//! SAS says and what the Entra principal is allowed by RBAC, so a SAS can only
-//! ever narrow the server's own rights — never widen them. That is the same
-//! downgrade-only property the S3 session policy provides.
+//! A **user-delegation SAS** is signed with a key Azure issues through Microsoft
+//! Entra, expires, and is scoped to a path prefix. It grants the *intersection* of
+//! what it says and what RBAC allows the principal, so it can only narrow the
+//! server's own rights.
 //!
 //! # How a token is produced
 //!
@@ -50,6 +45,7 @@ use super::provider::{
     StorageCredential, StorageCredentialProvider, StorageCredentialRequest,
     StorageCredentialVendingError,
 };
+use crate::names::percent_encode;
 
 /// Storage service REST version these tokens are signed for.
 ///
@@ -370,19 +366,19 @@ impl AzureSasCredentialProvider {
 
         Ok([
             format!("sp={permissions}"),
-            format!("st={}", encode(&start)),
-            format!("se={}", encode(&expiry)),
-            format!("skoid={}", encode(&key.object_id)),
-            format!("sktid={}", encode(&key.tenant_id)),
-            format!("skt={}", encode(&key.start)),
-            format!("ske={}", encode(&key.expiry)),
-            format!("sks={}", encode(&key.service)),
-            format!("skv={}", encode(&key.version)),
+            format!("st={}", percent_encode(&start)),
+            format!("se={}", percent_encode(&expiry)),
+            format!("skoid={}", percent_encode(&key.object_id)),
+            format!("sktid={}", percent_encode(&key.tenant_id)),
+            format!("skt={}", percent_encode(&key.start)),
+            format!("ske={}", percent_encode(&key.expiry)),
+            format!("sks={}", percent_encode(&key.service)),
+            format!("skv={}", percent_encode(&key.version)),
             "spr=https".to_string(),
             format!("sv={SIGNED_VERSION}"),
             "sr=d".to_string(),
             format!("sdd={depth}"),
-            format!("sig={}", encode(&signature)),
+            format!("sig={}", percent_encode(&signature)),
         ]
         .join("&"))
     }
@@ -553,20 +549,6 @@ fn format_time(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// Percent-encodes a query parameter value.
-fn encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 #[async_trait]
 impl StorageCredentialProvider for AzureSasCredentialProvider {
     async fn vend_credentials(
@@ -603,17 +585,12 @@ impl StorageCredentialProvider for AzureSasCredentialProvider {
         let expiry = Utc::now() + Duration::seconds(self.config.duration_seconds);
         let sas = Self::build_sas(&location, &key, request.write_access, start, expiry)?;
 
-        let prefix = if location.path.is_empty() {
-            request.table_location.clone()
-        } else {
-            format!("{}/", request.table_location.trim_end_matches('/'))
-        };
-
-        Ok(vec![StorageCredential::adls(
-            prefix,
-            &location.account,
-            sas,
-        )])
+        Ok(vec![
+            StorageCredential::adls(request.prefix(), &location.account, sas).expiring(
+                &format!("adls.sas-token-expires-at-ms.{}", location.account),
+                Some(expiry.timestamp_millis()),
+            ),
+        ])
     }
 
     fn supports_location(&self, location: &str) -> bool {

@@ -27,10 +27,18 @@
 //! location, passes every containment check, and publishes the object to the
 //! internet.
 //!
-//! So the signed set is an **allowlist** — object access, multipart upload,
-//! `DeleteObjects`, `ListObjectsV2` — and the access-granting headers
-//! (`x-amz-acl`, `x-amz-grant-*`) go with the refused sub-resources. A signature
-//! permits *this* request, never an unbounded set of later ones.
+//! So the signed set is an **allowlist** (`OPERATIONS`), and each entry closes
+//! what the operation may carry: its query parameters and its `x-amz-*` headers.
+//! S3 keeps adding both — `?renameObject` arrived long after `?acl` — and a
+//! refusal list signs each new one unread until somebody notices.
+//!
+//! # The host is part of the address
+//!
+//! S3 finds the bucket in the host, and takes a host it does not know as the
+//! *name* of a bucket. So `https://private-bucket/wh/db/t/x` is bucket `wh` read
+//! as path style and `private-bucket` as S3 reads it. Only AWS's own S3 hosts and
+//! the configured endpoint are read at all, and the signature covers the host of
+//! the URI that was checked, never a `Host` header the client sent beside it.
 //!
 //! # The locations are not always in the path
 //!
@@ -64,11 +72,13 @@ use crate::app::AppState;
 use crate::auth::{Action, AuthenticatedPrincipal, RequestFacts};
 use crate::credentials::{HeaderMultiMap, SignRequest, SigningError};
 use crate::error::{AppError, Result};
+use crate::names::percent_encode;
 
 /// Largest `DeleteObjects` body accepted, in bytes.
 ///
-/// S3 caps one call at a thousand keys, which is comfortably inside this.
-const MAX_BODY: usize = 64 * 1024;
+/// S3 takes a thousand keys of up to 1024 bytes in one call; this fits them with
+/// the markup around them.
+const MAX_BODY: usize = 2 * 1024 * 1024;
 
 /// `RemoteSignRequest`.
 #[derive(Debug, Deserialize)]
@@ -145,35 +155,81 @@ struct Addressed {
     prefixes: bool,
 }
 
-/// How a bucket is read out of a request URI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UrlStyle {
-    /// AWS hostnames are recognised; anything else is path style.
-    Auto,
-    /// `host/bucket/key`.
-    Path,
-    /// `bucket.host/key`.
-    VirtualHost,
+/// A custom S3 endpoint: MinIO, Ceph, R2 or a private AWS endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageEndpoint {
+    /// Scheme, host and port, without a trailing slash.
+    url: reqwest::Url,
+    /// Whether the bucket goes in the host (`bucket.host/key`) rather than in
+    /// the path (`host/bucket/key`).
+    virtual_host: bool,
 }
 
-impl UrlStyle {
-    /// Parses the configured value. Anything unrecognised is a startup failure
-    /// rather than a silent fallback.
+impl StorageEndpoint {
+    /// Reads a configured endpoint. A bare host means HTTPS.
     ///
     /// # Errors
     ///
-    /// [`AppError::Internal`] naming the accepted values.
-    pub fn parse(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "path" | "path-style" => Ok(Self::Path),
-            "virtual-host" | "virtual" | "vhost" => Ok(Self::VirtualHost),
-            other => Err(AppError::Internal(format!(
-                "Unknown credentials.signing.url_style '{other}'. Valid values are 'auto', \
-                 'path' and 'virtual-host'."
-            ))),
-        }
+    /// [`AppError::Internal`] for anything but a scheme, a host and a port. An
+    /// endpoint read approximately would refuse every request, or sign for a
+    /// host nobody configured.
+    pub fn parse(configured: &str, virtual_host: bool) -> Result<Self> {
+        let configured = configured.trim();
+        let spelled = if configured.contains("://") {
+            configured.to_string()
+        } else {
+            format!("https://{configured}")
+        };
+        reqwest::Url::parse(&spelled)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some_and(|host| !host.is_empty())
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && !has_userinfo(url)
+            })
+            .map(|url| Self { url, virtual_host })
+            .ok_or_else(|| {
+                AppError::Internal(format!(
+                    "The S3 endpoint '{configured}' is not of the form 'http://host:port' or \
+                     'https://host:port'."
+                ))
+            })
     }
+
+    /// Where `url` carries its bucket, or `None` when it is not this endpoint.
+    ///
+    /// `bucket.host` is accepted only when the configuration says this endpoint
+    /// serves it. One that does not reads the bucket from the path whatever the
+    /// host says, so taking it from the host would check one bucket and sign for
+    /// another.
+    fn bucket_in(&self, url: &reqwest::Url) -> Option<BucketIn> {
+        if url.port_or_known_default() != self.url.port_or_known_default() {
+            return None;
+        }
+        let (host, own) = (url.host_str()?, self.url.host_str()?);
+        if host == own {
+            return Some(BucketIn::Path);
+        }
+        let bucket = host.strip_suffix(own)?.strip_suffix('.')?;
+        (self.virtual_host && !bucket.is_empty()).then(|| BucketIn::Host(bucket.to_string()))
+    }
+}
+
+/// Where a request URL carries its bucket.
+#[derive(Debug, PartialEq, Eq)]
+enum BucketIn {
+    /// `bucket.host/key`, with the bucket.
+    Host(String),
+    /// `host/bucket/key`.
+    Path,
+}
+
+/// Whether a URL names a user or a password.
+fn has_userinfo(url: &reqwest::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
 /// Everything the endpoint needs to know about how storage is addressed.
@@ -181,15 +237,10 @@ impl UrlStyle {
 pub struct SigningEndpointConfig {
     /// Whether the endpoint is served at all.
     pub enabled: bool,
-    /// How to read a bucket out of a URI.
-    pub url_style: Option<UrlStyle>,
-    /// Host of a custom S3 endpoint, when one is used — bare, without a scheme.
-    pub endpoint_host: Option<String>,
-    /// Whether that endpoint speaks TLS. `false` only when the configuration
-    /// spelled it `http://…`; a pre-signed URL is fetched with this scheme.
-    pub endpoint_tls: bool,
+    /// A custom S3 endpoint. Without one, only AWS's own hosts are signed for.
+    pub endpoint: Option<StorageEndpoint>,
     /// Region used when a client sends none.
-    pub fallback_region: Option<String>,
+    pub region: String,
     /// How long a pre-signed URL in a scan plan stays valid.
     ///
     /// Short on purpose. A pre-signed URL carries its authorisation *in the
@@ -200,34 +251,56 @@ pub struct SigningEndpointConfig {
     pub presign_ttl: std::time::Duration,
 }
 
+/// The region AWS itself falls back to.
+const DEFAULT_REGION: &str = "us-east-1";
+
+impl SigningEndpointConfig {
+    /// Reads `[credentials.signing]`, taking what it leaves out from the
+    /// properties this server reaches the same store with.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::Internal`] for an endpoint that is not a scheme, host and port.
+    pub fn new(
+        config: &crate::config::server_config::SigningConfig,
+        storage: &std::collections::HashMap<String, String>,
+        aws_region: Option<&str>,
+    ) -> Result<Self> {
+        let path_style = config.path_style.unwrap_or_else(|| {
+            storage
+                .get("s3.path-style-access")
+                .is_none_or(|value| !value.trim().eq_ignore_ascii_case("false"))
+        });
+        let region = [
+            config.region.as_deref(),
+            storage.get("s3.region").map(String::as_str),
+            aws_region,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|region| !region.trim().is_empty());
+
+        Ok(Self {
+            enabled: config.enabled,
+            endpoint: config
+                .endpoint
+                .as_ref()
+                .or_else(|| storage.get("s3.endpoint"))
+                .map(|endpoint| StorageEndpoint::parse(endpoint, !path_style))
+                .transpose()?,
+            region: region.unwrap_or(DEFAULT_REGION).to_string(),
+            presign_ttl: std::time::Duration::from_secs(config.presign_ttl_seconds),
+        })
+    }
+}
+
 impl Default for SigningEndpointConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            url_style: None,
-            endpoint_host: None,
-            endpoint_tls: true,
-            fallback_region: None,
+            endpoint: None,
+            region: DEFAULT_REGION.to_string(),
             presign_ttl: std::time::Duration::from_secs(900),
-        }
-    }
-}
-
-impl SigningEndpointConfig {
-    /// Splits a configured endpoint into its host and whether it speaks TLS.
-    ///
-    /// `http://minio:9000` is a plain-HTTP endpoint; `https://…` and a bare
-    /// host are TLS, so a configuration written before the scheme was accepted
-    /// means what it always meant.
-    #[must_use]
-    pub fn split_endpoint(configured: Option<&str>) -> (Option<String>, bool) {
-        match configured.map(str::trim) {
-            None | Some("") => (None, true),
-            Some(value) => match value.split_once("://") {
-                Some(("http", host)) => (Some(host.trim_end_matches('/').to_string()), false),
-                Some((_, host)) => (Some(host.trim_end_matches('/').to_string()), true),
-                None => (Some(value.trim_end_matches('/').to_string()), true),
-            },
         }
     }
 }
@@ -241,9 +314,9 @@ impl SigningEndpointConfig {
 ///
 /// Three shapes, decided by configuration rather than guessed:
 ///
-/// - a custom `endpoint_host` with path style — `https://host/bucket/key`, which
-///   is MinIO and most S3-compatible stores;
-/// - a custom `endpoint_host` with virtual-host style — `https://bucket.host/key`;
+/// - a custom endpoint, `https://host/bucket/key`, which is MinIO and most
+///   S3-compatible stores;
+/// - a custom endpoint with virtual hosts, `https://bucket.host/key`;
 /// - no custom endpoint — AWS's own `https://bucket.s3.region.amazonaws.com/key`.
 ///
 /// `None` for anything that is not an object in S3, because that is the only
@@ -258,19 +331,27 @@ pub fn object_url(location: &str, region: &str, config: &SigningEndpointConfig) 
     // everything else that is not URL-safe must not.
     let encoded: String = key
         .split('/')
-        .map(encode_path_segment)
+        .map(percent_encode)
         .collect::<Vec<_>>()
         .join("/");
 
-    let scheme = if config.endpoint_tls { "https" } else { "http" };
-    let url = match (config.endpoint_host.as_deref(), config.url_style) {
-        (Some(host), Some(UrlStyle::VirtualHost)) => {
-            format!("{scheme}://{bucket}.{host}/{encoded}")
+    Some(match &config.endpoint {
+        Some(endpoint) => {
+            let (scheme, host) = (endpoint.url.scheme(), endpoint.url.host_str()?);
+            let port = endpoint.url.port().map(|port| format!(":{port}"));
+            let port = port.unwrap_or_default();
+            if endpoint.virtual_host {
+                format!("{scheme}://{bucket}.{host}{port}/{encoded}")
+            } else {
+                format!("{scheme}://{host}{port}/{bucket}/{encoded}")
+            }
         }
-        (Some(host), _) => format!("{scheme}://{host}/{bucket}/{encoded}"),
-        (None, _) => format!("https://{bucket}.s3.{region}.amazonaws.com/{encoded}"),
-    };
-    Some(url)
+        // China is a partition of its own, with its own domain.
+        None if region.starts_with("cn-") => {
+            format!("https://{bucket}.s3.{region}.amazonaws.com.cn/{encoded}")
+        }
+        None => format!("https://{bucket}.s3.{region}.amazonaws.com/{encoded}"),
+    })
 }
 
 /// What `LoadTableResult` tells a client about remote signing.
@@ -286,14 +367,8 @@ pub fn object_url(location: &str, region: &str, config: &SigningEndpointConfig) 
 /// URI. `remote-signing-config` alongside them is the current spelling, which
 /// newer clients prefer and older ones ignore.
 pub fn signing_config_for(namespace: &iceberg::NamespaceIdent, table: &str) -> RemoteSigningConfig {
-    let path = format!(
-        "v1/namespaces/{}/tables/{}/sign",
-        encode_path_segment(&namespace.join(&crate::names::PART_SEPARATOR.to_string())),
-        encode_path_segment(table)
-    );
-
     RemoteSigningConfig {
-        endpoint: path,
+        endpoint: crate::names::table_path(namespace, table, "sign"),
         properties: BTreeMap::new(),
         headers: HeaderMultiMap::new(),
     }
@@ -309,20 +384,6 @@ pub struct RemoteSigningConfig {
     pub properties: BTreeMap<String, String>,
     /// Static headers the client must send to the sign endpoint.
     pub headers: HeaderMultiMap,
-}
-
-/// Percent-encodes everything a path segment may not carry literally.
-fn encode_path_segment(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
 }
 
 /// `POST …/tables/{table}/sign`
@@ -508,82 +569,304 @@ fn pick_region<'a>(requested: &'a str, config: &'a SigningEndpointConfig) -> &'a
     if !requested.trim().is_empty() {
         return requested;
     }
-    config.fallback_region.as_deref().unwrap_or("us-east-1")
+    &config.region
 }
 
 // ============================================================================
 // Resolving what a request addresses
 // ============================================================================
 
-/// S3 sub-resources this endpoint knows how to authorize.
-///
-/// `delete` and `uploads` are flags; `uploadId` carries the id of a multipart
-/// upload already in progress. Each names an operation whose effect is confined
-/// to the object or objects the containment check below resolves.
-const ALLOWED_SUBRESOURCES: &[&str] = &["delete", "uploads", "uploadId"];
+/// Where an operation finds the objects it touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Address {
+    /// The key in the path.
+    Object,
+    /// The key in the path, and the one [`COPY_SOURCE_HEADER`] names.
+    Copy,
+    /// The bucket in the path; the keys in the body.
+    Body,
+    /// The bucket in the path; the prefix in the query string.
+    Prefix,
+}
 
-/// S3 sub-resources this endpoint refuses.
+/// One S3 operation this endpoint signs, and everything it may carry.
 ///
-/// Every one of them turns a request on an object into a request *about* an
-/// object: who may read it (`acl`, `policy`, `ownershipControls`), how long it
-/// survives (`retention`, `legal-hold`, `object-lock`, `lifecycle`), what it
-/// costs (`requestPayment`, `restore`, `intelligent-tiering`), or what leaves
-/// the bucket (`replication`, `notification`, `logging`, `inventory`).
-///
-/// Listed explicitly rather than derived by refusing every unknown parameter:
-/// clients and SDKs add ordinary query parameters of their own — `x-id`,
-/// response-header overrides, list continuation tokens — and refusing those
-/// would break working deployments for no safety gained. What matters is the
-/// set S3 itself dispatches on, and that set is closed and documented.
-const REFUSED_SUBRESOURCES: &[&str] = &[
-    "accelerate",
-    "acl",
-    "analytics",
-    "attributes",
-    "cors",
-    "encryption",
-    "intelligent-tiering",
-    "inventory",
-    "legal-hold",
-    "lifecycle",
-    "location",
-    "logging",
-    "metrics",
-    "notification",
-    "object-lock",
-    "ownershipControls",
-    "policy",
-    "policyStatus",
-    "publicAccessBlock",
-    "replication",
-    "requestPayment",
-    "restore",
-    "retention",
-    "select",
-    "tagging",
-    "torrent",
-    "versioning",
-    "versions",
-    "website",
+/// Names in `query` and `headers` ending in `*` match by prefix. Header names
+/// here are without the `x-amz-` they all share.
+struct Operation {
+    /// S3's name for it.
+    name: &'static str,
+    methods: &'static [&'static str],
+    address: Address,
+    does: SignedOp,
+    /// Parameters S3 tells this operation apart by. All must be present.
+    selects: &'static [&'static str],
+    /// Further parameters it may carry.
+    query: &'static [&'static str],
+    /// `x-amz-*` headers it may carry, beside [`COMMON_HEADERS`].
+    headers: &'static [&'static str],
+}
+
+/// `x-amz-*` headers any request may carry: how it is authenticated, who pays
+/// for it, and how an SDK describes itself. None changes what the request does.
+const COMMON_HEADERS: &[&str] = &[
+    "content-sha256",
+    "date",
+    "expected-bucket-owner",
+    "request-payer",
+    "sdk-checksum-algorithm",
+    "security-token",
+    "te",
+    "user-agent",
 ];
 
-/// Request headers this endpoint refuses to sign.
+/// Every operation this endpoint signs.
 ///
-/// `x-amz-acl` and the `x-amz-grant-*` family hand access to somebody who never
-/// went through this server at all — `x-amz-acl: public-read` on an object
-/// inside the table location passes every containment check and publishes the
-/// file to the internet. A signature authorizes one request; it must never
-/// authorize an unbounded set of future ones.
-///
-/// The `x-amz-object-lock-*` headers set on an upload what the refused
-/// `retention` and `legal-hold` sub-resources set afterwards: an object the
-/// catalog then cannot purge. The bypass header is the same permission reversed.
-fn is_refused_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name == "x-amz-acl"
-        || name == "x-amz-bypass-governance-retention"
-        || name.starts_with("x-amz-grant-")
-        || name.starts_with("x-amz-object-lock-")
+/// What is missing is missing on purpose. `x-amz-acl` and `x-amz-grant-*` hand
+/// the object to somebody who never went through this catalog;
+/// `x-amz-object-lock-*` and `x-amz-bypass-governance-retention` decide whether
+/// the catalog can still purge it; `x-amz-rename-source` names a second object
+/// under another key. A signature authorizes one request, never an unbounded set
+/// of later ones.
+const OPERATIONS: &[Operation] = &[
+    Operation {
+        name: "ListObjectsV2",
+        methods: &["GET"],
+        address: Address::Prefix,
+        does: SignedOp::Read,
+        selects: &["list-type"],
+        query: &[
+            "continuation-token",
+            "delimiter",
+            "encoding-type",
+            "fetch-owner",
+            "max-keys",
+            "prefix",
+            "start-after",
+        ],
+        headers: &["optional-object-attributes"],
+    },
+    Operation {
+        name: "DeleteObjects",
+        methods: &["POST"],
+        address: Address::Body,
+        does: SignedOp::Write,
+        selects: &["delete"],
+        query: &[],
+        headers: &["checksum-*"],
+    },
+    Operation {
+        name: "ListParts",
+        methods: &["GET"],
+        address: Address::Object,
+        does: SignedOp::Read,
+        selects: &["uploadId"],
+        query: &["max-parts", "part-number-marker"],
+        headers: &["server-side-encryption-customer-*"],
+    },
+    Operation {
+        name: "GetObject",
+        methods: &["GET", "HEAD"],
+        address: Address::Object,
+        does: SignedOp::Read,
+        selects: &[],
+        query: &[
+            "partNumber",
+            "response-cache-control",
+            "response-content-disposition",
+            "response-content-encoding",
+            "response-content-language",
+            "response-content-type",
+            "response-expires",
+            "versionId",
+        ],
+        headers: &["checksum-mode", "server-side-encryption-customer-*"],
+    },
+    Operation {
+        name: "UploadPartCopy",
+        methods: &["PUT"],
+        address: Address::Copy,
+        does: SignedOp::Write,
+        selects: &["partNumber", "uploadId"],
+        query: &[],
+        headers: &[
+            "copy-source*",
+            "server-side-encryption-customer-*",
+            "source-expected-bucket-owner",
+        ],
+    },
+    Operation {
+        name: "UploadPart",
+        methods: &["PUT"],
+        address: Address::Object,
+        does: SignedOp::Write,
+        selects: &["partNumber", "uploadId"],
+        query: &[],
+        headers: &[
+            "checksum-*",
+            "decoded-content-length",
+            "server-side-encryption-customer-*",
+            "trailer",
+        ],
+    },
+    Operation {
+        name: "CopyObject",
+        methods: &["PUT"],
+        address: Address::Copy,
+        does: SignedOp::Write,
+        selects: &[],
+        query: &[],
+        headers: &[
+            "checksum-algorithm",
+            "copy-source*",
+            "meta-*",
+            "metadata-directive",
+            "server-side-encryption*",
+            "source-expected-bucket-owner",
+            "storage-class",
+            "tagging",
+            "tagging-directive",
+        ],
+    },
+    Operation {
+        name: "PutObject",
+        methods: &["PUT"],
+        address: Address::Object,
+        does: SignedOp::Write,
+        selects: &[],
+        query: &[],
+        headers: &[
+            "checksum-*",
+            "decoded-content-length",
+            "meta-*",
+            "server-side-encryption*",
+            "storage-class",
+            "tagging",
+            "trailer",
+        ],
+    },
+    Operation {
+        name: "CreateMultipartUpload",
+        methods: &["POST"],
+        address: Address::Object,
+        does: SignedOp::Write,
+        selects: &["uploads"],
+        query: &[],
+        headers: &[
+            "checksum-algorithm",
+            "checksum-type",
+            "meta-*",
+            "server-side-encryption*",
+            "storage-class",
+            "tagging",
+        ],
+    },
+    Operation {
+        name: "CompleteMultipartUpload",
+        methods: &["POST"],
+        address: Address::Object,
+        does: SignedOp::Write,
+        selects: &["uploadId"],
+        query: &[],
+        headers: &[
+            "checksum-*",
+            "mp-object-size",
+            "server-side-encryption-customer-*",
+        ],
+    },
+    Operation {
+        name: "AbortMultipartUpload",
+        methods: &["DELETE"],
+        address: Address::Object,
+        does: SignedOp::Write,
+        selects: &["uploadId"],
+        query: &[],
+        headers: &["if-match-initiated-time"],
+    },
+    Operation {
+        name: "DeleteObject",
+        methods: &["DELETE"],
+        address: Address::Object,
+        does: SignedOp::Write,
+        selects: &[],
+        query: &["versionId"],
+        headers: &["if-match-last-modified-time", "if-match-size"],
+    },
+];
+
+/// Whether `name` is in `list`, whose entries may end in `*`.
+fn listed(list: &[&str], name: &str) -> bool {
+    list.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => *entry == name,
+    })
+}
+
+impl Operation {
+    /// The operation S3 will take a request for.
+    ///
+    /// The first entry whose selectors are all present, which is why an
+    /// operation with selectors stands before the one without. Reading one too
+    /// few is safe: the parameter that would have told them apart is then not on
+    /// the operation's list, and [`Self::check`] refuses it.
+    fn of(
+        method: &str,
+        url: &reqwest::Url,
+        addresses_object: bool,
+        copies: bool,
+    ) -> Result<&'static Self> {
+        OPERATIONS
+            .iter()
+            .find(|operation| {
+                operation.methods.contains(&method)
+                    && addresses_object
+                        == matches!(operation.address, Address::Object | Address::Copy)
+                    && copies == (operation.address == Address::Copy)
+                    && operation
+                        .selects
+                        .iter()
+                        .all(|name| url.query_pairs().any(|(key, _)| key == *name))
+            })
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "This {method} is not an S3 operation this endpoint signs. It signs {}.",
+                    OPERATIONS
+                        .iter()
+                        .map(|operation| operation.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })
+    }
+
+    /// Refuses a request carrying anything the operation is not known to take.
+    ///
+    /// Matched as S3 matches: parameters case-sensitively, headers not. `x-id`
+    /// names the operation for a log reader, and S3 ignores it.
+    fn check(&self, url: &reqwest::Url, headers: &HeaderMultiMap) -> Result<()> {
+        let refuse = |what: &str, name: &str| {
+            Err(AppError::BadRequest(format!(
+                "This endpoint does not sign a {} carrying the {what} '{name}': what it \
+                 would do is not something a signature for this table can authorize.",
+                self.name
+            )))
+        };
+        for (name, _) in url.query_pairs() {
+            if name != "x-id" && !listed(self.selects, &name) && !listed(self.query, &name) {
+                return refuse("query parameter", &name);
+            }
+        }
+        for name in headers.keys() {
+            let lower = name.trim().to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("x-amz-")
+                && !listed(COMMON_HEADERS, rest)
+                && !listed(self.headers, rest)
+            {
+                return refuse("header", name);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Header naming the object a `CopyObject` or `UploadPartCopy` reads from.
@@ -652,162 +935,75 @@ fn resolve(
         ));
     }
 
-    // The one spelling of this request that anything downstream sees. Taken
-    // from the parsed URL rather than from `payload.uri`, so the locations
-    // resolved below and the canonical request signed later are derived from
-    // the same string — see `Addressed::uri`.
-    let canonical = url.as_str().to_string();
+    // A plus sign is itself to a URL parser and a space to some storage
+    // services, so the object checked and the object reached could differ. Every
+    // SDK escapes it.
+    if url.path().contains('+') || url.query().is_some_and(|query| query.contains('+')) {
+        return Err(AppError::BadRequest(
+            "URI to sign carries a bare '+', which storage services read in two ways. Send \
+             '%2B' for a plus sign and '%20' for a space."
+                .to_string(),
+        ));
+    }
 
     // Before anything below reads a parameter, because each of them reads one
     // once and a repeat makes "the" value ambiguous.
     reject_repeated_query_parameters(&url)?;
 
-    for name in payload.headers.keys() {
-        if is_refused_header(name) {
-            return Err(AppError::BadRequest(format!(
-                "This endpoint does not sign requests carrying '{name}': it grants access \
-                 to callers who never went through this catalog, which no per-request \
-                 signature can take back."
-            )));
-        }
-    }
-
-    if let Some(refused) = refused_subresource(&url) {
-        return Err(AppError::BadRequest(format!(
-            "This endpoint signs object access, not '?{refused}'. That request changes who \
-             may reach the object, how long it survives, or how the bucket behaves — none \
-             of which a table-scoped signature can authorize."
-        )));
-    }
-
     let (bucket, key) = split_bucket_and_key(&url, config)?;
 
-    // The source of a server-side copy. Resolved before anything else uses
-    // `Addressed`, because it is confined the same way the destination is: the
-    // copy runs with this server's storage role, so an unconfined source is an
-    // unconfined read of every bucket that role can reach.
+    // The source of a server-side copy. Confined the same way the destination
+    // is: the copy runs with this server's storage role, so an unconfined source
+    // is an unconfined read of every bucket that role can reach.
     let copy_source = copy_source_location(&payload.headers)?;
 
-    let is_delete_objects = method == "POST" && has_query_flag(&url, "delete");
-    let is_list_objects = method == "GET" && has_query_value(&url, "list-type", "2");
+    let operation = Operation::of(method, &url, !key.is_empty(), copy_source.is_some())?;
+    operation.check(&url, &payload.headers)?;
 
-    if let Some(source) = copy_source.as_deref() {
-        if is_delete_objects || is_list_objects || key.is_empty() {
-            return Err(AppError::BadRequest(format!(
-                "'{COPY_SOURCE_HEADER}' names the source of a copy, and this request does \
-                 not address an object to copy into."
-            )));
-        }
-        if method != "PUT" {
-            return Err(AppError::BadRequest(format!(
-                "'{COPY_SOURCE_HEADER}' is only meaningful on a PUT, not on a {method}."
-            )));
-        }
-        return Ok((
-            Addressed {
-                uri: canonical,
-                locations: vec![format!("s3://{bucket}/{key}"), source.to_string()],
-                prefixes: false,
-            },
-            SignedOp::Write,
-        ));
-    }
-
-    if is_delete_objects {
-        let body = payload.body.as_deref().ok_or_else(|| {
-            AppError::BadRequest(
-                "A DeleteObjects request carries its keys in the body, and none was sent."
-                    .to_string(),
-            )
-        })?;
-        require_bucket_addressed(&key, "DeleteObjects")?;
-
-        let keys = delete_keys(body)?;
-        return Ok((
-            Addressed {
-                uri: canonical,
-                locations: keys.iter().map(|k| format!("s3://{bucket}/{k}")).collect(),
-                prefixes: false,
-            },
-            SignedOp::Write,
-        ));
-    }
-
-    if is_list_objects {
-        require_bucket_addressed(&key, "ListObjectsV2")?;
-        let prefix = url
-            .query_pairs()
-            .find(|(name, _)| name == "prefix")
-            .map(|(_, value)| value.into_owned())
-            .ok_or_else(|| {
+    let locations = match operation.address {
+        Address::Object | Address::Copy => std::iter::once(format!("s3://{bucket}/{key}"))
+            .chain(copy_source)
+            .collect(),
+        Address::Body => {
+            let body = payload.body.as_deref().ok_or_else(|| {
                 AppError::BadRequest(
-                    "A listing must name the prefix it is scoped to, or it addresses the \
-                     whole bucket."
+                    "A DeleteObjects request carries its keys in the body, and none was sent."
                         .to_string(),
                 )
             })?;
-        return Ok((
-            Addressed {
-                uri: canonical,
-                locations: vec![format!("s3://{bucket}/{prefix}")],
-                prefixes: true,
-            },
-            SignedOp::Read,
-        ));
-    }
-
-    let operation = match method {
-        "GET" | "HEAD" => SignedOp::Read,
-        "PUT" | "POST" | "DELETE" | "PATCH" => SignedOp::Write,
-        other => {
-            return Err(AppError::BadRequest(format!(
-                "Method '{other}' cannot be signed."
-            )));
+            delete_keys(body)?
+                .iter()
+                .map(|key| format!("s3://{bucket}/{key}"))
+                .collect()
+        }
+        Address::Prefix => {
+            let prefix = url
+                .query_pairs()
+                .find(|(name, _)| name == "prefix")
+                .map(|(_, value)| value.into_owned())
+                .ok_or_else(|| {
+                    AppError::BadRequest(
+                        "A listing must name the prefix it is scoped to, or it addresses the \
+                         whole bucket."
+                            .to_string(),
+                    )
+                })?;
+            vec![format!("s3://{bucket}/{prefix}")]
         }
     };
 
-    if key.is_empty() {
-        return Err(AppError::BadRequest(
-            "This request addresses the bucket rather than an object, and is not one of the \
-             bucket-level operations that can be authorized (DeleteObjects, ListObjectsV2)."
-                .to_string(),
-        ));
-    }
-
     Ok((
         Addressed {
-            uri: canonical,
-            locations: vec![format!("s3://{bucket}/{key}")],
-            prefixes: false,
+            // The one spelling of this request that anything downstream sees.
+            // Taken from the parsed URL rather than from `payload.uri`, so the
+            // locations above and the canonical request signed later are derived
+            // from the same string — see `Addressed::uri`.
+            uri: url.to_string(),
+            locations,
+            prefixes: operation.address == Address::Prefix,
         },
-        operation,
+        operation.does,
     ))
-}
-
-/// Requests whose locations come from the body or the query string must address
-/// the bucket itself: S3 dispatches on the path, so a key there would turn the
-/// signed request into an object operation that ignores what was authorized.
-fn require_bucket_addressed(key: &str, operation: &str) -> Result<()> {
-    if key.is_empty() {
-        return Ok(());
-    }
-    Err(AppError::BadRequest(format!(
-        "A {operation} request addresses the bucket, but this URI names the object \
-         '{key}'."
-    )))
-}
-
-/// The first S3 sub-resource in the query string that this endpoint refuses.
-///
-/// Matched case-sensitively, because S3 does: `?acl` is a sub-resource and
-/// `?ACL` is an ordinary parameter it ignores.
-fn refused_subresource(url: &reqwest::Url) -> Option<String> {
-    url.query_pairs()
-        .map(|(name, _)| name.into_owned())
-        .find(|name| {
-            REFUSED_SUBRESOURCES.contains(&name.as_str())
-                && !ALLOWED_SUBRESOURCES.contains(&name.as_str())
-        })
 }
 
 /// Whether this server signs for a table of `namespace` at `location`.
@@ -862,6 +1058,13 @@ fn copy_source_location(headers: &HeaderMultiMap) -> Result<Option<String>> {
     let path = raw.split('?').next().unwrap_or(raw).trim();
     let path = path.strip_prefix('/').unwrap_or(path);
 
+    // Read in two ways, like one in the URI.
+    if path.contains('+') {
+        return Err(AppError::BadRequest(format!(
+            "'{COPY_SOURCE_HEADER}' carries a bare '+'. Send '%2B' for a plus sign."
+        )));
+    }
+
     // Empty segments are kept: S3 keys are opaque, so `wh//t` is not `wh/t`, and
     // the source checked has to be the source S3 reads.
     let mut segments = Vec::new();
@@ -884,18 +1087,6 @@ fn copy_source_location(headers: &HeaderMultiMap) -> Result<Option<String>> {
     }
 
     Ok(Some(format!("s3://{bucket}/{key}")))
-}
-
-/// Whether the query string carries `name` with no value, as `?delete` does.
-fn has_query_flag(url: &reqwest::Url, name: &str) -> bool {
-    url.query_pairs()
-        .any(|(key, value)| key == name && value.is_empty())
-}
-
-/// Whether the query string carries `name=value`.
-fn has_query_value(url: &reqwest::Url, name: &str, value: &str) -> bool {
-    url.query_pairs()
-        .any(|(key, actual)| key == name && actual == value)
 }
 
 /// Splits a request URL into `(bucket, key)`.
@@ -922,17 +1113,23 @@ fn split_bucket_and_key(
     url: &reqwest::Url,
     config: &SigningEndpointConfig,
 ) -> Result<(String, String)> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::BadRequest("URI to sign has no host".to_string()))?
-        .to_ascii_lowercase();
-
-    let style = config.url_style.unwrap_or(UrlStyle::Auto);
-    let virtual_bucket = match style {
-        UrlStyle::Path => None,
-        UrlStyle::VirtualHost => Some(host.clone()),
-        UrlStyle::Auto => virtual_host_bucket(&host, config.endpoint_host.as_deref()),
-    };
+    let bucket_in = match &config.endpoint {
+        _ if has_userinfo(url) => None,
+        Some(endpoint) => endpoint.bucket_in(url),
+        None => aws_bucket_in(url),
+    }
+    .ok_or_else(|| {
+        AppError::BadRequest(format!(
+            "'{}' is not a host this catalog signs for. It signs for {}.",
+            url.host_str().unwrap_or_default(),
+            match &config.endpoint {
+                Some(endpoint) => format!("the configured endpoint, {}", endpoint.url),
+                None => "AWS S3; another S3 endpoint has to be named in \
+                         `credentials.signing.endpoint`"
+                    .to_string(),
+            }
+        ))
+    })?;
 
     let path = url.path();
     let path = path.strip_prefix('/').unwrap_or(path);
@@ -950,9 +1147,9 @@ fn split_bucket_and_key(
         }
     }
 
-    match virtual_bucket {
-        Some(bucket) => Ok((bucket, segments.join("/"))),
-        None => {
+    match bucket_in {
+        BucketIn::Host(bucket) => Ok((bucket, segments.join("/"))),
+        BucketIn::Path => {
             let bucket = match segments.split_first() {
                 // An empty first segment means the URI begins `//`, so the
                 // bucket position is blank and the key would silently absorb
@@ -973,29 +1170,64 @@ fn split_bucket_and_key(
     }
 }
 
-/// The bucket a virtual-host-style URL carries, or `None` for path style.
+/// Where a URL of AWS's own carries its bucket, or `None` when it is not one of
+/// S3's object endpoints.
 ///
-/// AWS's own hostnames are recognised by shape: the first label that is `s3` or
-/// starts with `s3-` separates the bucket from the endpoint, so
-/// `s3.eu-west-1.amazonaws.com` is path style and
-/// `my.bucket.s3.eu-west-1.amazonaws.com` is virtual-host with a dotted bucket.
-///
-/// For a custom endpoint, a configured `endpoint_host` distinguishes the two;
-/// without one the answer is path style, which is what MinIO, Ceph and R2
-/// deployments use. Guessing wrong fails closed — the bucket is read from the
-/// wrong place, so containment does not match and the request is refused.
-fn virtual_host_bucket(host: &str, endpoint_host: Option<&str>) -> Option<String> {
-    if let Some(rest) = host.strip_suffix(".amazonaws.com") {
-        let labels: Vec<&str> = rest.split('.').collect();
-        let marker = labels
-            .iter()
-            .position(|label| *label == "s3" || label.starts_with("s3-"))?;
-        return (marker > 0).then(|| labels[..marker].join("."));
+/// The *last* label that names S3 separates the bucket from the endpoint, since a
+/// bucket may be called `logs.s3.archive`. What follows it has to be a region, so
+/// that the hosts S3 answers on for other purposes — access points, static
+/// websites, the control plane — are refused instead of read as buckets.
+fn aws_bucket_in(url: &reqwest::Url) -> Option<BucketIn> {
+    // `port` is `None` for the scheme's own, which is the only one S3 has.
+    if url.port().is_some() {
+        return None;
     }
+    let host = url.host_str()?;
+    let rest = host
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
 
-    let endpoint = endpoint_host?.to_ascii_lowercase();
-    host.strip_suffix(&format!(".{endpoint}"))
-        .map(str::to_string)
+    let labels: Vec<&str> = rest.split('.').collect();
+    let marker = labels
+        .iter()
+        .rposition(|label| *label == "s3" || label.starts_with("s3-"))?;
+    let after = match &labels[marker + 1..] {
+        ["dualstack", after @ ..] => after,
+        after => after,
+    };
+    let is_s3 = match (labels[marker].strip_prefix("s3-"), after) {
+        // `s3.amazonaws.com`, `s3-accelerate.amazonaws.com`
+        (None | Some("accelerate"), []) => true,
+        // `s3.eu-west-1`, `s3-fips.us-east-1`
+        (None | Some("fips"), [region]) => is_region(region),
+        // `s3-eu-west-1`, from before the dot
+        (Some(region), []) => is_region(region),
+        _ => false,
+    };
+    if !is_s3 {
+        return None;
+    }
+    Some(match marker {
+        0 => BucketIn::Path,
+        _ => BucketIn::Host(labels[..marker].join(".")),
+    })
+}
+
+/// Whether a host label has the shape of an AWS region: `eu-west-1`,
+/// `us-gov-east-1`, `us-iso-west-1`.
+fn is_region(label: &str) -> bool {
+    let parts: Vec<&str> = label.split('-').collect();
+    let [first, middle @ .., last] = parts.as_slice() else {
+        return false;
+    };
+    first.len() == 2
+        && !middle.is_empty()
+        && middle
+            .iter()
+            .chain([first])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Decodes percent-escapes in one path segment.
@@ -1314,10 +1546,8 @@ mod tests {
     fn config() -> SigningEndpointConfig {
         SigningEndpointConfig {
             enabled: true,
-            url_style: Some(UrlStyle::Auto),
-            endpoint_host: None,
-            endpoint_tls: true,
-            fallback_region: None,
+            endpoint: None,
+            region: DEFAULT_REGION.to_string(),
             presign_ttl: std::time::Duration::from_secs(900),
         }
     }
@@ -1338,13 +1568,13 @@ mod tests {
     #[test]
     fn a_custom_endpoint_is_path_style_by_default() {
         let mut config = config();
-        config.endpoint_host = Some("minio.internal:9000".to_string());
+        config.endpoint = Some(StorageEndpoint::parse("minio.internal:9000", false).unwrap());
         assert_eq!(
             object_url("s3://wh/db/t/f.parquet", "us-east-1", &config).as_deref(),
             Some("https://minio.internal:9000/wh/db/t/f.parquet")
         );
 
-        config.url_style = Some(UrlStyle::VirtualHost);
+        config.endpoint = Some(StorageEndpoint::parse("minio.internal:9000", true).unwrap());
         assert_eq!(
             object_url("s3://wh/db/t/f.parquet", "us-east-1", &config).as_deref(),
             Some("https://wh.minio.internal:9000/db/t/f.parquet")
@@ -1357,21 +1587,57 @@ mod tests {
     #[test]
     fn a_plain_http_endpoint_is_fetched_over_http() {
         let mut config = config();
-        config.endpoint_host = Some("minio:9000".to_string());
-        config.endpoint_tls = false;
+        config.endpoint = Some(StorageEndpoint::parse("http://minio:9000/", false).unwrap());
         assert_eq!(
             object_url("s3://wh/db/t/f.parquet", "us-east-1", &config).as_deref(),
             Some("http://minio:9000/wh/db/t/f.parquet")
         );
+    }
+
+    /// The store this server reads is the store it signs for, so naming it once
+    /// is enough — and a client that reaches it by another name can be told so.
+    #[test]
+    fn signing_defaults_to_the_store_this_server_reads() {
+        let storage = std::collections::HashMap::from([
+            ("s3.endpoint".to_string(), "http://s3:9000".to_string()),
+            ("s3.path-style-access".to_string(), "false".to_string()),
+            ("s3.region".to_string(), "eu-central-1".to_string()),
+        ]);
+        let mut section = crate::config::server_config::SigningConfig::default();
+        let read = |section: &_, aws| SigningEndpointConfig::new(section, &storage, aws).unwrap();
+
+        let inherited = read(&section, Some("us-west-2"));
         assert_eq!(
-            SigningEndpointConfig::split_endpoint(Some("http://minio:9000")),
-            (Some("minio:9000".to_string()), false)
+            inherited.endpoint,
+            Some(StorageEndpoint::parse("http://s3:9000", true).unwrap())
         );
+        assert_eq!(inherited.region, "eu-central-1");
+
+        section.endpoint = Some("https://s3.example.com".to_string());
+        section.path_style = Some(true);
+        section.region = Some("eu-west-1".to_string());
+        let own = read(&section, None);
         assert_eq!(
-            SigningEndpointConfig::split_endpoint(Some("minio.internal:9000")),
-            (Some("minio.internal:9000".to_string()), true),
-            "no scheme means TLS, as before"
+            own.endpoint,
+            Some(StorageEndpoint::parse("https://s3.example.com", false).unwrap())
         );
+        assert_eq!(own.region, "eu-west-1");
+
+        section.endpoint = Some("https://s3.example.com/minio".to_string());
+        assert!(SigningEndpointConfig::new(&section, &storage, None).is_err());
+    }
+
+    /// China is a partition with its own domain; the global name has no bucket
+    /// there.
+    #[test]
+    fn a_chinese_region_has_its_own_domain() {
+        let url = object_url("s3://wh/db/t/f.parquet", "cn-north-1", &config()).unwrap();
+        assert_eq!(
+            url,
+            "https://wh.s3.cn-north-1.amazonaws.com.cn/db/t/f.parquet"
+        );
+        let parsed = split_bucket_and_key(&reqwest::Url::parse(&url).unwrap(), &config()).unwrap();
+        assert_eq!(parsed, ("wh".to_string(), "db/t/f.parquet".to_string()));
     }
 
     /// Each key segment is encoded on its own, so a space or a `#` cannot end the
@@ -1421,17 +1687,33 @@ mod tests {
 
     // ── URL styles ──────────────────────────────────────────────────────
 
+    fn aws(host: &str) -> Option<BucketIn> {
+        aws_bucket_in(&url(&format!("https://{host}/x")))
+    }
+
     #[test]
     fn aws_virtual_host_urls_yield_the_bucket_from_the_host() {
-        for host in [
-            "wh.s3.amazonaws.com",
-            "wh.s3.eu-west-1.amazonaws.com",
-            "wh.s3-eu-west-1.amazonaws.com",
-            "wh.s3.dualstack.eu-west-1.amazonaws.com",
+        for (host, bucket) in [
+            ("wh.s3.amazonaws.com", "wh"),
+            ("wh.s3.eu-west-1.amazonaws.com", "wh"),
+            ("wh.s3-eu-west-1.amazonaws.com", "wh"),
+            ("wh.s3.dualstack.eu-west-1.amazonaws.com", "wh"),
+            ("wh.s3-fips.us-gov-west-1.amazonaws.com", "wh"),
+            ("wh.s3-accelerate.dualstack.amazonaws.com", "wh"),
+            ("wh.s3.cn-north-1.amazonaws.com.cn", "wh"),
+            // A bucket name may contain dots, and may look like the endpoint.
+            (
+                "my.dotted.bucket.s3.eu-west-1.amazonaws.com",
+                "my.dotted.bucket",
+            ),
+            (
+                "logs.s3.archive.s3.eu-west-1.amazonaws.com",
+                "logs.s3.archive",
+            ),
         ] {
             assert_eq!(
-                virtual_host_bucket(host, None).as_deref(),
-                Some("wh"),
+                aws(host),
+                Some(BucketIn::Host(bucket.to_string())),
                 "{host}"
             );
         }
@@ -1444,27 +1726,58 @@ mod tests {
             "s3.eu-west-1.amazonaws.com",
             "s3-eu-west-1.amazonaws.com",
         ] {
-            assert_eq!(virtual_host_bucket(host, None), None, "{host}");
+            assert_eq!(aws(host), Some(BucketIn::Path), "{host}");
         }
     }
 
-    /// A bucket name may contain dots, and then so does the hostname.
     #[test]
-    fn a_dotted_bucket_survives_virtual_host_parsing() {
-        assert_eq!(
-            virtual_host_bucket("my.dotted.bucket.s3.eu-west-1.amazonaws.com", None).as_deref(),
-            Some("my.dotted.bucket")
-        );
+    fn a_host_that_is_not_an_object_endpoint_is_not_read() {
+        for host in [
+            "minio:9000",
+            "amazonaws.com",
+            "wh.s3-website-eu-west-1.amazonaws.com",
+            "wh.s3-website.eu-central-1.amazonaws.com",
+            "ap-123456789012.s3-accesspoint.eu-west-1.amazonaws.com",
+            "123456789012.s3-control.eu-west-1.amazonaws.com",
+            "wh.s3.example.amazonaws.com",
+            "wh.s3.eu-west-1.amazonaws.com.",
+            "wh.s3.eu-west-1.amazonaws.com:444",
+            "wh.s3.eu-west-1.amazonaws.com.evil.example",
+        ] {
+            assert_eq!(aws(host), None, "{host}");
+        }
     }
 
+    /// An endpoint that serves path style reads the bucket from the path
+    /// whatever the host says, so `bucket.endpoint` may only be read as a bucket
+    /// where the configuration says the endpoint does.
     #[test]
-    fn a_custom_endpoint_is_path_style_unless_told_otherwise() {
-        assert_eq!(virtual_host_bucket("minio:9000", None), None);
-        assert_eq!(virtual_host_bucket("minio", Some("minio")), None);
-        assert_eq!(
-            virtual_host_bucket("wh.minio", Some("minio")).as_deref(),
-            Some("wh")
-        );
+    fn a_custom_endpoint_reads_the_bucket_from_the_host_only_when_told_to() {
+        let path = StorageEndpoint::parse("http://minio:9000", false).unwrap();
+        let virtual_host = StorageEndpoint::parse("http://minio:9000", true).unwrap();
+        let on_host = || Some(BucketIn::Host("wh".to_string()));
+        for (address, with_path, with_virtual_host) in [
+            (
+                "http://minio:9000/wh/k",
+                Some(BucketIn::Path),
+                Some(BucketIn::Path),
+            ),
+            ("http://wh.minio:9000/k", None, on_host()),
+            ("http://minio:9001/wh/k", None, None),
+            ("http://whminio:9000/k", None, None),
+            ("http://.minio:9000/k", None, None),
+            ("https://wh.s3.eu-west-1.amazonaws.com/k", None, None),
+        ] {
+            let Ok(address) = reqwest::Url::parse(address) else {
+                continue;
+            };
+            assert_eq!(path.bucket_in(&address), with_path, "{address}");
+            assert_eq!(
+                virtual_host.bucket_in(&address),
+                with_virtual_host,
+                "{address}"
+            );
+        }
     }
 
     #[test]
@@ -1622,7 +1935,7 @@ mod tests {
     #[test]
     fn a_blank_bucket_position_is_refused() {
         let mut path_style = config();
-        path_style.url_style = Some(UrlStyle::Path);
+        path_style.endpoint = Some(StorageEndpoint::parse("minio.internal", false).unwrap());
         let payload = request("https://minio.internal//wh/db/t/f.parquet");
         assert_eq!(
             resolve("GET", &payload, &path_style)
@@ -1961,17 +2274,6 @@ mod tests {
                 "should have been refused: {header}"
             );
         }
-    }
-
-    #[test]
-    fn url_style_parses_the_documented_values() {
-        assert_eq!(UrlStyle::parse("auto").unwrap(), UrlStyle::Auto);
-        assert_eq!(UrlStyle::parse("path").unwrap(), UrlStyle::Path);
-        assert_eq!(
-            UrlStyle::parse("virtual-host").unwrap(),
-            UrlStyle::VirtualHost
-        );
-        assert!(UrlStyle::parse("guess").is_err());
     }
 
     /// S3 keeps an empty segment, so the source it reads is the one checked:

@@ -44,10 +44,11 @@ use iceberg::{NamespaceIdent, TableIdent};
 
 use super::ownership::owner_of;
 use crate::app::AppState;
+use crate::auth::Resource;
 use crate::auth::{
     Action, AuthzContext, AuthzDecision, AuthzOutcome, Obligations, Principal, RequestContext,
 };
-use crate::auth::{Resource, ResourceType};
+use crate::catalog::Page;
 use crate::error::{AppError, Result};
 use crate::governance::Governance;
 use crate::labels::Labels;
@@ -196,7 +197,21 @@ pub async fn authorize(
     target: Target<'_>,
     action: Action,
 ) -> Result<Authorized> {
-    let owner = match resolve_owner(state, namespace).await? {
+    // The labels and grants are read beside the owner rather than after it: two
+    // lookups in the time of one, on the path of every request. Policy reads
+    // them — object labels are the table's Cedar tags, field labels resolve
+    // `@mask_label`, and a grant is `context.grant`.
+    let governance = async {
+        match target {
+            Target::Table(name) => {
+                let table = TableIdent::new(namespace.clone(), name.to_string());
+                Ok(state.catalog.table_governance(&table).await?)
+            }
+            _ => Ok(Governance::default()),
+        }
+    };
+    let (owner, governance) = tokio::try_join!(resolve_owner(state, namespace), governance)?;
+    let owner = match owner {
         Some(owner) => owner,
         // Creating in a namespace that does not exist is told so; anything
         // else answers as the target that is not there — which is how a client
@@ -210,18 +225,6 @@ pub async fn authorize(
         None => return Err(target.not_found(namespace)),
     };
 
-    // Read before the decision, because policy reads them: object labels are
-    // the table's Cedar tags, field labels resolve `@mask_label`, and a grant
-    // is `context.grant`.
-    let governance = match target {
-        Target::Table(name) => {
-            state
-                .catalog
-                .table_governance(&TableIdent::new(namespace.clone(), name.to_string()))
-                .await?
-        }
-        _ => Governance::default(),
-    };
     let mut request = request.clone();
     request.grant = None;
     if principal.tenant_id() == owner {
@@ -297,6 +300,72 @@ pub async fn authorize(
         labels,
         context,
     })
+}
+
+/// Authorizes a rename and answers the tenant both names belong to.
+///
+/// `Update` on the source and `Create` on the destination: a rename takes a
+/// name away and claims another. Not `Delete`, so a writer that may not drop can
+/// still swap in the table it just built.
+///
+/// # A rename can also change who may read
+///
+/// Policies name a table by its path, so a new path can put it under other
+/// policies. Two renames do that, and need `Manage` on the source as well:
+///
+/// - one into another namespace, where different people may read;
+/// - one after which the *caller* may read what it may not read now, or reads
+///   it with other restrictions. That is a filtered writer renaming its way out
+///   of its filter.
+///
+/// # Errors
+///
+/// As [`authorize`] for either name; [`AppError::Forbidden`] when `Manage` is
+/// needed and missing, or when the names belong to different tenants — the
+/// result would sit in one tenant's namespace with its files under another's
+/// prefix.
+pub async fn authorize_rename(
+    state: &AppState,
+    principal: &Principal,
+    request: &RequestContext,
+    from: (&NamespaceIdent, Target<'_>),
+    to: (&NamespaceIdent, Target<'_>),
+) -> Result<String> {
+    let source = authorize(state, principal, request, from.0, from.1, Action::Update).await?;
+    let destination = authorize(state, principal, request, to.0, to.1, Action::Create).await?;
+    if source.owner != destination.owner {
+        return Err(AppError::Forbidden(format!(
+            "Cannot move {} into a namespace of another tenant.",
+            describe(&from.1, from.0)
+        )));
+    }
+
+    let reads_alike = async {
+        let here = source.context.for_action(Action::Read);
+        // What moves keeps its labels and its grants; only the path is new.
+        let mut there = here.clone();
+        there.resource =
+            to.1.resource(&destination.owner, to.0)
+                .with_tags(source.labels.object_labels.clone());
+        let mut after = state.authorizer.decide(&there).await;
+        if !after.is_allowed() {
+            return true;
+        }
+        let mut before = state.authorizer.decide(&here).await;
+        before.obligations.settle_labels(&source.labels);
+        after.obligations.settle_labels(&source.labels);
+        before.is_allowed() && before.obligations == after.obligations
+    };
+    if (from.0 != to.0 || !reads_alike.await) && !source.also_permits(state, Action::Manage).await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "Renaming {} to {} changes which policies govern it, so it needs 'Manage' on it \
+             as well.",
+            describe(&from.1, from.0),
+            describe(&to.1, to.0)
+        )));
+    }
+    Ok(source.owner)
 }
 
 /// Writes the audit record for one decision.
@@ -529,8 +598,8 @@ pub(crate) async fn resolve_owner(
 /// audit record: a row omitted from a page is not a denied request, and auditing
 /// every filtered row would bury real denials under listing noise.
 ///
-/// A table's labels are read when policy can depend on them, so a listing agrees
-/// with a load. A table whose labels cannot be read is hidden and logged.
+/// `labels` are the table's, from [`labelled`]: policy may depend on them, and a
+/// listing has to agree with a load.
 pub async fn can_see(
     state: &AppState,
     principal: &Principal,
@@ -538,24 +607,36 @@ pub async fn can_see(
     owner: &str,
     namespace: &NamespaceIdent,
     target: Target<'_>,
+    labels: &Labels,
 ) -> bool {
-    let mut resource = target.resource(owner, namespace);
-    if let Target::Table(name) = target
-        && state.authorizer.reads_tags()
-    {
-        let table = TableIdent::new(namespace.clone(), name.to_string());
-        match state.catalog.table_governance(&table).await {
-            Ok(governance) => resource = resource.with_tags(governance.labels.object_labels),
-            Err(e) => {
-                tracing::warn!(%table, error = %e, "Could not read a table's labels; not listing it");
-                return false;
-            }
-        }
-    }
+    let resource = target
+        .resource(owner, namespace)
+        .with_tags(labels.object_labels.clone());
     let context =
         AuthzContext::new(principal.clone(), resource, Action::Read).with_request(request.clone());
 
     state.authorizer.permits(&context).await
+}
+
+/// Puts each table of a page beside its labels, read in one round trip.
+///
+/// # Errors
+///
+/// Whatever the catalog returned. A table whose labels are unknown cannot be
+/// decided, so the listing fails rather than shows or hides it on a guess.
+pub async fn labelled(
+    state: &AppState,
+    namespace: &NamespaceIdent,
+    page: Page<TableIdent>,
+) -> Result<Page<(TableIdent, Labels)>> {
+    let names = (page.entries.iter())
+        .map(|entry| entry.item.name().to_string())
+        .collect();
+    let mut labels = state.catalog.table_labels(namespace, names).await?;
+    Ok(page.map(|table| {
+        let labels = labels.remove(table.name()).unwrap_or_default();
+        (table, labels)
+    }))
 }
 
 /// Human-readable name of the target, for an error message.
@@ -568,20 +649,10 @@ fn describe(target: &Target<'_>, namespace: &NamespaceIdent) -> String {
     }
 }
 
-/// The resource type a target maps to, for audit records.
-impl From<Target<'_>> for ResourceType {
-    fn from(target: Target<'_>) -> Self {
-        match target {
-            Target::Namespace => ResourceType::Namespace,
-            Target::Table(_) => ResourceType::Table,
-            Target::View(_) => ResourceType::View,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::ResourceType;
 
     fn ns(parts: &[&str]) -> NamespaceIdent {
         NamespaceIdent::from_vec(parts.iter().map(|s| s.to_string()).collect()).unwrap()

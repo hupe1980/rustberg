@@ -16,10 +16,7 @@ use iceberg::spec::{
     ManifestWriterBuilder, NestedField, PrimitiveType, Schema, TableMetadataBuilder, ViewMetadata,
 };
 use iceberg::table::Table;
-use iceberg::{
-    Error, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent, TableRequirement,
-    TableUpdate,
-};
+use iceberg::{Error, ErrorKind, Namespace, NamespaceIdent, TableCreation, TableIdent};
 
 /// The catalog trait speaks `iceberg::Result`; the signer speaks its own.
 type Result<T> = iceberg::Result<T>;
@@ -43,6 +40,9 @@ const PLANNED_LOCATION: &str = "s3://wh/db/planned";
 /// A table with one data file and one position delete, both real Parquet.
 const DELETED: &str = "deleted";
 const DELETED_LOCATION: &str = "s3://wh/db/deleted";
+/// A table of three files whose bounds say which `id` each holds: 1, 2 and 3.
+const BOUNDED: &str = "bounded";
+const BOUNDED_LOCATION: &str = "s3://wh/db/bounded";
 /// A table whose location is not in the warehouse governing its namespace.
 const FOREIGN: &str = "foreign";
 const FOREIGN_LOCATION: &str = "s3://elsewhere/db/foreign";
@@ -53,6 +53,7 @@ fn location_of(table: &str) -> Option<&'static str> {
         TABLE => Some(TABLE_LOCATION),
         PLANNED => Some(PLANNED_LOCATION),
         DELETED => Some(DELETED_LOCATION),
+        BOUNDED => Some(BOUNDED_LOCATION),
         FOREIGN => Some(FOREIGN_LOCATION),
         _ => None,
     }
@@ -92,9 +93,12 @@ fn content_files(table: &str) -> (Vec<DataFile>, Vec<DataFile>) {
     let data = (0..3)
         .map(|i| {
             let path = format!("{location}/data/f{i}.parquet");
-            content_file(DataContentType::Data, &path, 1, &[0; 10])
-                .build()
-                .expect("data file")
+            let mut file = content_file(DataContentType::Data, &path, 1, &[0; 10]);
+            if table == BOUNDED {
+                let id = HashMap::from([(1, Datum::long(i + 1))]);
+                file.lower_bounds(id.clone()).upper_bounds(id);
+            }
+            file.build().expect("data file")
         })
         .collect();
     (data, Vec::new())
@@ -301,14 +305,6 @@ impl CatalogStore for FixedCatalog {
         Self::down()
     }
     async fn register_table(&self, _: &TableIdent, _: String) -> Result<Table> {
-        Self::down()
-    }
-    async fn commit_table(
-        &self,
-        _: &TableIdent,
-        _: Vec<TableRequirement>,
-        _: Vec<TableUpdate>,
-    ) -> Result<Table> {
         Self::down()
     }
     async fn commit_tables_atomic(
@@ -1107,6 +1103,140 @@ async fn a_header_that_grants_access_to_somebody_else_is_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+/// S3 reads the bucket from the host it is called by, and takes a host it does
+/// not know as the name of a bucket. A host this server does not recognise is
+/// therefore a request it cannot read.
+#[tokio::test]
+async fn a_host_that_is_not_the_storage_service_is_refused() {
+    let f = fixture().await;
+
+    for host in [
+        "private-bucket",
+        "storage.example.com",
+        "wh.s3.eu-west-1.amazonaws.com.example.com",
+        "wh.s3-accesspoint.eu-west-1.amazonaws.com",
+        "wh.s3-website-eu-west-1.amazonaws.com",
+        "wh.s3.eu-west-1.amazonaws.com:8443",
+        "someone:secret@wh.s3.eu-west-1.amazonaws.com",
+        "sts.eu-west-1.amazonaws.com",
+    ] {
+        for path in ["wh/db/events/data/f.parquet", "db/events/data/f.parquet"] {
+            let uri = format!("https://{host}/{path}");
+            let (status, body) = call(
+                &f.app,
+                "POST",
+                "/v1/namespaces/db/tables/events/sign",
+                &f.reader,
+                Some(sign_body("GET", &uri)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        }
+    }
+}
+
+/// S3 also reads `x-amz-*` from the query string, and it dispatches on names
+/// that did not exist when this server was written. What an operation may carry
+/// is a closed list, so both are refused rather than signed unread.
+#[tokio::test]
+async fn what_an_operation_may_carry_is_a_closed_list() {
+    let f = fixture().await;
+    let base = "https://wh.s3.eu-west-1.amazonaws.com/db/events/data/f.parquet";
+
+    for (method, uri, headers) in [
+        ("PUT", format!("{base}?x-amz-acl=public-read"), &[][..]),
+        ("PUT", format!("{base}?X-Amz-Expires=604800"), &[][..]),
+        ("PUT", format!("{base}?renameObject"), &[][..]),
+        ("PUT", format!("{base}?partNumber=1"), &[][..]),
+        ("PUT", format!("{base}?versionId=v1"), &[][..]),
+        ("PATCH", base.to_string(), &[][..]),
+        ("POST", base.to_string(), &[][..]),
+        (
+            "PUT",
+            base.to_string(),
+            &[("x-amz-rename-source", "/wh/other/f.parquet")][..],
+        ),
+        (
+            "PUT",
+            base.to_string(),
+            &[("x-amz-website-redirect-location", "https://example.com")][..],
+        ),
+        (
+            "GET",
+            base.to_string(),
+            &[("x-amz-storage-class", "GLACIER")][..],
+        ),
+    ] {
+        let (status, body) = call(
+            &f.app,
+            "POST",
+            "/v1/namespaces/db/tables/events/sign",
+            &f.writer,
+            Some(sign_body_with(method, &uri, headers)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {uri} {headers:?}: {body}"
+        );
+        // Named, so that whoever maintains the client knows what to change.
+        let named = match (headers.first(), uri.split_once('?')) {
+            (Some((name, _)), _) => name,
+            (None, Some((_, query))) => query.split('=').next().unwrap(),
+            (None, None) => continue,
+        };
+        assert!(body.contains(named), "{named}: {body}");
+    }
+}
+
+/// `+` in a path is a plus to a URL parser and a space to some storage services.
+#[tokio::test]
+async fn an_unescaped_plus_is_refused() {
+    let f = fixture().await;
+    let base = "https://wh.s3.eu-west-1.amazonaws.com/db/events/data";
+    for (uri, expected) in [
+        (format!("{base}/a+b.parquet"), StatusCode::BAD_REQUEST),
+        (format!("{base}/a%2Bb.parquet"), StatusCode::OK),
+    ] {
+        let (status, body) = call(
+            &f.app,
+            "POST",
+            "/v1/namespaces/db/tables/events/sign",
+            &f.reader,
+            Some(sign_body("GET", &uri)),
+        )
+        .await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+}
+
+/// A thousand keys, which is what S3 takes in one call, at a length an ordinary
+/// table produces.
+#[tokio::test]
+async fn a_full_delete_objects_call_is_signed() {
+    let f = fixture().await;
+    let keys: String = (0..1000)
+        .map(|n| {
+            format!(
+                "<Object><Key>db/events/data/region=eu/day=2026-01-01/{n:05}-{}.parquet</Key></Object>",
+                "0".repeat(60)
+            )
+        })
+        .collect();
+    let mut body = sign_body("POST", "https://wh.s3.eu-west-1.amazonaws.com/?delete");
+    body["body"] = json!(format!("<Delete>{keys}</Delete>"));
+    let (status, answer) = call(
+        &f.app,
+        "POST",
+        "/v1/namespaces/db/tables/events/sign",
+        &f.writer,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
 /// The traffic an engine actually sends must keep working — a refusal that is
 /// too broad is an outage rather than a control.
 #[tokio::test]
@@ -1406,6 +1536,33 @@ async fn a_restricted_plan_records_what_it_pre_signed() {
     assert_eq!(grant["principal_id"], "restricted");
     assert_eq!(grant["client_request_id"], "trace-from-the-engine");
     assert_ne!(grant["request_id"], "trace-from-the-engine");
+}
+
+/// A filter is a question, so its answer must not depend on a file the caller may
+/// not read. The restricted caller sees `id = 1`; asking for an `id` that exists
+/// in a withheld file reads exactly like asking for one that exists nowhere.
+#[tokio::test]
+async fn a_filter_does_not_reveal_a_withheld_file() {
+    let f = fixture().await;
+    let ask = async |key: &str, id: i64| {
+        let (status, body) = call(
+            &f.app,
+            "POST",
+            &format!("/v1/namespaces/{NAMESPACE}/tables/{BOUNDED}/plan"),
+            key,
+            Some(json!({ "filter": { "type": "eq", "term": "id", "value": id } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut plan: Value = serde_json::from_str(&body).unwrap();
+        plan.as_object_mut().unwrap().remove("plan-id");
+        plan
+    };
+    let files = |plan: &Value| plan["file-scan-tasks"].as_array().unwrap().len();
+
+    assert_eq!(files(&ask(&f.reader, 2).await), 1, "the file is there");
+    assert_eq!(files(&ask(&f.restricted, 1).await), 1);
+    assert_eq!(ask(&f.restricted, 2).await, ask(&f.restricted, 99).await);
 }
 
 /// An unrestricted plan pre-signs nothing, so it records no grant.

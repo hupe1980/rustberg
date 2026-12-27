@@ -26,6 +26,18 @@ q = "How is Rustberg different from Apache Polaris, Lakekeeper or Unity Catalog?
 a = "It is policy-first: Cedar decides every request, restrictions are enforced through server-side planning rather than only advertised, and each response grades how strongly they hold. It can also mount those catalogs read-only behind the same policy."
 
 [[extra.faq]]
+q = "Which engines work with Rustberg?"
+a = "Any Iceberg REST client. PyIceberg, Trino and DuckDB are tested against every change, as is Apache's REST Compatibility Kit. Spark and Flink connect through Iceberg's Java REST client. DuckDB reads; the others read and write."
+
+[[extra.faq]]
+q = "Which storage does Rustberg support?"
+a = "Tables live on Amazon S3 and S3-compatible stores, Google Cloud Storage, Azure Data Lake Storage or a local filesystem. Reading a table under a row filter or column mask through the catalog needs S3, because only S3 URLs are pre-signed."
+
+[[extra.faq]]
+q = "Is Rustberg free and open source?"
+a = "Yes, under Apache-2.0 or MIT, at your choice. It is pre-1.0: a minor release may break the API or configuration, and the changelog names every break."
+
+[[extra.faq]]
 q = "Does Rustberg need a database or other services?"
 a = "No. The single binary runs with an embedded catalog file. Postgres is for running several replicas."
 +++

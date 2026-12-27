@@ -1,49 +1,23 @@
-//! Working out which address a request actually came from.
+//! Which address a request came from.
 //!
-//! # Why this is a security decision and not a convenience
-//!
-//! Three subsystems read the caller's address, and each of them treats it as
-//! authority:
-//!
-//! - **Cedar** sees it as `context.source_ip`, so a policy can say "nothing in
-//!   production is readable from outside the VPC".
-//! - **Rate limiting** buckets by it, so one abusive client cannot be spread
-//!   across the whole table by rotating a header.
-//! - **The audit trail** records it, so a decision can be attributed.
-//!
-//! Behind a reverse proxy the TCP peer is the proxy, so the real address has to
-//! come from a header — and a header is written by whoever is upstream, which
-//! includes the client. `X-Forwarded-For` is *appended* to at each hop, so a
-//! client that sends `X-Forwarded-For: 10.0.0.1` arrives at Rustberg as
-//! `10.0.0.1, <real client>`. Reading the **leftmost** entry therefore reads
-//! the one value the attacker chose: it would let any caller claim to be inside
-//! the VPC, and give every request a distinct rate-limit bucket.
+//! Cedar reads it as `context.source_ip`, rate limiting buckets by it and the audit
+//! trail records it, so a caller must not be able to choose it.
 //!
 //! # The rule
 //!
-//! The forwarding chain is `X-Forwarded-For` left to right, with the TCP peer
-//! appended as the final, unforgeable hop. Walk it from the **right**, skipping
-//! addresses that belong to a proxy this deployment trusts. The first address
-//! that is not a trusted proxy is the client: everything to its left it could
-//! have written itself, and everything to its right is infrastructure that
-//! appended honestly.
+//! The chain is `X-Forwarded-For` left to right, with the TCP peer appended as the one
+//! hop nobody can forge. It is walked from the **right**, skipping trusted proxies. The
+//! first other address is the client: it could have written everything to its left
+//! itself. The leftmost entry is therefore the value an attacker chooses.
 //!
-//! With no trusted proxies configured — the default — the chain is one entry
-//! long and the answer is always the TCP peer. Headers are not read at all,
-//! which is the only correct behaviour for a server exposed directly.
+//! With no trusted proxies, the default, headers are not read and the answer is the
+//! TCP peer.
 //!
-//! # Why a CIDR list rather than a boolean
+//! # Why a list of ranges
 //!
-//! A boolean has no way to express *which* hop to believe, so it can only mean
-//! "read the leftmost", which is the spoofable answer above. Naming the proxies
-//! is what makes the trust decision checkable, and it is information the
-//! operator already has: it is the same subnet the load balancer runs in.
-//!
-//! A hop count would also work and is one number shorter, but it is wrong the
-//! moment a request arrives by a second path — a health checker, a service-mesh
-//! sidecar, an internal caller bypassing the load balancer — and it fails
-//! *open*, attributing the request to whatever the chain happens to hold at
-//! that offset.
+//! A boolean cannot say *which* hop to believe. A hop count is wrong as soon as a
+//! request arrives by a second path, such as a health checker or a sidecar, and it
+//! fails open.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -156,6 +130,8 @@ pub struct RemoteIp {
     /// Ranges whose addresses are infrastructure rather than callers. Empty
     /// means headers are not consulted at all.
     trusted: Vec<Cidr>,
+    /// Whether [`warn_if_unbelieved`](Self::warn_if_unbelieved) has spoken.
+    warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RemoteIp {
@@ -181,7 +157,34 @@ impl RemoteIp {
                 .into_iter()
                 .map(|range| Cidr::parse(range.as_ref()))
                 .collect::<Result<Vec<_>>>()?,
+            warned: std::sync::Arc::default(),
         })
+    }
+
+    /// Says once that a forwarding chain arrived from an address that is not a
+    /// trusted proxy, and returns whether it said so.
+    ///
+    /// Not believing it is right, and it is also what a deployment behind a load
+    /// balancer looks like when nobody named the load balancer: every client
+    /// then shares its address, its rate limit and its lockout. Once, because
+    /// anybody can send the header.
+    pub fn warn_if_unbelieved(&self, peer: Option<IpAddr>) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let Some(peer) = peer.map(normalize) else {
+            return false;
+        };
+        if self.is_trusted(peer) || self.warned.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        tracing::warn!(
+            %peer,
+            "X-Forwarded-For arrived from an address that is not a trusted proxy and is \
+             ignored. If that is your load balancer or ingress, name its range in [server] \
+             trusted_proxies: until then every client behind it shares one address, one rate \
+             limit and one lockout."
+        );
+        true
     }
 
     /// Whether any proxy is trusted, and therefore whether headers are read.
@@ -316,6 +319,17 @@ mod tests {
 
     fn behind(ranges: &[&str]) -> RemoteIp {
         RemoteIp::behind(ranges).expect("test ranges")
+    }
+
+    #[test]
+    fn an_unnamed_proxy_is_pointed_out_once() {
+        let resolver = behind(&["10.0.0.0/8"]);
+        assert!(!resolver.warn_if_unbelieved(None));
+        assert!(!resolver.warn_if_unbelieved(Some(ip("10.0.0.7"))));
+        assert!(resolver.warn_if_unbelieved(Some(ip("192.0.2.1"))));
+        // The middleware works on a clone, and still says it once.
+        assert!(!resolver.clone().warn_if_unbelieved(Some(ip("192.0.2.1"))));
+        assert!(RemoteIp::direct().warn_if_unbelieved(Some(ip("10.0.0.7"))));
     }
 
     // ── CIDR ────────────────────────────────────────────────────────────

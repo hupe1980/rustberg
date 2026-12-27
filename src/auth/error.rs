@@ -34,10 +34,6 @@ pub enum AuthError {
     #[error("API key not found or revoked")]
     ApiKeyNotFound,
 
-    /// API key has been disabled.
-    #[error("API key is disabled")]
-    ApiKeyDisabled,
-
     /// External service error (OIDC provider, etc.).
     #[error("External service error: {0}")]
     External(String),
@@ -64,8 +60,7 @@ impl AuthError {
             AuthError::TokenExpired => StatusCode::UNAUTHORIZED,
             AuthError::Forbidden(_) => StatusCode::FORBIDDEN,
             AuthError::ApiKeyNotFound => StatusCode::UNAUTHORIZED,
-            AuthError::ApiKeyDisabled => StatusCode::UNAUTHORIZED,
-            AuthError::External(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AuthError::External(_) => StatusCode::SERVICE_UNAVAILABLE,
             AuthError::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             AuthError::Configuration(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AuthError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -81,8 +76,8 @@ impl AuthError {
     ///
     /// # One method, not a `matches!` at each call site
     ///
-    /// Spelled inline it reads as the obvious three —
-    /// `InvalidCredentials | ApiKeyNotFound | ApiKeyDisabled` — and leaves out
+    /// Spelled inline it reads as the obvious two —
+    /// `InvalidCredentials | ApiKeyNotFound` — and leaves out
     /// every way a *token* fails: a forged signature and an expired token are
     /// both `InvalidToken`, an expired API key is `TokenExpired`. The match below
     /// is exhaustive with no wildcard, so a new variant does not compile until
@@ -107,8 +102,7 @@ impl AuthError {
             AuthError::InvalidCredentials(_)
             | AuthError::InvalidToken(_)
             | AuthError::TokenExpired
-            | AuthError::ApiKeyNotFound
-            | AuthError::ApiKeyDisabled => true,
+            | AuthError::ApiKeyNotFound => true,
 
             AuthError::Unauthenticated
             | AuthError::Forbidden(_)
@@ -136,17 +130,13 @@ impl AuthError {
             | AuthError::InvalidCredentials(_)
             | AuthError::TokenExpired
             | AuthError::ApiKeyNotFound
-            | AuthError::ApiKeyDisabled
             | AuthError::InvalidToken(_) => crate::error::UNAUTHORIZED_TYPE,
 
             AuthError::Forbidden(_) => "ForbiddenException",
 
-            // Nothing about the caller's credential, so nothing to conceal — and
-            // all three are this server's fault, which is why they share the one
-            // type `AppError` uses for the same condition.
-            AuthError::External(_) | AuthError::Configuration(_) | AuthError::Internal(_) => {
-                "InternalServerError"
-            }
+            // Nothing about the caller's credential, so nothing to conceal.
+            AuthError::External(_) => "ServiceUnavailableException",
+            AuthError::Configuration(_) | AuthError::Internal(_) => "InternalServerError",
         }
     }
 
@@ -175,8 +165,8 @@ impl AuthError {
             // One sentence for every way a credential can be refused, and for a
             // request that carried none.
             //
-            // `ApiKeyDisabled` and `TokenExpired` are reachable only *after* the
-            // constant-time hash comparison succeeds, so naming either would
+            // `TokenExpired` is reachable only *after* the
+            // constant-time hash comparison succeeds, so naming it would
             // confirm that the key presented is real.
             //
             // It names the two mechanisms because that is configuration, not a
@@ -186,7 +176,6 @@ impl AuthError {
             | AuthError::InvalidCredentials(_)
             | AuthError::TokenExpired
             | AuthError::ApiKeyNotFound
-            | AuthError::ApiKeyDisabled
             | AuthError::InvalidToken(_) => "This request needs a valid credential: an \
                  `X-API-Key` header, or a bearer token this catalog's identity provider \
                  issued. The server log and the audit trail name which check failed."
@@ -197,9 +186,13 @@ impl AuthError {
 
             // Internal errors: never expose details, and log them so the
             // redaction costs the operator nothing.
-            AuthError::External(detail)
-            | AuthError::Configuration(detail)
-            | AuthError::Internal(detail) => {
+            AuthError::External(detail) => {
+                tracing::error!(error = %detail, "The identity provider could not be asked");
+                "The credential could not be checked, because the identity provider did not \
+                 answer. Try again shortly."
+                    .to_string()
+            }
+            AuthError::Configuration(detail) | AuthError::Internal(detail) => {
                 tracing::error!(
                     error = %detail,
                     kind = self.error_type(),
@@ -271,7 +264,6 @@ mod tests {
             AuthError::InvalidToken("bad signature".into()),
             AuthError::TokenExpired,
             AuthError::ApiKeyNotFound,
-            AuthError::ApiKeyDisabled,
         ] {
             assert!(
                 error.credential_was_rejected(),
@@ -333,8 +325,8 @@ mod tests {
     /// the type and the message.
     ///
     /// This is the whole point of the constant-time comparison in the API key
-    /// path. `ApiKeyDisabled` and `TokenExpired` are reachable only after
-    /// that comparison *succeeds*, so an answer that named either confirmed the
+    /// path. `TokenExpired` is reachable only after
+    /// that comparison *succeeds*, so an answer that named it confirmed the
     /// key presented is real — which is what somebody working through a dump of
     /// leaked credentials is trying to find out. `Unauthenticated` is in the set
     /// too: "you sent nothing" and "what you sent is wrong" must not be
@@ -346,7 +338,6 @@ mod tests {
             AuthError::InvalidCredentials("bad key".into()),
             AuthError::TokenExpired,
             AuthError::ApiKeyNotFound,
-            AuthError::ApiKeyDisabled,
             AuthError::InvalidToken("bad signature".into()),
         ];
 

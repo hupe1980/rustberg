@@ -46,7 +46,7 @@ pub async fn build_credential_provider(
     match config.provider.trim().to_ascii_lowercase().as_str() {
         "none" | "" => Ok(Arc::new(NoopCredentialProvider::new())),
 
-        "aws" => build_aws(config, prefixes),
+        "aws" => build_aws(config, prefixes).await,
         "gcs" | "gcp" => build_gcs(config, prefixes).await,
         "azure" | "adls" => build_azure(config, prefixes),
 
@@ -114,8 +114,17 @@ async fn build_signer(
     signing: &crate::config::server_config::SigningConfig,
     prefixes: Vec<String>,
 ) -> Result<Arc<dyn super::RequestSigner>, AppError> {
-    // The region only matters as a fallback: a client sends the region it
-    // resolved, and the signature must be for that one.
+    // Named outright in `[storage.properties]`, the keys this server reads the
+    // store with are the ones it signs with.
+    if let Some(keys) = static_keys(crate::catalog::file_io::storage_properties()) {
+        return Ok(Arc::new(super::AwsSigV4Signer::with_credentials(
+            aws_credential_types::provider::SharedCredentialsProvider::new(keys),
+            prefixes,
+        )));
+    }
+
+    // Only for the credential chain, which may have to call STS. A signature is
+    // for the region its request names.
     let region = signing
         .region
         .clone()
@@ -123,6 +132,20 @@ async fn build_signer(
         .unwrap_or_else(|| "us-east-1".to_string());
 
     Ok(Arc::new(super::AwsSigV4Signer::new(region, prefixes).await))
+}
+
+/// The access key `[storage.properties]` names, if it names one.
+#[cfg(feature = "remote-signing")]
+fn static_keys(
+    storage: &std::collections::HashMap<String, String>,
+) -> Option<aws_credential_types::Credentials> {
+    Some(aws_credential_types::Credentials::new(
+        storage.get("s3.access-key-id")?,
+        storage.get("s3.secret-access-key")?,
+        storage.get("s3.session-token").cloned(),
+        None,
+        "storage.properties",
+    ))
 }
 
 #[cfg(not(feature = "remote-signing"))]
@@ -139,7 +162,7 @@ async fn build_signer(
 }
 
 #[cfg(feature = "aws-credentials")]
-fn build_aws(
+async fn build_aws(
     config: &CredentialsConfig,
     prefixes: Vec<String>,
 ) -> Result<Arc<dyn StorageCredentialProvider>, AppError> {
@@ -164,34 +187,14 @@ fn build_aws(
         )?);
     }
 
-    // `AwsStsCredentialProvider::new` resolves the ambient AWS config, which is
-    // async. Blocking here would deadlock inside the runtime, so this is built
-    // on the caller's runtime by the async wrapper below.
-    let provider = block_on_current_runtime(AwsStsCredentialProvider::new(sts))?;
+    let provider = AwsStsCredentialProvider::new(sts).await.map_err(|e| {
+        AppError::Internal(format!("Failed to initialise AWS credential vending: {e}"))
+    })?;
     Ok(Arc::new(provider))
 }
 
-/// Runs an AWS SDK constructor to completion on the current runtime.
-///
-/// `AwsStsCredentialProvider::new` is `async` only because loading ambient AWS
-/// configuration is; there is no I/O that can block indefinitely. Keeping
-/// [`build_aws`] synchronous lets the feature-gated variants share one
-/// signature.
-#[cfg(feature = "aws-credentials")]
-fn block_on_current_runtime<T>(
-    fut: impl std::future::Future<Output = Result<T, super::StorageCredentialVendingError>>,
-) -> Result<T, AppError> {
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current()
-            .block_on(fut)
-            .map_err(|e| {
-                AppError::Internal(format!("Failed to initialise AWS credential vending: {e}"))
-            })
-    })
-}
-
 #[cfg(not(feature = "aws-credentials"))]
-fn build_aws(
+async fn build_aws(
     _config: &CredentialsConfig,
     _prefixes: Vec<String>,
 ) -> Result<Arc<dyn StorageCredentialProvider>, AppError> {

@@ -23,7 +23,7 @@
 //! Both behaviours are configurable, and the default is the safe one.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -125,8 +125,8 @@ impl AuditSink for StdoutSink {
 ///
 /// # Durability
 ///
-/// Writes are buffered and the buffer is flushed on every record, so a crash
-/// loses nothing that was acknowledged. The file is **not** `fsync`ed per record:
+/// Every record is written before it is acknowledged, so a crash of this process
+/// loses none. The file is **not** `fsync`ed per record:
 /// that costs a disk round trip on every authorization decision, and the failure
 /// it protects against — power loss between write and page-cache flush — is one
 /// a deployment that cares about should be addressing with a replicated sink
@@ -134,15 +134,15 @@ impl AuditSink for StdoutSink {
 ///
 /// # Rotation
 ///
-/// There is deliberately none. Rotation is what `logrotate` and every container
-/// log driver already do, and doing it here would mean reimplementing size
-/// tracking, naming, retention and compression — all of it worse. The file is
-/// reopened on `SIGHUP`-style external rotation because the handle follows the
-/// inode; operators using `copytruncate` avoid the problem entirely.
+/// Rotating is left to `logrotate` or the container's log driver; noticing it is
+/// not. A record goes to whatever file is at the path *now*: one that was renamed
+/// or deleted is replaced before the next record, so no signal and no restart is
+/// needed, and records do not disappear into an unlinked file. `copytruncate`
+/// works too, but can lose the records written while it copies.
 #[derive(Debug)]
 pub struct FileSink {
     path: PathBuf,
-    writer: Mutex<BufWriter<File>>,
+    file: Mutex<File>,
 }
 
 impl FileSink {
@@ -160,30 +160,50 @@ impl FileSink {
         {
             std::fs::create_dir_all(parent)?;
         }
+        let file = Mutex::new(Self::append_to(&path)?);
+        Ok(Self { path, file })
+    }
 
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    fn append_to(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
 
-        Ok(Self {
-            path,
-            writer: Mutex::new(BufWriter::new(file)),
-        })
+    /// Whether `file` is still what is at the path.
+    #[cfg(unix)]
+    fn is_current(&self, file: &File) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let open = file.metadata()?;
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok((there.dev(), there.ino()) == (open.dev(), open.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An open file cannot be renamed or deleted here.
+    #[cfg(not(unix))]
+    fn is_current(&self, _file: &File) -> std::io::Result<bool> {
+        Ok(true)
     }
 }
 
 impl AuditSink for FileSink {
     fn write(&self, event: &AuditEvent) -> Result<(), AuditError> {
-        let line = serde_json::to_string(event)?;
-        let mut writer = self.writer.lock();
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        // Flushed per record: a buffered record that is still in memory when the
-        // process dies was never audited, and the caller was told it was.
-        writer.flush()?;
+        let mut line = serde_json::to_vec(event)?;
+        line.push(b'\n');
+        let mut file = self.file.lock();
+        if !self.is_current(&file)? {
+            *file = Self::append_to(&self.path)?;
+        }
+        // One unbuffered write: a record still in memory when the process dies
+        // was never audited, and the caller was told it was.
+        file.write_all(&line)?;
         Ok(())
     }
 
     fn flush(&self) -> Result<(), AuditError> {
-        self.writer.lock().flush()?;
+        self.file.lock().flush()?;
         Ok(())
     }
 
@@ -357,6 +377,28 @@ mod tests {
         let auditor = Auditor::new(Box::new(BrokenSink), false);
         assert!(auditor.record(&event()).is_ok());
         assert_eq!(auditor.dropped(), 1);
+    }
+
+    /// `logrotate` renames the file and expects the next record in a new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_rotated_file_is_replaced_before_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let rotated = dir.path().join("audit.jsonl.1");
+        let records = |path: &Path| std::fs::read_to_string(path).unwrap().lines().count();
+
+        let sink = FileSink::open(&path).unwrap();
+        sink.write(&event()).unwrap();
+        std::fs::rename(&path, &rotated).unwrap();
+        sink.write(&event()).unwrap();
+        sink.write(&event()).unwrap();
+        assert_eq!((records(&rotated), records(&path)), (1, 2));
+
+        // A path that cannot be written is a lost record, never a silent one.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(sink.write(&event()).is_err());
     }
 
     #[test]

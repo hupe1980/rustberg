@@ -45,15 +45,12 @@ use crate::app::AppState;
 /// Health check response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthStatus {
-    /// Service status: "healthy" or "unhealthy".
+    /// Always "healthy": a process that is not cannot say so.
     pub status: String,
     /// Service version from Cargo.toml.
     pub version: String,
     /// Current server timestamp (Unix epoch seconds).
     pub timestamp: u64,
-    /// Uptime in seconds since the process started.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uptime_seconds: Option<u64>,
 }
 
 impl HealthStatus {
@@ -68,20 +65,6 @@ impl HealthStatus {
             status: "healthy".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp,
-            uptime_seconds: None,
-        }
-    }
-
-    /// Creates an unhealthy status response.
-    pub fn unhealthy(reason: String) -> Self {
-        Self {
-            status: format!("unhealthy: {}", reason),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            timestamp: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            uptime_seconds: None,
         }
     }
 }
@@ -100,6 +83,14 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// catalog and the object store. A kubelet probes every few seconds, so two
 /// seconds of staleness costs its accuracy nothing.
 const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The last probe of one [`App`](crate::App), and when it was made.
+///
+/// Held by the app rather than by the process: a host may embed two, and one
+/// that is ready says nothing about the other. An async mutex, because the probe
+/// is awaited while it is held.
+#[derive(Debug, Default)]
+pub struct ReadinessCache(tokio::sync::Mutex<Option<(tokio::time::Instant, ReadinessStatus)>>);
 
 /// Readiness check response with detailed component status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,16 +260,7 @@ impl ReadinessStatus {
     /// of probes is one round trip rather than one each — which is the whole
     /// point, since the burst is the thing an unauthenticated caller controls.
     pub async fn cached(state: &AppState) -> Self {
-        use tokio::sync::Mutex;
-        use tokio::time::Instant;
-
-        // Keyed by nothing: one process, one readiness. `tokio::sync::Mutex`
-        // rather than a synchronous one because the probe is awaited while held.
-        static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, ReadinessStatus)>>> =
-            std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
-
-        let mut slot = cache.lock().await;
+        let mut slot = state.readiness.0.lock().await;
         if let Some((probed_at, status)) = slot.as_ref()
             && probed_at.elapsed() < PROBE_TTL
         {
@@ -286,7 +268,7 @@ impl ReadinessStatus {
         }
 
         let status = Self::check(state).await;
-        *slot = Some((Instant::now(), status.clone()));
+        *slot = Some((tokio::time::Instant::now(), status.clone()));
         status
     }
 }
@@ -309,7 +291,7 @@ impl ReadinessStatus {
 /// ```json
 /// {
 ///   "status": "healthy",
-///   "version": "0.8.0",
+///   "version": "0.9.0",
 ///   "timestamp": 1704067200
 /// }
 /// ```
@@ -336,7 +318,7 @@ pub async fn health_handler() -> impl IntoResponse {
 /// ```json
 /// {
 ///   "status": "ready",
-///   "version": "0.8.0",
+///   "version": "0.9.0",
 ///   "timestamp": 1704067200,
 ///   "components": {
 ///     "catalog": { "status": "ready" },
@@ -409,13 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn test_health_status_unhealthy() {
-        let status = HealthStatus::unhealthy("test error".to_string());
-        assert!(status.status.contains("unhealthy"));
-        assert!(status.status.contains("test error"));
-    }
-
-    #[test]
     fn test_component_status() {
         let ready = ComponentStatus::ready();
         assert_eq!(ready.status, "ready");
@@ -458,6 +433,7 @@ mod tests {
             rate_limiter: Arc::new(RateLimiter::new(RateLimitConfig::default())),
             idempotency_cache: Arc::new(IdempotencyCache::new(Duration::from_secs(3600))),
             metrics: Arc::new(crate::observability::MetricsRegistry::new()),
+            readiness: Arc::default(),
             auditor: Arc::new(crate::auth::Auditor::disabled()),
             events: None,
             grant_max_days: 90,

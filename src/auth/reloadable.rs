@@ -275,7 +275,7 @@ mod tests {
         let outcome = authz.decide(&admin_ctx()).await;
         assert!(!outcome.is_allowed(), "the new policy set permits nothing");
         assert!(
-            outcome.is_default_deny(),
+            outcome.matched_policies.is_empty(),
             "an empty policy set denies by default rather than by rule"
         );
     }
@@ -318,6 +318,7 @@ mod tests {
             }
             async fn append(
                 &self,
+                _: u64,
                 _: &str,
                 _: &str,
                 _: Option<&str>,
@@ -426,6 +427,7 @@ mod tests {
         }
         async fn append(
             &self,
+            _: u64,
             _: &str,
             _: &str,
             _: Option<&str>,
@@ -502,6 +504,7 @@ mod tests {
             }
             async fn append(
                 &self,
+                _: u64,
                 _: &str,
                 _: &str,
                 _: Option<&str>,

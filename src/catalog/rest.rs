@@ -2,42 +2,22 @@
 //!
 //! # Why this client is hand-written
 //!
-//! `iceberg-catalog-rest` exists and implements [`iceberg::Catalog`]. It is the
-//! obvious choice and it is the wrong one here, for two reasons that are both
-//! about this crate's own constraints rather than the quality of that one:
-//!
-//! - **It cannot page.** `Catalog::list_tables` returns `Vec<TableIdent>`, so
-//!   every listing materialises the whole namespace. That is precisely the
-//!   limitation [`CatalogStore`](super::store) was defined to escape, and
-//!   adopting it for federated mounts would bring it back exactly where the
-//!   catalog is remote and the cost is highest.
-//! - **It pins a second HTTP stack.** It depends on `reqwest` 0.12 with
-//!   `default-features = false` and no TLS feature, while this crate is on 0.13
-//!   with rustls. Two semver-incompatible reqwest trees would ship in one
-//!   binary, and the older one would have no TLS backend at all — so `https://`
-//!   mounts, the only kind anyone federates, would fail to connect.
-//!
-//! The subset needed for a read-only mount is eight endpoints of ordinary JSON.
-//! Writing it directly costs less than working around either problem.
+//! `iceberg-catalog-rest` cannot page: `Catalog::list_tables` returns a `Vec`, so every
+//! listing would fetch the whole namespace from a remote. It also depends on another
+//! major version of `reqwest`, without a TLS backend. A read-only mount needs eight
+//! endpoints of ordinary JSON.
 //!
 //! # Why read-only
 //!
-//! Proxying a commit is possible — the requirements and updates would be
-//! forwarded verbatim — but a write that lands in a catalog Rustberg does not
-//! own is a different promise from one it does. Reads are the case federation is
-//! actually for: one endpoint, one identity, over catalogs that already exist.
-//! Writes stay with whoever owns them.
+//! A write that lands in a catalog Rustberg does not own is a promise it cannot keep.
+//! Writes stay with the owner.
 //!
-//! # Capabilities are negotiated, not assumed
+//! # Capabilities are negotiated
 //!
-//! The remote's own `GET /v1/config` lists the endpoints it serves, and
-//! [`RestCatalog::connect`] derives this mount's capabilities from it. A remote
-//! that does not serve views produces a mount that reports no views, rather than
-//! one that offers them and fails on use.
-//!
-//! The same response says where the catalog is: a server holding several
-//! warehouses is asked for one with `?warehouse=` and answers with a `prefix`,
-//! which then sits in the path of every request.
+//! [`RestCatalog::connect`] derives this mount's capabilities from the remote's
+//! `GET /v1/config`: a remote without views gives a mount without views. A server that
+//! holds several warehouses is asked for one with `?warehouse=` and answers with a
+//! `prefix`, which then sits in the path of every request.
 
 use std::collections::HashMap;
 
@@ -46,24 +26,19 @@ use iceberg::spec::{TableMetadata, ViewMetadata};
 use iceberg::table::Table;
 use iceberg::{
     Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime, TableCreation, TableIdent,
-    TableRequirement, TableUpdate,
 };
 use serde::Deserialize;
 
 use super::capabilities::Capabilities;
 use super::store::{CatalogStore, Entry, Page, PageRequest, StorageHealthStatus, TableCommit};
+use crate::names::percent_encode;
 
-/// Separator the Iceberg REST spec uses between namespace levels in a path.
+/// The `GET /v1/config` property naming the separator between namespace levels,
+/// percent-encoded as it appears in a path.
 ///
-/// A unit separator, percent-encoded in the URL. Joining on `.` would be
-/// ambiguous for a namespace whose name contains one.
-/// The same separator this crate keys on, sent across the hop.
-///
-/// A remote catalog's REST path encodes a multi-level namespace with the unit
-/// separator, which is also what the registries key on and what a request
-/// arrives with — so this is [`crate::names::PART_SEPARATOR`], not a second
-/// opinion about it.
-const NAMESPACE_SEPARATOR: char = crate::names::PART_SEPARATOR;
+/// Absent, it is the unit separator, which is also what this crate keys on.
+/// Catalogs behind a proxy that refuses control characters name another one.
+const NAMESPACE_SEPARATOR: &str = "namespace-separator";
 
 /// Separates a remote page token from the offset into the page it produced.
 ///
@@ -163,6 +138,8 @@ pub struct RestCatalog {
     /// What every other path is appended to: `{uri}/v1`, then the prefix the
     /// remote assigned, if it assigned one.
     base: String,
+    /// What the remote puts between namespace levels, decoded.
+    separator: String,
     /// Bearer token presented to the remote, if it requires one.
     token: Option<String>,
     capabilities: Capabilities,
@@ -322,6 +299,19 @@ impl RestCatalog {
             _ => format!("{uri}/v1"),
         };
 
+        let separator = match config.setting(NAMESPACE_SEPARATOR) {
+            None | Some("") => crate::names::PART_SEPARATOR.to_string(),
+            Some(encoded) => crate::names::percent_decode(encoded).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "The catalog at {uri} names '{encoded}' as its namespace separator, \
+                         which is not percent-encoded text"
+                    ),
+                )
+            })?,
+        };
+
         tracing::info!(
             base = %base,
             views = capabilities.views,
@@ -332,6 +322,7 @@ impl RestCatalog {
             client,
             config_url,
             base,
+            separator,
             token,
             capabilities,
             // The mount reads metadata files itself, so it needs a `FileIO` that
@@ -352,11 +343,7 @@ impl RestCatalog {
             .iter()
             .any(|endpoint| endpoint.starts_with("GET ") && endpoint.contains("/views/"));
 
-        if serves_views {
-            Capabilities::read_only()
-        } else {
-            Capabilities::read_only_without_views()
-        }
+        Capabilities::remote(serves_views)
     }
 
     /// The capabilities negotiated at connection time.
@@ -364,9 +351,32 @@ impl RestCatalog {
         self.capabilities
     }
 
-    /// Percent-encodes a namespace into one path segment.
-    fn encode_namespace(namespace: &NamespaceIdent) -> String {
-        encode_segment(&namespace.as_ref().join(&NAMESPACE_SEPARATOR.to_string()))
+    /// A namespace as the remote spells it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NamespaceNotFound`] for a level containing the separator.
+    /// The remote would read it as two levels and answer for another namespace
+    /// than the one the caller was authorized for.
+    fn joined(&self, namespace: &NamespaceIdent) -> Result<String> {
+        if namespace
+            .iter()
+            .any(|level| level.contains(&self.separator))
+        {
+            return Err(Error::new(
+                ErrorKind::NamespaceNotFound,
+                namespace.join("."),
+            ));
+        }
+        Ok(namespace.as_ref().join(&self.separator))
+    }
+
+    /// The path of a namespace.
+    fn path_of(&self, namespace: &NamespaceIdent) -> Result<String> {
+        Ok(format!(
+            "/namespaces/{}",
+            percent_encode(&self.joined(namespace)?)
+        ))
     }
 
     /// Issues a GET and decodes the body.
@@ -545,9 +555,9 @@ impl RestCatalog {
     /// is not there.
     async fn load_table_response(&self, table: &TableIdent) -> Result<Option<LoadTableResponse>> {
         let path = format!(
-            "/namespaces/{}/tables/{}",
-            Self::encode_namespace(table.namespace()),
-            encode_segment(table.name())
+            "{}/tables/{}",
+            self.path_of(table.namespace())?,
+            percent_encode(table.name())
         );
         self.get::<LoadTableResponse>(&path).await
     }
@@ -641,26 +651,9 @@ fn encode_query(pairs: &[(&str, String)]) -> String {
         if index > 0 {
             out.push('&');
         }
-        out.push_str(&encode_segment(key));
+        out.push_str(&percent_encode(key));
         out.push('=');
-        out.push_str(&encode_segment(value));
-    }
-    out
-}
-
-/// Percent-encodes a path segment.
-///
-/// Namespaces contain a unit separator and may contain any Unicode; leaving them
-/// raw would produce a URL the remote parses differently or rejects.
-fn encode_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
+        out.push_str(&percent_encode(value));
     }
     out
 }
@@ -677,10 +670,7 @@ impl CatalogStore for RestCatalog {
         let resume = RemoteCursor::parse(page.after.as_deref());
         let mut query = Self::page_query(page, &resume);
         if let Some(parent) = parent {
-            query.push((
-                "parent",
-                parent.as_ref().join(&NAMESPACE_SEPARATOR.to_string()),
-            ));
+            query.push(("parent", self.joined(parent)?));
         }
 
         let Some(response) = self
@@ -726,7 +716,7 @@ impl CatalogStore for RestCatalog {
     }
 
     async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
-        let path = format!("/namespaces/{}", Self::encode_namespace(namespace));
+        let path = self.path_of(namespace)?;
 
         let Some(response) = self.get::<GetNamespaceResponse>(&path).await? else {
             return Err(Error::new(
@@ -742,8 +732,11 @@ impl CatalogStore for RestCatalog {
     }
 
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
-        let path = format!("/namespaces/{}", Self::encode_namespace(namespace));
-        Ok(self.get::<GetNamespaceResponse>(&path).await?.is_some())
+        match self.get_namespace(namespace).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NamespaceNotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     async fn update_namespace(
@@ -766,7 +759,7 @@ impl CatalogStore for RestCatalog {
         namespace: &NamespaceIdent,
         page: &PageRequest,
     ) -> Result<Page<TableIdent>> {
-        let path = format!("/namespaces/{}/tables", Self::encode_namespace(namespace));
+        let path = format!("{}/tables", self.path_of(namespace)?);
 
         let resume = RemoteCursor::parse(page.after.as_deref());
         let Some(response) = self
@@ -837,15 +830,6 @@ impl CatalogStore for RestCatalog {
         Err(Self::read_only("Registering a table"))
     }
 
-    async fn commit_table(
-        &self,
-        _: &TableIdent,
-        _: Vec<TableRequirement>,
-        _: Vec<TableUpdate>,
-    ) -> Result<Table> {
-        Err(Self::read_only("Committing to a table"))
-    }
-
     async fn commit_tables_atomic(&self, _: Vec<TableCommit>) -> Result<Vec<Table>> {
         Err(Self::read_only("A multi-table transaction"))
     }
@@ -873,7 +857,7 @@ impl CatalogStore for RestCatalog {
             return Ok(Page::empty());
         }
 
-        let path = format!("/namespaces/{}/views", Self::encode_namespace(namespace));
+        let path = format!("{}/views", self.path_of(namespace)?);
 
         let resume = RemoteCursor::parse(page.after.as_deref());
         let Some(response) = self
@@ -899,9 +883,9 @@ impl CatalogStore for RestCatalog {
             return Ok(false);
         }
         let path = format!(
-            "/namespaces/{}/views/{}",
-            Self::encode_namespace(view.namespace()),
-            encode_segment(view.name())
+            "{}/views/{}",
+            self.path_of(view.namespace())?,
+            percent_encode(view.name())
         );
         Ok(self.get::<LoadViewResponse>(&path).await?.is_some())
     }
@@ -915,9 +899,9 @@ impl CatalogStore for RestCatalog {
         }
 
         let path = format!(
-            "/namespaces/{}/views/{}",
-            Self::encode_namespace(view.namespace()),
-            encode_segment(view.name())
+            "{}/views/{}",
+            self.path_of(view.namespace())?,
+            percent_encode(view.name())
         );
 
         let Some(response) = self.get::<LoadViewResponse>(&path).await? else {
@@ -998,28 +982,20 @@ mod tests {
     }
 
     #[test]
-    fn a_namespace_is_one_encoded_path_segment() {
-        // The unit separator must be percent-encoded, or the remote sees two
-        // path segments where the spec says one.
-        assert_eq!(RestCatalog::encode_namespace(&ns(&["a", "b"])), "a%1Fb");
-        assert_eq!(RestCatalog::encode_namespace(&ns(&["plain"])), "plain");
-    }
-
-    #[test]
     fn reserved_characters_are_encoded() {
-        assert_eq!(encode_segment("a/b"), "a%2Fb");
-        assert_eq!(encode_segment("a b"), "a%20b");
-        assert_eq!(encode_segment("a?b#c"), "a%3Fb%23c");
+        assert_eq!(percent_encode("a/b"), "a%2Fb");
+        assert_eq!(percent_encode("a b"), "a%20b");
+        assert_eq!(percent_encode("a?b#c"), "a%3Fb%23c");
     }
 
     #[test]
     fn unreserved_characters_are_left_alone() {
-        assert_eq!(encode_segment("events-2024_v1.0~x"), "events-2024_v1.0~x");
+        assert_eq!(percent_encode("events-2024_v1.0~x"), "events-2024_v1.0~x");
     }
 
     #[test]
     fn non_ascii_is_encoded_as_utf8_bytes() {
-        assert_eq!(encode_segment("café"), "caf%C3%A9");
+        assert_eq!(percent_encode("café"), "caf%C3%A9");
     }
 
     #[test]
@@ -1297,10 +1273,6 @@ mod tests {
         let negotiated = RestCatalog::negotiate(&everything);
 
         assert!(!negotiated.write);
-        assert!(!negotiated.multi_table_commit);
-        assert!(!negotiated.register);
-        assert!(!negotiated.stage_create);
-        assert!(!negotiated.purge);
     }
 
     /// A refusal must say where the write should go instead.

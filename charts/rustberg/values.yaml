@@ -50,21 +50,14 @@ rustberg:
       enabled: false
       certSecretName: ""
 
-  # Storage.
-  #
-  # Two distinct locations. The *catalog* is a redb file on the PersistentVolume
-  # below and is never an object-store URL. The *warehouse* is where tables live
-  # and may be any supported scheme.
+  # The catalog: which tables exist. Where their files live is `warehouse`, below.
   catalog:
     # Which registry holds namespaces, tables and views.
     #
     #   postgres - shared database; any number of replicas (default here)
     #   redb     - a file on the PersistentVolume; exactly one replica
     #
-    # redb is the right choice for embedding and single-node installs, and the
-    # wrong one for a cluster: redb locks the file, so a second pod fails to
-    # start rather than sharing. If you are deploying to Kubernetes you almost
-    # certainly want postgres.
+    # redb locks its file, so a second pod cannot start.
     backend: "postgres"
 
     # Used when backend is "redb": directory on the mounted volume.
@@ -74,11 +67,8 @@ rustberg:
       # Where the catalog database is. Point this at a Secret holding the DSN:
       #   postgres://user:password@host:5432/rustberg
       #
-      # This chart deliberately bundles no database. A Postgres subchart would
-      # be a StatefulSet with no backups, no failover and no upgrade story —
-      # everything a real deployment needs from its database, missing. Use a
-      # managed instance (RDS, Cloud SQL, Azure Database) or an operator such as
-      # CloudNativePG, and give Rustberg its DSN.
+      # The chart bundles no database: use a managed instance or an operator such
+      # as CloudNativePG.
       existingSecret: ""
       existingSecretKey: "dsn"
 
@@ -185,6 +175,9 @@ service:
 # =============================================================================
 # Ingress Configuration
 # =============================================================================
+# Needs `[server] trusted_proxies` in `rustberg.config`: the range the ingress
+# controller's pods run in. Without it every client has the ingress's address, so
+# they share one rate limit, and a few wrong keys from one lock out all of them.
 ingress:
   enabled: false
   className: ""
@@ -236,13 +229,15 @@ securityContext:
 # =============================================================================
 # Resources
 # =============================================================================
+# The server's caches are bounded (about 200 MiB of table metadata and answers to
+# retried requests), and a scan plan over a large table needs its manifests in
+# memory. There is no CPU limit: it would throttle a planner while the node idles.
 resources:
   limits:
-    cpu: 500m
-    memory: 256Mi
+    memory: 1Gi
   requests:
     cpu: 100m
-    memory: 64Mi
+    memory: 256Mi
 
 # =============================================================================
 # Probes
@@ -268,21 +263,17 @@ readinessProbe:
 # =============================================================================
 # Shutdown
 # =============================================================================
-# Removing a pod from the Service's endpoints and sending it SIGTERM happen at
-# the same time, and the removal still has to reach every kube-proxy and
-# ingress. A server that stops accepting the instant it is signalled refuses
-# whatever arrives in that window, and clients see connection errors on every
-# rolling update.
+# Rustberg keeps serving for `drainDelaySeconds` after SIGTERM, until every
+# ingress has learned that the pod is leaving, then drains in-flight requests. A
+# preStop hook cannot do this: the image has no shell.
 #
-# The usual fix is a preStop hook that sleeps, which cannot work here: the image
-# is distroless and has no shell. Rustberg does the wait itself — it keeps
-# serving for `drainDelaySeconds` after SIGTERM, then drains in-flight requests.
-#
-# terminationGracePeriodSeconds must cover the delay *plus* the drain, or the
-# kubelet SIGKILLs the process partway through it.
+# terminationGracePeriodSeconds must cover the delay, the 30-second drain and the
+# work after it (deletions under way, queued events, closing the catalog), or the
+# kubelet SIGKILLs the process partway through. The chart refuses less than the
+# delay plus 60.
 shutdown:
   drainDelaySeconds: 5
-  terminationGracePeriodSeconds: 60
+  terminationGracePeriodSeconds: 75
 
 # =============================================================================
 # Persistence
@@ -313,6 +304,7 @@ topologySpreadConstraints: []
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
+  # Set, this replaces minAvailable.
   # maxUnavailable: 1
 
 # =============================================================================

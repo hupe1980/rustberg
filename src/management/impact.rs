@@ -41,6 +41,7 @@ use crate::auth::{
 use crate::catalog::PageRequest;
 use crate::catalog::v1::guard;
 use crate::error::{AppError, Result};
+use crate::labels::Labels;
 
 /// Evaluations one review may perform: one per (subject, resource, action),
 /// each deciding both sides. Deterministic, so a test can reach it.
@@ -131,28 +132,15 @@ pub async fn impact(
 
     guard::authorize_policy_set(&state, &asker, &request, Action::Read).await?;
 
-    let candidate = CedarAuthorizer::new(&payload.source).map_err(|e| {
-        AppError::BadRequest(format!("The submitted policy set is not usable: {e}"))
-    })?;
+    let candidate = super::policies::candidate(payload.source).await?;
 
     // The subjects come from both texts: a rule the candidate removes names
     // somebody who may lose access.
-    let in_force_source = match admin.store.get(admin.authorizer.loaded_sequence()).await? {
-        Some(revision) => revision.source,
-        None => admin
-            .store
-            .current()
-            .await?
-            .map(|r| r.source)
-            .unwrap_or_default(),
-    };
     let mut named = candidate.named_principals();
-    if let Ok(in_force) = CedarAuthorizer::new(&in_force_source) {
-        merge(&mut named, in_force.named_principals());
-    }
+    merge(&mut named, admin.authorizer.snapshot().named_principals());
     let subjects = subjects(&named, asker.tenant_id());
 
-    let tables = readable_tables(&state, &asker, &request).await?;
+    let (tables, all) = readable_tables(&state, &asker, &request, MAX_NAMESPACES).await?;
     // Counted before anything is evaluated: the policy set's rows first, then
     // as many whole tables as the rest of the bound allows.
     let checked_tables = tables_within_bound(subjects.len(), tables.len(), MAX_EVALUATIONS);
@@ -162,6 +150,7 @@ pub async fn impact(
 
     // The policy set itself: who gains the right to read or change the rules.
     for (subject, principal) in &subjects {
+        tokio::task::yield_now().await;
         for action in POLICY_ACTIONS {
             let context = AuthzContext::new(
                 principal.clone(),
@@ -184,23 +173,25 @@ pub async fn impact(
 
     // Tables, graded where read access or its restrictions changed.
     let mut loaded = BTreeMap::new();
-    for (namespace, name, owner) in tables.iter().take(checked_tables) {
-        let display = format!("{}.{name}", namespace.join("."));
-        let ident = iceberg::TableIdent::new(namespace.clone(), name.clone());
-        let labels = state.catalog.table_governance(&ident).await?.labels;
+    for readable in tables.iter().take(checked_tables) {
+        let (ident, labels) = (&readable.table, &readable.labels);
+        let display = format!("{}.{}", ident.namespace().join("."), ident.name());
         for (subject, principal) in &subjects {
+            // Tens of thousands of decisions, none of which waits for anything:
+            // other requests get their turn in between.
+            tokio::task::yield_now().await;
             for action in TABLE_ACTIONS {
                 let context = AuthzContext::new(
                     principal.clone(),
-                    Resource::table(owner, namespace.to_vec(), name)
+                    Resource::table(&readable.owner, ident.namespace().to_vec(), ident.name())
                         .with_tags(labels.object_labels.clone()),
                     action.clone(),
                 );
                 evaluations += 1;
                 let mut before = state.authorizer.decide(&context).await;
                 let mut after = Authorizer::decide(&candidate, &context).await;
-                before.obligations.settle_labels(&labels);
-                after.obligations.settle_labels(&labels);
+                before.obligations.settle_labels(labels);
+                after.obligations.settle_labels(labels);
                 let change = match (before.is_allowed(), after.is_allowed()) {
                     (false, true) => "gains",
                     (true, false) => "loses",
@@ -214,7 +205,7 @@ pub async fn impact(
                 let (mut before_side, mut after_side) = (None, None);
                 if action == Action::Read {
                     if !loaded.contains_key(&display) {
-                        loaded.insert(display.clone(), state.catalog.load_table(&ident).await.ok());
+                        loaded.insert(display.clone(), state.catalog.load_table(ident).await.ok());
                     }
                     if let Some(Some(table)) = loaded.get(&display) {
                         let snapshot = table.metadata().current_snapshot();
@@ -261,7 +252,7 @@ pub async fn impact(
             principals: subjects.into_iter().map(|(s, _)| s).collect(),
             tables: checked_tables,
             evaluations,
-            truncated: checked_tables < tables.len(),
+            truncated: !all || checked_tables < tables.len(),
             unchecked_tables: tables.len() - checked_tables,
         },
         changes,
@@ -343,21 +334,38 @@ fn subjects(named: &NamedPrincipals, tenant: &str) -> Vec<(Subject, Principal)> 
     out
 }
 
-/// Every table the asker may read, with its namespace's owner. Asked as a
+/// A table the asker may read.
+struct Readable {
+    table: iceberg::TableIdent,
+    /// Its namespace's.
+    owner: String,
+    labels: Labels,
+}
+
+/// Every table the asker may read. Asked as a
 /// listing asks, which records nothing: the asker's own `Read` on the policy set
 /// is the recorded decision, and a row per table would bury it.
+///
+/// Says beside them whether that is all of them, or the walk stopped at
+/// `max_namespaces`.
 async fn readable_tables(
     state: &AppState,
     asker: &Principal,
     asked: &RequestContext,
-) -> Result<Vec<(iceberg::NamespaceIdent, String, String)>> {
+    max_namespaces: usize,
+) -> Result<(Vec<Readable>, bool)> {
     let mut out = Vec::new();
     let mut queue: Vec<Option<iceberg::NamespaceIdent>> = vec![None];
     let mut seen = BTreeSet::new();
+    let mut walked = 0;
+    let mut all = true;
     while let Some(parent) = queue.pop() {
-        if seen.len() >= MAX_NAMESPACES {
+        // The root is not one of them.
+        if walked > max_namespaces {
+            all = false;
             break;
         }
+        walked += 1;
         let mut request = PageRequest::default();
         loop {
             let page = state
@@ -382,11 +390,16 @@ async fn readable_tables(
         let mut request = PageRequest::default();
         loop {
             let page = state.catalog.list_tables(&namespace, &request).await?;
+            let page = guard::labelled(state, &namespace, page).await?;
             for entry in page.entries {
-                let name = entry.item.name().to_string();
-                let target = guard::Target::Table(&name);
-                if guard::can_see(state, asker, asked, &owner, &namespace, target).await {
-                    out.push((namespace.clone(), name, owner.clone()));
+                let (table, labels) = entry.item;
+                let target = guard::Target::Table(table.name());
+                if guard::can_see(state, asker, asked, &owner, &namespace, target, &labels).await {
+                    out.push(Readable {
+                        table,
+                        owner: owner.clone(),
+                        labels,
+                    });
                 }
             }
             match page.next {
@@ -395,8 +408,8 @@ async fn readable_tables(
             }
         }
     }
-    out.sort();
-    Ok(out)
+    out.sort_by(|a, b| a.table.cmp(&b.table));
+    Ok((out, all))
 }
 
 async fn compare(
@@ -478,18 +491,7 @@ pub async fn access(
     )
     .await?;
 
-    let source = match admin.store.get(admin.authorizer.loaded_sequence()).await? {
-        Some(revision) => revision.source,
-        None => admin
-            .store
-            .current()
-            .await?
-            .map(|r| r.source)
-            .unwrap_or_default(),
-    };
-    let named = CedarAuthorizer::new(&source)
-        .map(|a| a.named_principals())
-        .unwrap_or_default();
+    let named = admin.authorizer.snapshot().named_principals();
     let loaded = state.catalog.load_table(&table).await?;
     let snapshot = loaded.metadata().current_snapshot();
 
@@ -550,5 +552,35 @@ mod tests {
             40,
             "a small catalog is whole"
         );
+    }
+
+    /// A walk that stopped early says so, or a review would read as covering a
+    /// catalog it saw half of.
+    #[tokio::test]
+    async fn a_walk_that_stops_early_says_so() {
+        let app = crate::App::builder()
+            .with_warehouse_location("memory://walk")
+            .build()
+            .await
+            .expect("build app");
+        let state = app.state();
+        for name in ["a", "b"] {
+            let namespace = iceberg::NamespaceIdent::new(name.to_string());
+            state
+                .catalog
+                .create_namespace(&namespace, Default::default())
+                .await
+                .expect("create namespace");
+        }
+        let asker = Principal::embedded("p", "acme").build();
+        let request = RequestContext::default();
+        let walk = async |max| {
+            readable_tables(state, &asker, &request, max)
+                .await
+                .unwrap()
+                .1
+        };
+        assert!(!walk(1).await);
+        assert!(walk(2).await);
     }
 }

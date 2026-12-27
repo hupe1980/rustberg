@@ -1,13 +1,8 @@
 //! Postgres-backed catalog, for deployments that need more than one replica.
 //!
-//! The embedded [`RedbCatalog`](super::RedbCatalog) is one file on local disk,
-//! and redb holds an exclusive lock on it — a second process does not degrade
-//! into contention, it fails to start with "Database already open". That makes
-//! redb an excellent embedded catalog and a poor clustered one: `replicas: 1`, a
-//! PersistentVolume, and `strategy: Recreate`.
-//!
-//! This backend keeps the registry in Postgres, so every replica shares one
-//! catalog and concurrency is resolved by the database.
+//! The embedded [`RedbCatalog`](super::RedbCatalog) is one file under an exclusive
+//! lock, so only one process can open it. Here the registry is in Postgres: every
+//! replica shares it, and the database settles concurrency.
 //!
 //! ```text
 //!   Postgres (registry)                 FileIO (metadata files)
@@ -21,22 +16,10 @@
 //!
 //! # Why not `iceberg-catalog-sql`
 //!
-//! The upstream crate exists and implements [`Catalog`] over Postgres. It cannot
-//! be used here, and the reason is structural rather than a matter of taste.
-//!
-//! A REST catalog server receives a commit as three raw values — an identifier,
-//! a list of [`TableRequirement`]s and a list of [`TableUpdate`]s — and must
-//! apply exactly those. The only [`Catalog`] method that accepts them is
-//! `update_table(TableCommit)`, and in iceberg-rust 0.10.1 `TableCommit`'s
-//! builder carries `#[builder(build_method(vis = "pub(crate)"))]`: the type
-//! cannot be constructed outside the `iceberg` crate. The sanctioned
-//! alternative, `Transaction`, accepts only typed actions through the
-//! `TransactionAction` trait, which is itself `pub(crate)` and so cannot be
-//! implemented downstream.
-//!
-//! So a third-party `Catalog` can be *read* from but never *committed to* by a
-//! REST server. Rustberg therefore owns this registry, exactly as it owns the
-//! redb one; the protocol above the registry is shared, in `native`.
+//! A REST server receives a commit as requirements and updates and must apply exactly
+//! those. `iceberg::Catalog` takes them only as a `TableCommit`, which cannot be built
+//! outside the `iceberg` crate. So Rustberg owns this registry, as it owns the redb
+//! one; the protocol above both is shared, in `native`.
 
 use std::collections::HashMap;
 
@@ -213,8 +196,7 @@ impl PostgresCatalog {
             // reason the namespace foreign keys exist a few lines up.
             //
             // Separate from the two relations rather than merged into one with a
-            // `kind` column, for the reason `rustberg_staged_tables` is separate:
-            // a discriminator leaves every listing and load one forgotten
+            // `kind` column: a discriminator leaves every listing and load one forgotten
             // `WHERE` away from returning the other kind.
             "CREATE TABLE IF NOT EXISTS rustberg_object_names (
                  namespace TEXT COLLATE \"C\" NOT NULL
@@ -254,24 +236,6 @@ impl PostgresCatalog {
             // Without it, every drop and rename would scan the locations.
             "CREATE INDEX IF NOT EXISTS rustberg_locations_owner
                  ON rustberg_locations (namespace, name)",
-            // Staged tables live in their own table, not behind a flag on
-            // `rustberg_tables`. Every listing, load and existence check reads
-            // that table, and a `staged` column would put each of them one
-            // forgotten `WHERE` away from exposing a table that does not exist
-            // yet. Separation makes that impossible rather than merely unlikely.
-            //
-            // `ON DELETE CASCADE`, unlike its siblings: a staged table is not a
-            // table, and a client that never committed one has no claim on the
-            // name. Dropping the namespace takes the staging notes with it, so
-            // nothing can later be promoted into a namespace that is gone.
-            "CREATE TABLE IF NOT EXISTS rustberg_staged_tables (
-                 namespace         TEXT COLLATE \"C\" NOT NULL
-                                   REFERENCES rustberg_namespaces (name)
-                                   ON DELETE CASCADE,
-                 name              TEXT COLLATE \"C\" NOT NULL,
-                 metadata_location TEXT NOT NULL,
-                 PRIMARY KEY (namespace, name)
-             )",
             // Policy revisions: append-only, ordered by sequence. Editing a
             // revision in place would make an old audit record's
             // `policy_set_version` name something that no longer exists.
@@ -376,10 +340,8 @@ impl PostgresCatalog {
                 .map_err(sql_err)?;
 
         if found != SCHEMA_VERSION {
-            return Err(Error::new(
-                ErrorKind::Unexpected,
-                format!(
-                    "This database was created with Rustberg catalog schema v{found} (by \
+            return Err(super::CatalogUnavailable::Unreadable.error(format!(
+                "This database was created with Rustberg catalog schema v{found} (by \
                      version {created_by}), and this binary serves schema v{SCHEMA_VERSION}. \
                      `CREATE TABLE IF NOT EXISTS` cannot reshape an existing database, so \
                      serving it would mean reading relations and columns that are not there \
@@ -387,8 +349,7 @@ impl PostgresCatalog {
                      Rustberg is pre-release and ships no migrations: point \
                      `catalog.url` at a fresh database, or drop the `rustberg_*` \
                      relations in this one and start again."
-                ),
-            ));
+            )));
         }
 
         Ok(())
@@ -543,25 +504,14 @@ impl PostgresCatalog {
                 .await
                 .map_err(sql_err)?;
 
-                if kind == Kind::Table {
-                    if !swap.labels.is_empty() {
-                        sqlx::query(
-                            "UPDATE rustberg_tables SET labels = $3
-                             WHERE namespace = $1 AND name = $2",
-                        )
-                        .bind(&ns)
-                        .bind(ident.name())
-                        .bind(sqlx::types::Json(&swap.labels))
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(sql_err)?;
-                    }
-                    // A table is never both staged and real.
+                if kind == Kind::Table && !swap.labels.is_empty() {
                     sqlx::query(
-                        "DELETE FROM rustberg_staged_tables WHERE namespace = $1 AND name = $2",
+                        "UPDATE rustberg_tables SET labels = $3
+                         WHERE namespace = $1 AND name = $2",
                     )
                     .bind(&ns)
                     .bind(ident.name())
+                    .bind(sqlx::types::Json(&swap.labels))
                     .execute(&mut **tx)
                     .await
                     .map_err(sql_err)?;
@@ -855,8 +805,7 @@ impl Registry for PostgresCatalog {
 
         match tx.commit().await {
             Ok(()) => Ok(()),
-            // An answer from the server is a rollback; no answer is no answer.
-            Err(e) if e.as_database_error().is_some() => Err(SwapError::Refused(sql_err(e))),
+            Err(e) if is_rollback(&e) => Err(SwapError::Refused(sql_err(e))),
             Err(e) => Err(SwapError::Unknown(sql_err(e))),
         }
     }
@@ -934,42 +883,6 @@ impl Registry for PostgresCatalog {
         tx.commit().await.map_err(sql_err)
     }
 
-    async fn staged(&self, ident: &TableIdent) -> Result<Option<String>> {
-        sqlx::query_scalar(
-            "SELECT metadata_location FROM rustberg_staged_tables
-             WHERE namespace = $1 AND name = $2",
-        )
-        .bind(Self::namespace_key(ident.namespace()))
-        .bind(ident.name())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(sql_err)
-    }
-
-    /// Overwrites an earlier staging of the name: staging reserves nothing, and
-    /// refusing would strand a client that retried after a timeout.
-    async fn stage(&self, ident: &TableIdent, metadata_location: &str) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO rustberg_staged_tables (namespace, name, metadata_location)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (namespace, name)
-             DO UPDATE SET metadata_location = EXCLUDED.metadata_location",
-        )
-        .bind(Self::namespace_key(ident.namespace()))
-        .bind(ident.name())
-        .bind(metadata_location)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| {
-            if is_foreign_key_violation(&e) {
-                namespace_not_found(ident.namespace())
-            } else {
-                sql_err(e)
-            }
-        })?;
-        Ok(())
-    }
-
     async fn governance(&self, table: &TableIdent) -> Result<Governance> {
         let row: Option<(sqlx::types::Json<Labels>, sqlx::types::Json<Vec<Grant>>)> =
             sqlx::query_as(
@@ -986,6 +899,26 @@ impl Registry for PostgresCatalog {
                 grants: grants.0,
             })
             .unwrap_or_default())
+    }
+
+    async fn labels(
+        &self,
+        ns: &NamespaceIdent,
+        names: Vec<String>,
+    ) -> Result<HashMap<String, Labels>> {
+        let rows: Vec<(String, sqlx::types::Json<Labels>)> = sqlx::query_as(
+            "SELECT name, labels FROM rustberg_tables \
+             WHERE namespace = $1 AND name = ANY($2) AND labels <> '{}'::jsonb",
+        )
+        .bind(Self::namespace_key(ns))
+        .bind(names)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, labels)| (name, labels.0))
+            .collect())
     }
 
     async fn edit_governance(
@@ -1087,6 +1020,17 @@ const RETRYABLE_SQLSTATES: &[&str] = &["40001", "40P01"];
 /// server fault, so it never becomes a `500`.
 const FOREIGN_KEY_VIOLATION: &str = "23503";
 
+/// Whether a failed `COMMIT` certainly wrote nothing.
+///
+/// Only a broken constraint (class 23) and an aborted transaction (class 40)
+/// say so. Any other error may come from a proxy that lost the server after the
+/// commit landed, and the metadata files must then stay.
+fn is_rollback(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code.starts_with("23") || code.starts_with("40"))
+}
+
 /// Whether `e` is Postgres refusing to break a foreign key.
 fn is_foreign_key_violation(e: &sqlx::Error) -> bool {
     e.as_database_error()
@@ -1096,7 +1040,7 @@ fn is_foreign_key_violation(e: &sqlx::Error) -> bool {
 
 fn sql_err(e: sqlx::Error) -> Error {
     if matches!(e, sqlx::Error::PoolClosed) {
-        return super::CatalogClosed::error();
+        return super::CatalogUnavailable::closed();
     }
     let lost_a_race = e
         .as_database_error()
@@ -1151,52 +1095,46 @@ impl crate::auth::policy_store::PolicyStore for PostgresCatalog {
 
     async fn append(
         &self,
+        after: u64,
         source: &str,
         author: &str,
         note: Option<&str>,
     ) -> crate::error::Result<crate::auth::policy_store::PolicyRevision> {
-        use crate::auth::policy_store::{PolicyRevision, now_ms, version_of};
+        use crate::auth::policy_store::{PolicyRevision, now_ms, replaced, version_of};
 
-        let version = version_of(source);
-        let created_at_ms = now_ms() as i64;
+        let revision = PolicyRevision {
+            sequence: after + 1,
+            version: version_of(source),
+            source: source.to_string(),
+            author: author.to_string(),
+            created_at_ms: now_ms(),
+            note: note.map(str::to_string),
+        };
 
-        // The sequence is chosen inside the insert, from the table itself, so
-        // two replicas appending at the same instant cannot pick the same one:
-        // the primary key rejects the loser, which then retries against the new
-        // maximum. A `SELECT max()` followed by an `INSERT` would race.
-        for _ in 0..8 {
-            let inserted = sqlx::query(
-                "INSERT INTO rustberg_policy_revisions
-                     (sequence, version, source, author, created_at_ms, note)
-                 SELECT COALESCE(MAX(sequence), 0) + 1, $1, $2, $3, $4, $5
-                 FROM rustberg_policy_revisions
-                 ON CONFLICT (sequence) DO NOTHING
-                 RETURNING sequence",
-            )
-            .bind(&version)
-            .bind(source)
-            .bind(author)
-            .bind(created_at_ms)
-            .bind(note)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(sql_err)?;
+        // Nothing is inserted unless `after` is the newest revision. Two
+        // replicas that both see it as the newest meet on the primary key,
+        // which lets one of them in.
+        let inserted = sqlx::query(
+            "INSERT INTO rustberg_policy_revisions
+                 (sequence, version, source, author, created_at_ms, note)
+             SELECT $1, $2, $3, $4, $5, $6
+             WHERE (SELECT COALESCE(MAX(sequence), 0) FROM rustberg_policy_revisions) = $1 - 1
+             ON CONFLICT (sequence) DO NOTHING",
+        )
+        .bind(revision.sequence as i64)
+        .bind(&revision.version)
+        .bind(&revision.source)
+        .bind(&revision.author)
+        .bind(revision.created_at_ms as i64)
+        .bind(&revision.note)
+        .execute(&self.pool)
+        .await
+        .map_err(sql_err)?;
 
-            if let Some(row) = inserted {
-                return Ok(PolicyRevision {
-                    sequence: row.get::<i64, _>("sequence") as u64,
-                    version,
-                    source: source.to_string(),
-                    author: author.to_string(),
-                    created_at_ms: created_at_ms as u64,
-                    note: note.map(str::to_string),
-                });
-            }
+        if inserted.rows_affected() == 0 {
+            return Err(replaced(after));
         }
-
-        Err(crate::error::AppError::Internal(
-            "Could not append a policy revision: too many concurrent writers".to_string(),
-        ))
+        Ok(revision)
     }
 
     async fn history(

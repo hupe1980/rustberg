@@ -517,3 +517,15 @@ async fn an_owner_may_withdraw_its_own_request() {
     assert_eq!(status, StatusCode::OK, "{grant}");
     assert_eq!(grant["state"], "denied");
 }
+
+/// A credential with several purposes has to say which, and the refusal has to
+/// say so: "access denied" sends its owner to the wrong administrator.
+#[tokio::test]
+async fn a_caller_with_several_purposes_is_told_to_name_one() {
+    let f = fixture().await;
+    let (status, body) = send(&f, Method::GET, TABLE, &f.multi, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Rustberg-Purpose"), "{message}");
+    assert!(message.contains("analytics"), "{message}");
+}

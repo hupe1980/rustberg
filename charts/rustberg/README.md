@@ -19,19 +19,16 @@ deployment can have more than one pod.
 | `postgres` *(default)* | any | A database |
 | `redb` | exactly 1 | A PersistentVolume |
 
-**redb** is one file with an exclusive lock. A second process does not contend —
-it fails to start with *Database already open*. That includes the extra pod a
-rolling update creates, which is why the chart forces `strategy: Recreate` when
-redb is selected. It is the right backend for embedding and single-node
-installs, and the wrong one for a cluster.
-
-**Postgres** is the default here for that reason. The pods hold no state, so
-replicas, rolling updates and autoscaling all work normally.
+**redb** is one file with an exclusive lock, so a second pod cannot start, the extra
+one of a rolling update included. The chart therefore uses `strategy: Recreate`
+with it. **Postgres** keeps the pods stateless: replicas, rolling updates and
+autoscaling work normally.
 
 The chart refuses configurations that cannot work, with an error naming the fix,
 rather than letting the pod crash-loop: more than one replica on redb, redb
 without persistence, postgres without a DSN, no warehouse, more than one replica
-without configured credentials, and any value under `rustberg` it does not read.
+without configured credentials, an ingress without `trusted_proxies`, a grace
+period shorter than the drain, and any value under `rustberg` it does not read.
 
 ## Installation
 
@@ -55,11 +52,9 @@ prints how to read it. Configure credentials (below) before raising
 
 ### Where the database comes from
 
-This chart bundles no database, on purpose. A Postgres subchart would be a
-StatefulSet without backups, failover, or an upgrade path — everything a real
-deployment needs from its database, missing. Use a managed instance (RDS, Cloud
-SQL, Azure Database) or an operator such as
-[CloudNativePG](https://cloudnative-pg.io/), and hand Rustberg the DSN.
+This chart bundles no database. Use a managed instance (RDS, Cloud SQL, Azure
+Database) or an operator such as [CloudNativePG](https://cloudnative-pg.io/), which
+bring backups and failover, and hand Rustberg the DSN.
 
 Rustberg creates its own tables on first start; there is no migration job.
 
@@ -88,6 +83,12 @@ rustberg:
       existingSecret: aws-credentials
 
   config: |
+    [server]
+    # The range the ingress controller's pods run in; required with an ingress.
+    trusted_proxies = ["10.0.0.0/8"]
+    # Whose administrators may change policy: the tenant their tokens carry.
+    tenant_id = "acme"
+
     [server.auth]
     policy_file = "/config/catalog.cedar"
 
@@ -238,11 +239,8 @@ With the Postgres backend this is an ordinary rolling update. With redb it is a
 `Recreate`, so expect a few seconds of downtime.
 
 A pod leaving rotation keeps serving for `shutdown.drainDelaySeconds` after
-`SIGTERM`, so its removal from the Service's endpoints has time to reach every
-kube-proxy and ingress before it stops answering. There is no `preStop` hook —
-the image is distroless and has no shell — so the wait is in the binary, and
-`shutdown.terminationGracePeriodSeconds` has to cover it plus the 30-second
-drain that follows.
+`SIGTERM`, until every ingress has learned of it.
+`shutdown.terminationGracePeriodSeconds` must be at least that delay plus 60.
 
 ## Uninstalling
 

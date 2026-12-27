@@ -17,9 +17,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use iceberg::{NamespaceIdent, TableCreation, TableIdent};
 use rustberg::App;
-use rustberg::auth::{ApiKey, ApiKeyBuilder, Principal};
-use rustberg::catalog::TableCommit;
-use rustberg::catalog::session::page;
+use rustberg::auth::{ApiKey, ApiKeyBuilder, Principal, RequestContext};
+use rustberg::catalog::{FilteredPage, PageRequest, TableCommit};
 use rustberg::error::AppError;
 use serde_json::json;
 use tower::ServiceExt;
@@ -208,10 +207,9 @@ async fn listing_filters_to_the_same_set_on_both_paths() {
 
     let session = app.as_principal(principal("analyst", &["analysts"]));
     let mut in_process: Vec<String> = session
-        .list_namespaces(None, page(100))
+        .list_namespaces(None)
         .await
         .expect("list")
-        .items
         .iter()
         .map(|n| n.join("."))
         .collect();
@@ -312,10 +310,9 @@ async fn a_host_drives_the_whole_lifecycle_in_process() {
     session.load_table(&ident).await.expect("load table");
 
     let listed: Vec<String> = session
-        .list_tables(&ns(&["lab"]), page(100))
+        .list_tables(&ns(&["lab"]))
         .await
         .expect("list tables")
-        .items
         .iter()
         .map(|t| t.name().to_string())
         .collect();
@@ -616,7 +613,6 @@ async fn debug_output_names_the_principal_and_nothing_else() {
 #[tokio::test]
 async fn the_documented_library_api_still_compiles() {
     use rustberg::auth::RequestContext;
-    use rustberg::catalog::session::page_after;
 
     let app = App::builder()
         .with_catalog_url("memory://")
@@ -640,12 +636,18 @@ async fn the_documented_library_api_still_compiles() {
     let events = table(&["analytics", "web"], "events");
 
     let _ = session.load_table(&events).await;
-    let _ = session.list_tables(&namespace, page(100)).await;
-    let _ = session
-        .list_tables(&namespace, page_after("tok", 100))
+    let _ = session.list_tables(&namespace).await;
+    let mut page = session
+        .list_tables_page(&namespace, PageRequest::first(100))
         .await;
+    while let Ok(FilteredPage {
+        next: Some(next), ..
+    }) = page
+    {
+        page = session.list_tables_page(&namespace, next).await;
+    }
     let _ = session.obligations_for(&events).await;
-    let _ = session.list_namespaces(None, page(10)).await;
+    let _ = session.list_namespaces(None).await;
 
     // The view block on that page.
     let summary = table(&["analytics"], "summary");
@@ -679,10 +681,7 @@ async fn the_documented_library_api_still_compiles() {
         .build();
     let orders = session.stage_table(&web, creation).await.unwrap();
     session
-        .commit_transaction(vec![TableCommit::create(
-            orders.identifier().clone(),
-            Vec::new(),
-        )])
+        .commit_transaction(vec![TableCommit::create(&orders, Vec::new())])
         .await
         .unwrap();
     let forgotten = session.unregister_table(orders.identifier()).await.unwrap();
@@ -783,13 +782,13 @@ async fn a_host_creates_staged_tables_in_one_transaction() {
             .name(name.to_string())
             .schema(iceberg::spec::Schema::builder().build().unwrap())
             .build();
-        session
+        let staged = session
             .stage_table(&ns(&["open"]), creation)
             .await
             .expect("stage");
         let ident = table(&["open"], name);
         assert!(!session.table_exists(&ident).await.unwrap());
-        commits.push(TableCommit::create(ident, Vec::new()));
+        commits.push(TableCommit::create(&staged, Vec::new()));
     }
 
     // Reading is not creating, whichever way the table is made.
@@ -907,4 +906,224 @@ async fn a_transaction_with_one_forbidden_table_changes_nothing() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+}
+
+/// A host takes what a listing does not name for gone, so a listing is complete
+/// or an error. Whole and in pages, in process and over HTTP, for a caller that
+/// sees everything and for one that does not.
+#[tokio::test]
+async fn a_listing_is_complete_whole_and_in_pages_on_both_surfaces() {
+    const N: usize = 25;
+    const LIMIT: usize = 10;
+
+    let (app, admin_secret, analyst_secret) = seeded().await;
+    let admin = app.as_principal(principal("admin", &["admin"]));
+    let names = |prefix: &str| {
+        (0..N)
+            .map(|i| format!("{prefix}{i:02}"))
+            .collect::<Vec<_>>()
+    };
+    // Roots that sort below and above any encoded cursor.
+    for root in names("").into_iter().chain(names("z")) {
+        admin
+            .create_namespace(&ns(&[&root]), HashMap::new())
+            .await
+            .unwrap();
+    }
+    for parent in ["open", "secret"] {
+        for child in names("c") {
+            admin
+                .create_namespace(&ns(&[parent, &child]), HashMap::new())
+                .await
+                .unwrap();
+        }
+        for name in names("t") {
+            let creation = TableCreation::builder()
+                .name(name)
+                .schema(iceberg::spec::Schema::builder().build().unwrap())
+                .build();
+            admin.create_table(&ns(&[parent]), creation).await.unwrap();
+        }
+        for name in names("v") {
+            let location = format!("memory://test/{parent}/{name}");
+            let metadata = view_metadata(&ns(&[parent]), &name, &location);
+            admin
+                .create_view(&table(&[parent], &name), metadata)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn over_http(
+        app: &App,
+        secret: &str,
+        path: &str,
+        field: &str,
+        paged: bool,
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut token = paged.then(String::new);
+        loop {
+            let join = if path.contains('?') { '&' } else { '?' };
+            let uri = match &token {
+                Some(token) => format!("{path}{join}pageToken={token}&pageSize={LIMIT}"),
+                None => path.to_string(),
+            };
+            let (status, body) = http(app, Method::GET, &uri, secret, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            for entry in body[field].as_array().unwrap() {
+                let last = entry.as_array().map(|parts| parts.last().unwrap());
+                found.push(last.unwrap_or(&entry["name"]).as_str().unwrap().to_string());
+            }
+            match body["next-page-token"].as_str() {
+                Some(next) => token = Some(next.to_string()),
+                None => return found,
+            }
+            assert!(found.len() <= 4 * N, "{uri} never ends");
+        }
+    }
+
+    macro_rules! assert_listing {
+        ($session:expr, $secret:expr, $expected:expr, $whole:expr, $page:expr, $path:expr, $field:expr, $name:expr) => {{
+            let expected: Vec<String> = $expected;
+            let whole: Vec<String> = $whole.await.unwrap().iter().map($name).collect();
+            assert_eq!(whole, expected, "whole {}", $path);
+
+            let mut paged = Vec::new();
+            let mut next = Some(PageRequest::first(LIMIT));
+            while let Some(request) = next {
+                let page = $page(request).await.unwrap();
+                paged.extend(page.items.iter().map($name));
+                assert!(paged.len() <= 4 * N, "{} never ends", $path);
+                next = page.next;
+            }
+            assert_eq!(paged, expected, "in pages {}", $path);
+
+            for by_page in [false, true] {
+                let served = over_http(&app, $secret, $path, $field, by_page).await;
+                assert_eq!(served, expected, "over HTTP {}", $path);
+            }
+        }};
+    }
+
+    let last = |n: &NamespaceIdent| n.iter().next_back().unwrap().clone();
+    let name = |t: &TableIdent| t.name().to_string();
+    let analyst = app.as_principal(principal("analyst", &["analysts"]));
+    let roots = names("")
+        .into_iter()
+        .chain(["open".into(), "secret".into()])
+        .chain(names("z"));
+    let everyone = [
+        (&admin, &admin_secret, roots.collect::<Vec<_>>()),
+        (&analyst, &analyst_secret, vec!["open".to_string()]),
+    ];
+    for (session, secret, roots) in everyone {
+        let open = ns(&["open"]);
+        assert_listing!(
+            session,
+            secret,
+            roots,
+            session.list_namespaces(None),
+            |p| session.list_namespaces_page(None, p),
+            "/v1/namespaces",
+            "namespaces",
+            last
+        );
+        assert_listing!(
+            session,
+            secret,
+            names("c"),
+            session.list_namespaces(Some(&open)),
+            |p| session.list_namespaces_page(Some(&open), p),
+            "/v1/namespaces?parent=open",
+            "namespaces",
+            last
+        );
+        assert_listing!(
+            session,
+            secret,
+            names("t"),
+            session.list_tables(&open),
+            |p| session.list_tables_page(&open, p),
+            "/v1/namespaces/open/tables",
+            "identifiers",
+            name
+        );
+        assert_listing!(
+            session,
+            secret,
+            names("v"),
+            session.list_views(&open),
+            |p| session.list_views_page(&open, p),
+            "/v1/namespaces/open/views",
+            "identifiers",
+            name
+        );
+    }
+
+    // A position taken from a namespace the analyst may not see leads nowhere new.
+    let foreign = admin
+        .list_tables_page(&ns(&["secret"]), PageRequest::first(LIMIT))
+        .await
+        .unwrap()
+        .next
+        .unwrap();
+    let page = analyst
+        .list_tables_page(&ns(&["open"]), foreign)
+        .await
+        .unwrap();
+    assert!(page.items.iter().all(|t| t.namespace() == &ns(&["open"])));
+    analyst.list_tables(&ns(&["secret"])).await.unwrap_err();
+}
+
+/// A principal acts for one of the purposes it attests, as it does over HTTP:
+/// acting for none would slip past every rule that tests one.
+#[tokio::test]
+async fn a_session_acts_for_a_purpose_its_principal_attests() {
+    let app = App::builder()
+        .with_warehouse_location("memory://purposes")
+        .with_default_tenant_id(TENANT)
+        .with_policies(
+            r#"
+            permit(principal, action, resource) when { resource.tenant == principal.tenant };
+            forbid(principal, action, resource)
+              when { context has purpose && context.purpose == "marketing" };
+            "#,
+        )
+        .with_api_keys(vec![key("unused", &[]).0])
+        .build()
+        .await
+        .expect("build app");
+    let acting = |purposes: &[&str], named: Option<&str>| {
+        let principal = Principal::embedded("p", TENANT)
+            .with_purposes(purposes.iter().copied())
+            .build();
+        let facts = RequestContext {
+            purpose: named.map(str::to_string),
+            ..Default::default()
+        };
+        app.as_principal(principal).with_request_context(facts)
+    };
+
+    assert!(acting(&[], None).list_namespaces(None).await.is_ok());
+    assert!(
+        acting(&["billing"], None)
+            .list_namespaces(None)
+            .await
+            .is_ok()
+    );
+    for refused in [
+        // Its only purpose is the forbidden one, named or not.
+        acting(&["marketing"], None),
+        // Several, and none named.
+        acting(&["billing", "marketing"], None),
+        // One it does not attest.
+        acting(&["marketing"], Some("billing")),
+    ] {
+        let answer = refused.list_namespaces(None).await;
+        assert!(matches!(answer, Err(AppError::Forbidden(_))), "{answer:?}");
+    }
+    let named = acting(&["billing", "marketing"], Some("billing"));
+    assert!(named.list_namespaces(None).await.is_ok());
 }

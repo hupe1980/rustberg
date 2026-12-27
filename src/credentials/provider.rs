@@ -21,10 +21,6 @@ pub enum StorageCredentialVendingError {
     #[error("Azure credential error: {0}")]
     AzureError(String),
 
-    /// The requested storage location is not supported by this provider.
-    #[error("Unsupported storage location: {0}")]
-    UnsupportedLocation(String),
-
     /// Configuration error.
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
@@ -56,6 +52,20 @@ pub struct StorageCredential {
     /// - `gcs.oauth2.token` - OAuth2 access token
     ///
     pub config: HashMap<String, String>,
+}
+
+impl StorageCredential {
+    /// The property an Iceberg client reads to renew this credential, which each
+    /// cloud's `FileIO` spells its own way. `None` for a store with no such
+    /// client.
+    pub(crate) fn renewal_property(&self) -> Option<&'static str> {
+        match self.prefix.split_once("://")?.0 {
+            "s3" | "s3a" | "s3n" => Some("client.refresh-credentials-endpoint"),
+            "gs" | "gcs" => Some("gcs.oauth2.refresh-credentials-endpoint"),
+            "abfs" | "abfss" | "wasb" | "wasbs" => Some("adls.refresh-credentials-endpoint"),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for StorageCredential {
@@ -128,10 +138,30 @@ impl StorageCredential {
         account_name: impl Into<String>,
         sas_token: impl Into<String>,
     ) -> Self {
-        let mut config = HashMap::new();
-        config.insert("adls.sas-token".to_string(), sas_token.into());
-        config.insert("adls.account-name".to_string(), account_name.into());
+        let (account, sas) = (account_name.into(), sas_token.into());
+        // Iceberg's Java and Python clients look a token up by account, some
+        // releases by its short name and others by its host. The bare key is
+        // what the Rust client reads.
+        let config = HashMap::from([
+            (format!("adls.sas-token.{account}"), sas.clone()),
+            (
+                format!("adls.sas-token.{account}.dfs.core.windows.net"),
+                sas.clone(),
+            ),
+            ("adls.sas-token".to_string(), sas),
+            ("adls.account-name".to_string(), account),
+        ]);
         Self::new(prefix, config)
+    }
+
+    /// Names when the credential stops working, in milliseconds since the epoch,
+    /// so that a client can ask for the next one before a request fails.
+    #[must_use]
+    pub fn expiring(mut self, property: &str, at_ms: Option<i64>) -> Self {
+        if let Some(at_ms) = at_ms {
+            self.config.insert(property.to_string(), at_ms.to_string());
+        }
+        self
     }
 }
 
@@ -140,9 +170,6 @@ impl StorageCredential {
 pub struct StorageCredentialRequest {
     /// The tenant ID requesting credentials.
     pub tenant_id: String,
-
-    /// The namespace of the table.
-    pub namespace: Vec<String>,
 
     /// The table name.
     pub table_name: String,
@@ -163,38 +190,27 @@ pub struct StorageCredentialRequest {
 }
 
 impl StorageCredentialRequest {
-    /// Creates a new credential request for read-only access.
-    pub fn read_only(
+    /// A request for one table's storage; `write_access` decides whether the
+    /// credential may change what is there.
+    pub fn new(
         tenant_id: impl Into<String>,
-        namespace: Vec<String>,
         table_name: impl Into<String>,
         table_location: impl Into<String>,
+        write_access: bool,
     ) -> Self {
         Self {
             tenant_id: tenant_id.into(),
-            namespace,
             table_name: table_name.into(),
             table_location: table_location.into(),
-            write_access: false,
+            write_access,
             principal_id: None,
         }
     }
 
-    /// Creates a new credential request with write access.
-    pub fn with_write_access(
-        tenant_id: impl Into<String>,
-        namespace: Vec<String>,
-        table_name: impl Into<String>,
-        table_location: impl Into<String>,
-    ) -> Self {
-        Self {
-            tenant_id: tenant_id.into(),
-            namespace,
-            table_name: table_name.into(),
-            table_location: table_location.into(),
-            write_access: true,
-            principal_id: None,
-        }
+    /// The table's location as a prefix, ending in exactly the slash that keeps
+    /// a sibling whose name merely starts the same from matching it.
+    pub fn prefix(&self) -> String {
+        format!("{}/", self.table_location.trim_end_matches('/'))
     }
 
     /// Names the principal this credential is for.
@@ -369,11 +385,15 @@ mod tests {
 
     #[test]
     fn test_credential_request_session_name() {
-        let request = StorageCredentialRequest::read_only(
+        let request = StorageCredentialRequest::new(
             "tenant-123",
-            vec!["prod".to_string(), "analytics".to_string()],
             "sales_data",
             "s3://bucket/warehouse/prod/analytics/sales_data",
+            false,
+        );
+        assert_eq!(
+            request.prefix(),
+            "s3://bucket/warehouse/prod/analytics/sales_data/"
         );
 
         let session_name = request.session_name();
@@ -384,27 +404,18 @@ mod tests {
         let named = request.clone().for_principal("svc-etl");
         assert_eq!(named.session_name(), "rustberg-svc-etl-sales_data");
 
-        // A long path must not push the identity past the 64-character cap.
-        let deep = StorageCredentialRequest::read_only(
-            "tenant-123",
-            (0..20).map(|i| format!("level{i}")).collect(),
-            "sales_data",
-            "s3://bucket/x",
-        )
-        .for_principal("svc-etl");
-        assert!(deep.session_name().starts_with("rustberg-svc-etl-"));
-        assert!(deep.session_name().len() <= 64);
+        // A long name must not push the identity past the 64-character cap.
+        let long = StorageCredentialRequest::new("tenant-123", "t".repeat(80), "s3://b/x", false)
+            .for_principal("svc-etl");
+        assert!(long.session_name().starts_with("rustberg-svc-etl-"));
+        assert_eq!(long.session_name().len(), 64);
     }
 
     #[tokio::test]
     async fn test_noop_provider() {
         let provider = NoopCredentialProvider::new();
-        let request = StorageCredentialRequest::read_only(
-            "tenant-1",
-            vec!["ns".to_string()],
-            "table",
-            "s3://bucket/ns/table",
-        );
+        let request =
+            StorageCredentialRequest::new("tenant-1", "table", "s3://bucket/ns/table", false);
 
         let credentials = provider.vend_credentials(&request).await.unwrap();
         assert!(credentials.is_empty());

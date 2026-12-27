@@ -39,7 +39,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::auth::policy_store::{PolicyRevision, PolicyRevisionSummary};
+use crate::auth::policy_store::{PolicyRevision, PolicyRevisionSummary, replaced, version_of};
 use crate::auth::{
     Action, AuthenticatedPrincipal, CedarAuthorizer, Principal, RequestFacts, Resource,
 };
@@ -124,6 +124,9 @@ pub struct UpdatePolicyRequest {
 pub struct RollbackRequest {
     /// The revision to re-apply.
     pub sequence: u64,
+    /// As [`UpdatePolicyRequest::expected_sequence`].
+    #[serde(default)]
+    pub expected_sequence: Option<u64>,
     /// Why, for the history listing.
     #[serde(default)]
     pub note: Option<String>,
@@ -250,7 +253,7 @@ pub async fn rollback_policies(
         &request,
         target.source,
         Some(note),
-        None,
+        payload.expected_sequence,
     )
     .await?;
     let sequence = revision.sequence;
@@ -303,6 +306,33 @@ pub async fn policy_history(
     Ok(AxumJson(HistoryResponse { revisions }))
 }
 
+/// Largest policy text accepted, in bytes: thousands of rules. Checking one is
+/// work a caller hands to the server, so it is bounded.
+const MAX_POLICY_BYTES: usize = 256 * 1024;
+
+/// The policy set `source` describes, or a `400` saying why it is not usable.
+///
+/// What installing a policy and asking for its impact both begin with. Parsing
+/// and typechecking run beside the server rather than on it.
+///
+/// # Errors
+///
+/// [`AppError::BadRequest`] for a text that is too long, or that does not parse,
+/// typecheck or make sense.
+pub(super) async fn candidate(source: String) -> Result<CedarAuthorizer> {
+    if source.len() > MAX_POLICY_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "The submitted policy set is {} bytes; at most {MAX_POLICY_BYTES} are accepted. \
+             Grant to groups rather than to each principal.",
+            source.len()
+        )));
+    }
+    tokio::task::spawn_blocking(move || CedarAuthorizer::new(&source))
+        .await
+        .map_err(|e| AppError::Internal(format!("Checking the policy set failed: {e}")))?
+        .map_err(|e| AppError::BadRequest(format!("The submitted policy set is not usable: {e}")))
+}
+
 /// Validates, records and installs a new policy set.
 ///
 /// The order is deliberate: nothing is written until the candidate is known to
@@ -322,9 +352,7 @@ async fn apply(
     // 1. It must parse and typecheck. A policy that does not validate would be
     //    a rule that silently never matches — for a `permit`, access that
     //    disappears; for a `forbid`, a restriction that quietly does not apply.
-    let candidate = CedarAuthorizer::new(&source).map_err(|e| {
-        AppError::BadRequest(format!("The submitted policy set is not usable: {e}"))
-    })?;
+    let candidate = candidate(source.clone()).await?;
 
     // 2. The author must still be able to administer policy under the new set.
     //
@@ -360,60 +388,59 @@ async fn apply(
         ));
     }
 
-    // 3. Made against the revision it says it was. Held until the install, so
-    //    two changes through this replica cannot both pass.
+    // 3. Made against the revision it says it was, or against the newest one.
+    //    The store checks it again as it writes, for the other replicas; the
+    //    lock keeps two changes through this one installed in order.
     let _changing = admin.authorizer.changing.lock().await;
-    if let Some(expected) = expected_sequence {
-        let latest = admin.store.current().await?.map_or(0, |r| r.sequence);
-        if latest != expected {
-            return Err(AppError::CommitConflict(format!(
-                "This change was made against revision {expected}, but revision {latest} is \
-                 the newest. Nothing was changed; review it against the current rules."
-            )));
+    let revision = loop {
+        let newest = admin.store.current().await?.map_or(0, |r| r.sequence);
+        let after = expected_sequence.unwrap_or(newest);
+        if after != newest {
+            return Err(replaced(after));
         }
-    }
 
-    // 4. Recorded before it is installed, so a restart cannot lose it.
-    let revision = admin
-        .store
-        .append(&source, principal.id(), note.as_deref())
-        .await?;
-
-    // 5. Audited, and audited *before* the swap so that failing is honest.
-    //
-    //    The guard already recorded the `Manage` decision, fail-closed like
-    //    every mutation. What that record cannot carry is which revision the
-    //    decision produced — and without the sequence and the content hash, an
-    //    audit record from next month naming a `policy_set_version` cannot be
-    //    traced back to who installed it. That is the join the whole trail
-    //    depends on, so losing it fails the request rather than the record.
-    //
-    //    Recording after the swap would make failing a lie: the rules would
-    //    already be in force. Here the revision is durable but not enforced,
-    //    which is a state `GET /management/v1/policies` already reports — it
-    //    names the revision this replica enforces and the store's latest beside
-    //    it, and they simply differ.
-    let event =
-        crate::auth::AuditEvent::decision("Manage", "policy_set", state.default_tenant_id(), true)
-            .with_principal(principal)
-            .with_tenant_id(principal.tenant_id())
-            // Carried like every other record. This is the one an investigation
-            // arrives at last — "who installed the rules that permitted that" —
-            // so it is the worst one to be unable to join to an address and a
-            // request id.
-            .with_optional_client_ip(request.source_ip)
-            .with_optional_request_id(request.request_id.as_deref())
-            .with_optional_client_request_id(request.client_request_id.as_deref())
-            .with_detail("policy_sequence", revision.sequence.to_string())
-            .with_detail("policy_version", revision.version.clone());
-    state.auditor.record(&event).map_err(|_| {
-        AppError::ServiceUnavailable(
-            "The audit trail is unavailable, so this policy set was recorded but not put \
-             into force. Retry once auditing is working; the revision is already in the \
-             history."
-                .to_string(),
+        // 4. Recorded in the trail, before anything is stored.
+        //
+        //    The guard already recorded the `Manage` decision. This record says
+        //    which revision it produced, so a later one naming a
+        //    `policy_set_version` can be traced to whoever installed it.
+        //
+        //    A stored revision is in force: the other replicas pick it up within
+        //    seconds and this one at its next start. So a refusal for want of a
+        //    record has to come before the write. The other way round is honest:
+        //    a record of a change the store then refused over-reports.
+        let sequence = after + 1;
+        let event = crate::auth::AuditEvent::decision(
+            "Manage",
+            "policy_set",
+            state.default_tenant_id(),
+            true,
         )
-    })?;
+        .with_principal(principal)
+        .with_tenant_id(principal.tenant_id())
+        .with_optional_client_ip(request.source_ip)
+        .with_optional_request_id(request.request_id.as_deref())
+        .with_optional_client_request_id(request.client_request_id.as_deref())
+        .with_detail("policy_sequence", sequence.to_string())
+        .with_detail("policy_version", version_of(&source));
+        state.auditor.record(&event).map_err(|_| {
+            AppError::ServiceUnavailable(
+                "The audit trail is unavailable, so the policy set was not changed.".to_string(),
+            )
+        })?;
+
+        // 5. Stored before it is installed, so a restart cannot lose it.
+        let stored = admin
+            .store
+            .append(after, &source, principal.id(), note.as_deref())
+            .await;
+        match stored {
+            // Another replica wrote in between. Whoever named no revision asked to
+            // replace whatever is there, and that is the new one now.
+            Err(AppError::CommitConflict(_)) if expected_sequence.is_none() => {}
+            stored => break stored?,
+        }
+    };
 
     // 6. Installed. Requests already in flight finish against the previous set.
     admin.authorizer.swap(candidate, revision.sequence);

@@ -47,6 +47,32 @@ audit trail and closes the catalog, so the redb file can be opened again by the
 next process or the next test. It is bounded, covers every clone of the `App`,
 and may be called twice. A catalog call made afterwards is an error.
 
+**Dropping the `App` is not enough.** A router, a session and every open
+connection hold a clone, and the file stays locked until the last one is gone.
+`Drop` cannot wait, so give your own type a `close` that awaits `shutdown`.
+
+### When a catalog does not open
+
+`build()` tells apart what a host does next:
+
+```rust
+match App::builder()/* … */.build().await {
+    Ok(app) => app,
+    // Another process has it open. Waiting helps.
+    Err(AppError::CatalogInUse(why)) => return Err(retry_later(why)),
+    // Another version's layout, damage, or not a catalog. Waiting does not.
+    Err(AppError::CatalogUnreadable(why)) => return Err(ask_the_operator(why)),
+    // Everything else, a missing permission or a failing disk included. It says
+    // nothing about the content: never replace the file because of it.
+    Err(e) => return Err(e.into()),
+}
+```
+
+The first is `503` and the second `500` when a request meets them over HTTP.
+
+A first start may be interrupted at any moment: the catalog file appears under
+its name only once it is complete.
+
 ---
 
 ## A session
@@ -57,7 +83,6 @@ the catalog.
 ```rust
 use iceberg::{NamespaceIdent, TableIdent};
 use rustberg::auth::Principal;
-use rustberg::catalog::session::page;
 
 let principal = Principal::embedded("svc-etl", "acme")
     .with_role("writer")
@@ -71,7 +96,7 @@ let events = TableIdent::new(
 );
 
 let table = session.load_table(&events).await?;
-let tables = session.list_tables(events.namespace(), page(100)).await?;
+let tables = session.list_tables(events.namespace()).await?;
 ```
 
 ### Namespaces
@@ -80,7 +105,7 @@ let tables = session.list_tables(events.namespace(), page(100)).await?;
 let web = NamespaceIdent::from_vec(vec!["analytics".into(), "web".into()])?;
 
 session.create_namespace(&web, HashMap::new()).await?;
-let page_of_namespaces = session.list_namespaces(None, page(100)).await?;
+let namespaces = session.list_namespaces(None).await?;
 ```
 
 The caller's tenant owns a top-level namespace it creates. A nested one belongs
@@ -91,7 +116,7 @@ to its parent's owner, who therefore decides whether it may be created.
 | Method | Does |
 |---|---|
 | `create_table` | Creates a table |
-| `stage_table` | Prepares one and records nothing under its name; a commit creates it |
+| `stage_table` | Prepares one and stores nothing; a commit creates it |
 | `commit_table` | One table, compare-and-swap |
 | `commit_transaction` | Several tables: all advance or none does |
 | `register_table` | Adopts an existing metadata file |
@@ -109,8 +134,8 @@ let items  = session.stage_table(&web, items_creation).await?;
 
 session
     .commit_transaction(vec![
-        TableCommit::create(orders.identifier().clone(), order_updates),
-        TableCommit::create(items.identifier().clone(), item_updates),
+        TableCommit::create(&orders, order_updates),
+        TableCommit::create(&items, item_updates),
     ])
     .await?;
 ```
@@ -177,6 +202,11 @@ let session = app
     .with_request_context(RequestContext::from_ip(caller_ip));
 ```
 
+`context.purpose` comes from the principal
+(`Principal::embedded(…).with_purposes(["etl"])`). One purpose is used as it is.
+With several, set `purpose` on the request context to the one this work is for;
+without it every call of the session is `403`.
+
 ---
 
 ## What a session enforces
@@ -195,31 +225,26 @@ Everything the endpoint of the same name enforces:
 - **Audit**: every decision is recorded, permit and deny alike; a mutation whose
   record cannot be written fails.
 
-### Paging
+### Listings
 
-A short page carrying a token is normal and means *keep going*:
+`list_namespaces`, `list_tables` and `list_views` return **everything** you may
+read, or an error above 100,000 entries. They never return part of a listing
+without saying so.
+
+For larger listings, or to show one page at a time, each has a `_page` form. A
+page carries the request for the next one:
 
 ```rust
-let mut token = None;
-loop {
-    let request = match &token {
-        Some(t) => page_after(t.clone(), 100),
-        None => page(100),
-    };
-    let result = session.list_tables(&namespace, request).await?;
-    for ident in &result.items { /* … */ }
-
-    match result.next_page_token {
-        Some(next) => token = Some(next),
-        None => break,
-    }
+let mut next = Some(PageRequest::first(1000));
+while let Some(request) = next {
+    let page = session.list_tables_page(&namespace, request).await?;
+    for ident in &page.items { /* … */ }
+    next = page.next;
 }
 ```
 
-Page until the token is **absent**; filtering can empty a page whose successors
-still hold matches.
-
-The token is opaque. A token Rustberg did not produce restarts the listing.
+A short or empty page is not the end: policy may have hidden the rest of it. The
+end is `next` being `None`.
 
 ---
 

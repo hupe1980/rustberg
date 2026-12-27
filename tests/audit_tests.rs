@@ -235,20 +235,15 @@ async fn every_shape_of_rejected_credential_is_recorded() {
         ) -> Result<rustberg::auth::Principal, rustberg::auth::AuthError> {
             Err((self.0)())
         }
-
-        fn auth_method(&self) -> rustberg::auth::AuthMethod {
-            rustberg::auth::AuthMethod::Bearer
-        }
     }
 
     // Every way a presented token fails, and one way nothing was presented.
-    let cases: [(fn() -> rustberg::auth::AuthError, bool); 4] = [
+    let cases: [(fn() -> rustberg::auth::AuthError, bool); 3] = [
         (
             || rustberg::auth::AuthError::InvalidToken("bad signature".into()),
             true,
         ),
         (|| rustberg::auth::AuthError::TokenExpired, true),
-        (|| rustberg::auth::AuthError::ApiKeyDisabled, true),
         // Nothing was presented, so there is nothing to record.
         (|| rustberg::auth::AuthError::Unauthenticated, false),
     ];
@@ -1106,7 +1101,7 @@ async fn a_grant_and_the_reads_it_opened_share_one_id() {
 /// decision for each table, naming who made it.
 #[tokio::test]
 async fn every_table_of_an_in_process_transaction_is_recorded() {
-    use iceberg::{NamespaceIdent, TableCreation, TableIdent};
+    use iceberg::{NamespaceIdent, TableCreation};
     use rustberg::catalog::TableCommit;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1122,19 +1117,19 @@ async fn every_table_of_an_in_process_transaction_is_recorded() {
     host.create_namespace(&sales, Default::default())
         .await
         .unwrap();
+    let mut commits = Vec::new();
     for name in ["orders", "lines"] {
         let creation = TableCreation::builder()
             .name(name.to_string())
             .schema(iceberg::spec::Schema::builder().build().unwrap())
             .build();
-        host.stage_table(&sales, creation).await.unwrap();
+        let staged = host.stage_table(&sales, creation).await.unwrap();
+        commits.push(TableCommit::create(&staged, Vec::new()));
     }
     auditor.flush().unwrap();
     let before = std::fs::read_to_string(&path).unwrap().len();
 
-    let commits = ["orders", "lines"]
-        .map(|name| TableCommit::create(TableIdent::new(sales.clone(), name.into()), Vec::new()));
-    host.commit_transaction(commits.to_vec()).await.unwrap();
+    host.commit_transaction(commits).await.unwrap();
     auditor.flush().unwrap();
 
     let trail = std::fs::read_to_string(&path).unwrap();
@@ -1146,4 +1141,179 @@ async fn every_table_of_an_in_process_transaction_is_recorded() {
             .count();
         assert_eq!(about, 1, "{name}: {decisions:#?}");
     }
+}
+
+/// A sink that refuses exactly the records containing a text, as a disk that
+/// fills between two of them would.
+#[derive(Debug)]
+struct Refusing(&'static str);
+
+impl AuditSink for Refusing {
+    fn write(&self, event: &AuditEvent) -> Result<(), AuditError> {
+        if serde_json::to_string(event)?.contains(self.0) {
+            return Err(AuditError::Io(std::io::Error::other("disk full")));
+        }
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), AuditError> {
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        "refusing".into()
+    }
+}
+
+/// A change to the rules that could not be recorded did not happen. A stored
+/// revision is in force on every other replica within seconds and here after a
+/// restart, so storing it first would make the refusal untrue.
+#[tokio::test]
+async fn a_policy_change_that_cannot_be_recorded_is_not_stored() {
+    let (app, secret) = app_with(Arc::new(Auditor::new(
+        Box::new(Refusing("policy_sequence")),
+        true,
+    )))
+    .await;
+    let status = send(
+        &app,
+        Method::PUT,
+        "/management/v1/policies",
+        &secret,
+        Some(serde_json::json!({ "source": POLICIES })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let status = send(
+        &app,
+        Method::GET,
+        "/management/v1/policies/revisions/2",
+        &secret,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nothing was stored");
+}
+
+/// Asks for access to `ns.t` as `requester`, and answers the request's id.
+async fn ask(app: &App, requester: &str) -> String {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/management/v1/namespaces/ns/tables/t/grants")
+        .header("X-API-Key", requester)
+        .header("X-Request-Id", "asked-here")
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{ "purpose": "billing", "days": 7 }"#))
+        .unwrap();
+    let response = app.clone().into_router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    body["id"].as_str().unwrap().to_string()
+}
+
+/// A table `ns.t`, an owner's secret and a requester's.
+async fn app_with_a_table(auditor: Arc<Auditor>) -> (App, String, String) {
+    let (owner, owner_secret) = key("owner");
+    let (requester, requester_secret) = ApiKeyBuilder::new("requester", "acme")
+        .with_purposes(["billing"])
+        .build();
+    let app = App::builder()
+        .with_warehouse_location("memory://test")
+        .with_default_tenant_id("acme")
+        .with_policies(POLICIES)
+        .with_api_keys(vec![owner, requester])
+        .with_auditor(auditor)
+        .build()
+        .await
+        .expect("build app");
+    for (uri, body) in [
+        ("/v1/namespaces", serde_json::json!({ "namespace": ["ns"] })),
+        (
+            "/v1/namespaces/ns/tables",
+            serde_json::json!({ "name": "t", "schema": { "type": "struct", "fields": [] } }),
+        ),
+    ] {
+        let status = send(&app, Method::POST, uri, &owner_secret, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    (app, owner_secret, requester_secret.to_string())
+}
+
+/// An approval opens a table. Unrecorded, it must not have happened.
+#[tokio::test]
+async fn an_approval_that_cannot_be_recorded_grants_nothing() {
+    let auditor = Arc::new(Auditor::new(Box::new(Refusing("\"approve\"")), true));
+    let (app, owner, requester) = app_with_a_table(auditor).await;
+    let id = ask(&app, &requester).await;
+
+    let uri = format!("/management/v1/namespaces/ns/tables/t/grants/{id}/approve");
+    let status = send(
+        &app,
+        Method::POST,
+        &uri,
+        &owner,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Still pending, so it can be denied — which an approved one cannot.
+    let uri = format!("/management/v1/namespaces/ns/tables/t/grants/{id}/deny");
+    let status = send(
+        &app,
+        Method::POST,
+        &uri,
+        &owner,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// The record of an access request joins to the request that made it and names
+/// the table as every other record does.
+#[tokio::test]
+async fn a_grant_record_names_its_request_and_its_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let auditor = Arc::new(Auditor::new(Box::new(FileSink::open(&path).unwrap()), true));
+    let (app, _, requester) = app_with_a_table(auditor.clone()).await;
+    ask(&app, &requester).await;
+
+    let trail = std::fs::read_to_string(&path).unwrap();
+    let asked = trail
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["operation"] == "request")
+        .expect("recorded");
+    assert_eq!(asked["resource_id"], "acme/ns/t", "{asked}");
+    assert_eq!(asked["client_request_id"], "asked-here", "{asked}");
+    assert!(asked["request_id"].is_string(), "{asked}");
+}
+
+/// A trail with holes in it has to say so somewhere an alert can watch.
+#[tokio::test]
+async fn a_lost_record_is_counted_where_an_alert_can_see_it() {
+    let auditor = Arc::new(Auditor::new(Box::new(BrokenSink), true));
+    let (app, secret) = app_with(auditor).await;
+    send(&app, Method::GET, "/v1/namespaces", &secret, None).await;
+
+    let request = Request::builder()
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let answer = app.clone().into_router().oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let lost: u64 = body
+        .lines()
+        .find_map(|line| line.strip_prefix("rustberg_audit_records_lost_total "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(lost > 0, "{body}");
+    assert!(body.contains("rustberg_events_dropped_total 0"), "{body}");
 }

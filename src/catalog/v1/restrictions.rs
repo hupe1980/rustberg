@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Obligations;
 use crate::error::{AppError, Result};
-use crate::predicate::{ColumnHistory, Filter};
+use crate::predicate::{ColumnHistory, Filter, ScanSchema};
 
 /// The restrictions a reader must apply, as `LoadTableResult.read-restrictions`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -133,7 +133,7 @@ fn column_projections(
     let outermost: BTreeSet<i32> = masked
         .iter()
         .copied()
-        .filter(|id| !has_masked_ancestor(&parents, *id, masked))
+        .filter(|id| !super::plan::has_ancestor_in(&parents, *id, masked))
         .collect();
 
     let keys: HashSet<i32> = columns.schemas().flat_map(map_key_field_ids).collect();
@@ -164,21 +164,6 @@ fn column_projections(
             })
         })
         .collect()
-}
-
-/// Whether any field enclosing `id` is itself masked.
-///
-/// Walks up the schema's nesting until it reaches a top-level field, which has
-/// no parent and therefore terminates the loop.
-fn has_masked_ancestor(parents: &HashMap<i32, i32>, id: i32, masked: &HashSet<i32>) -> bool {
-    let mut current = id;
-    while let Some(&parent) = parents.get(&current) {
-        if masked.contains(&parent) {
-            return true;
-        }
-        current = parent;
-    }
-    false
 }
 
 /// Every field id that is the key half of a map.
@@ -266,15 +251,15 @@ impl RowFilter {
             .unwrap_or(Value::Bool(false))
     }
 
-    /// What a plan over files written with `schema` prunes by. A branch over a
+    /// What a plan over the files `scan` reads prunes by. A branch over a
     /// column that schema does not have grants no file.
-    pub(super) fn predicate(&self, schema: &Schema) -> Predicate {
+    pub(super) fn predicate(&self, scan: &ScanSchema<'_>) -> Predicate {
         self.branches
             .iter()
             .map(|branch| {
                 branch
                     .as_ref()
-                    .and_then(|(filter, _)| filter.exact_predicate(schema))
+                    .and_then(|(filter, _)| filter.exact_predicate(scan))
                     .unwrap_or(Predicate::AlwaysFalse)
             })
             .reduce(Predicate::or)

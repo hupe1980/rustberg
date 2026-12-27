@@ -4,7 +4,7 @@ description = "Every Rustberg setting: TOML sections, environment variables and 
 weight = 10
 
 [extra]
-seo_title = "Configuration reference: TOML, environment variables, CLI flags"
+seo_title = "Configuration reference: TOML, environment, CLI"
 +++
 ## Configuration Sources
 
@@ -30,7 +30,13 @@ port = 8000
 [storage]
 catalog_url = "file:///var/lib/rustberg/data"
 warehouse_location = "s3://my-bucket/warehouse"
+
+[tls]
+insecure_http = true   # a proxy in front terminates TLS; or cert_path and key_path
 ```
+
+The two locations and the TLS decision have no default. A server told nothing
+about them says which one is missing and exits.
 
 ### Run with Config
 
@@ -52,6 +58,10 @@ host = "0.0.0.0"
 # Listen port
 port = 8000
 
+# The operator's tenant: only its callers may administer policy, and a
+# credential that names no tenant belongs to it. Default "default".
+tenant_id = "acme"
+
 # Address ranges that are forwarding infrastructure rather than callers.
 # Empty (the default) means X-Forwarded-For is not read at all and the caller's
 # address is the TCP peer.
@@ -61,6 +71,13 @@ trusted_proxies = ["10.0.0.0/8"]
 # drains immediately; set a few seconds behind a load balancer.
 shutdown_delay_seconds = 0
 ```
+
+#### `tenant_id`
+
+Whoever administers policy administers every tenant, so the management API
+answers only callers of this one. Set it to the tenant your administrators' API
+keys or tokens carry; with `default`, an `acme` administrator gets `403` on
+`/management/v1/policies`. `--tenant-id` and `RUSTBERG_TENANT_ID` override it.
 
 #### `trusted_proxies`
 
@@ -179,12 +196,8 @@ server mints one admin key at startup and prints it.
 
 ```toml
 [server.auth]
-# Cedar policy file. When unset, the built-in default policies apply. When set,
-# the file REPLACES them — the defaults are not merged in, because silently
-# unioning your policies with grants you did not write is how an authorization
-# system permits more than its operator believes. Policies are validated at
-# startup; one that does not typecheck is a startup failure rather than a rule
-# that silently never matches.
+# Cedar policy file. Unset, the built-in default policies apply. Set, it REPLACES
+# them; nothing is merged. A policy that does not typecheck is a startup failure.
 policy_file = "/etc/rustberg/policies/catalog.cedar"
 ```
 
@@ -239,6 +252,15 @@ jwks_cache_ttl_seconds = 3600
 # /rustberg/docs/authentication#rustberg-does-not-issue-tokens
 oauth2_server_uri = "https://auth.example.com/oauth2/token"
 ```
+
+### Console
+
+```toml
+[server.ui]
+enabled = true   # the default; false serves nothing under /ui
+```
+
+What it shows and how it signs in: [console](@/docs/console.md).
 
 ### CORS
 
@@ -439,36 +461,26 @@ or neither, and the client chooses with `X-Iceberg-Access-Delegation`.
 [credentials.signing]
 enabled = true
 
-# Region to sign for when a client sends none. Clients normally send the region
-# they resolved, and that value is used.
-region = "eu-central-1"
-
-# How to read a bucket out of a request URI: auto | path | virtual-host.
-# `auto` recognises AWS's own hostnames and falls back to path style, which is
-# what MinIO, Ceph and R2 use.
-url_style = "auto"
-
-# Host of a custom S3 endpoint, so `auto` can tell `s3:9000/bucket/key`
-# (path style) from `bucket.s3:9000/key` (virtual-host style). Write it with
-# `http://` for an endpoint without TLS: the pre-signed URLs a restricted scan
-# plan returns use that scheme. A bare host means HTTPS.
-# endpoint_host = "http://s3:9000"
+# Only when clients reach the store under another name than this server does.
+# Without it, requests are signed for `s3.endpoint` of `[storage.properties]`,
+# and without that for AWS.
+# endpoint = "https://s3.example.com"
 ```
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Serve `POST …/tables/{table}/sign` |
-| `region` | `credentials.aws.region`, else `us-east-1` | Region used when a client sends none |
-| `url_style` | `auto` | `auto`, `path`, or `virtual-host` |
-| `endpoint_host` | none | Host of a custom S3 endpoint; `http://host:port` for one without TLS |
+| `endpoint` | `s3.endpoint` of `[storage.properties]`, else AWS | The S3 endpoint to sign for, `http://host:port` or `https://host:port` |
+| `path_style` | `s3.path-style-access` of `[storage.properties]`, else `true` | `true` for `host/bucket/key`, `false` for `bucket.host/key`. Only for an endpoint that is not AWS |
+| `region` | `s3.region` of `[storage.properties]`, then `credentials.aws.region`, then `us-east-1` | Region used when a client sends none, and for pre-signed URLs |
+| `presign_ttl_seconds` | `900` | Lifetime of the pre-signed URLs in a restricted scan plan; at most `604800` |
 
-- Signs with the **AWS SDK's default credential chain** — `AWS_ACCESS_KEY_ID` /
-  `AWS_SECRET_ACCESS_KEY`, a profile, or an instance or pod role — the same chain
-  vending uses. It does **not** read `[storage.properties]`, which configure the
-  catalog's own reads and writes. Against a local S3, set both.
+- Signs with the access key in `[storage.properties]` when there is one, and
+  with the **AWS SDK's default credential chain** otherwise — environment, a
+  profile, or an instance or pod role.
+- Signs for that one store. A request to any other host is refused, because S3
+  reads the bucket out of the host.
 - Uses the same `allowed_prefixes` as vending.
-- A wrong `url_style` fails **closed**: the bucket is misread, containment does
-  not match, and the request is refused rather than mis-signed.
 - Enabling it without the `remote-signing` Cargo feature is a startup failure.
   Release binaries include all features.
 
@@ -479,7 +491,6 @@ refused.
 
 > Conceptual overview, including what the mount table refuses and why:
 > [Federation](@/docs/federation.md).
-
 
 Mount other catalogs under this endpoint. Each mount claims a **top-level
 namespace** and serves everything beneath it.
@@ -564,7 +575,7 @@ A mount that cannot be opened is a **startup failure**.
 read-only mount removes every mutating endpoint from the list:
 
 ```console
-$ curl -s localhost:8000/v1/config | jq '.endpoints | length'
+$ curl -s -H "Authorization: Bearer $API_KEY" localhost:8000/v1/config | jq '.endpoints | length'
 7
 ```
 
@@ -618,7 +629,7 @@ Precedence: CLI flag, environment variable, config file, default.
 | `RUSTBERG_PORT` | `--port` | Listen port. Default `8000` |
 | `RUSTBERG_CATALOG_URL` | `--catalog-url` | `file:///path`, `postgres://…` or `memory://` |
 | `RUSTBERG_WAREHOUSE` | `--warehouse` | Warehouse root |
-| `RUSTBERG_TENANT_ID` | `--tenant-id` | Default tenant. Default `default` |
+| `RUSTBERG_TENANT_ID` | `--tenant-id` | The operator's tenant. Default `default` |
 | `RUSTBERG_TLS_CERT` | `--tls-cert` | TLS certificate, PEM |
 | `RUSTBERG_TLS_KEY` | `--tls-key` | TLS private key, PEM |
 | `RUSTBERG_INSECURE_HTTP` | `--insecure-http` | Serve plain HTTP, behind a proxy that terminates TLS |
@@ -633,7 +644,7 @@ Cloud SDK variables, read by the SDKs rather than Rustberg:
 |----------|----------|
 | `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The server's own S3 access, and STS for credential vending |
 | `GOOGLE_APPLICATION_CREDENTIALS` | GCS |
-| `AZURE_STORAGE_ACCOUNT` | The server's own Azure access. Client credential vending is configured under `[credentials.azure]` |
+| `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY` | The server's own Azure access. Client credential vending is configured under `[credentials.azure]` |
 
 Secrets named by a `*_env` setting (API keys, mount tokens, the Azure client
 secret) are read from whatever variable that setting names, so one process can
@@ -652,7 +663,7 @@ USAGE:
 COMMANDS:
     generate-key     Generate a new API key
     generate-cert    Generate a self-signed TLS certificate for development
-    generate-config  Generate a sample configuration file
+    generate-config  Print the commented example configuration
     healthcheck      Probe a running server's /ready and set the exit status
     bench            Measure the numbers this project claims, the way CI does
     help             Print help for a subcommand
@@ -663,7 +674,7 @@ OPTIONS:
     -p, --port <PORT>        Listen port [default: 8000]
     -w, --warehouse <URL>    Warehouse location for table storage (see below)
         --catalog-url <URL>  Catalog database: file:///…, postgres://…, memory://
-    -t, --tenant-id <ID>     Default tenant ID [default: default]
+    -t, --tenant-id <ID>     The operator's tenant [default: default]
         --dev                Development mode (ephemeral catalog, relaxed checks)
         --no-auth            Disable authentication (NOT RECOMMENDED)
         --log-level <LEVEL>  Log level [default: info]
@@ -717,11 +728,10 @@ Kubernetes does not need it: the Helm chart uses kubelet `httpGet` probes.
 # Local development with absolute path
 ./rustberg --dev --no-auth --insecure-http --warehouse file:///tmp/rustberg-warehouse
 
-# S3 backend
-./rustberg --warehouse s3://my-bucket/iceberg-warehouse
-
-# GCS backend
-./rustberg --warehouse gs://my-bucket/iceberg-warehouse
+# S3: the catalog itself stays on a local disk or in Postgres
+./rustberg --insecure-http \
+    --catalog-url file:///var/lib/rustberg/data \
+    --warehouse s3://my-bucket/iceberg-warehouse
 ```
 
 ---
@@ -747,8 +757,8 @@ level = "debug"
 json_format = false
 ```
 
-Run with `--dev --no-auth`; production mode refuses wildcard CORS and
-`--no-auth`.
+Run with `--dev`. That alone permits `--no-auth` and a wildcard CORS origin, and
+without a `catalog_url` the catalog is ephemeral, with a configuration file too.
 
 ### Single-node production
 
@@ -802,7 +812,7 @@ tenant_claim = "tenant"
 roles_claim  = "groups"
 
 [storage]
-catalog_url = "file:///var/lib/rustberg/data"   # a PersistentVolume
+catalog_url = "postgres://rustberg@postgres.internal/rustberg"
 warehouse_location = "s3://my-bucket/warehouse"
 
 [tls]
@@ -817,16 +827,19 @@ level = "info"
 json_format = true
 ```
 
-`catalog_url` is a **path on a volume**, not a bucket, even in Kubernetes; only
-the warehouse lives in S3. See [storage](@/docs/storage.md#deployment-shape).
+Pass a DSN that holds a password as `RUSTBERG_CATALOG_URL`, from a Secret; the
+[Helm chart](@/docs/kubernetes.md) does.
 
 ---
 
 ## Generate Config
 
 ```bash
-./rustberg generate-config > rustberg.toml
+./rustberg generate-config --output rustberg.toml
 ```
+
+Writes the commented example this repository ships: every setting, its default
+and what it is for. An existing file is never overwritten.
 
 ---
 

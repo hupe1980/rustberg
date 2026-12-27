@@ -47,9 +47,21 @@ pub struct TlsConfig {
 }
 
 impl ServerConfig {
-    /// Returns the bind address as a `SocketAddr`.
-    pub fn address(&self) -> Result<SocketAddr, std::net::AddrParseError> {
-        Ok(SocketAddr::new(self.host.parse()?, self.port))
+    /// The address to bind: `host` as an IP address, or a name such as
+    /// `localhost`, whose IPv4 address is preferred.
+    ///
+    /// # Errors
+    ///
+    /// When the name does not resolve.
+    pub async fn address(&self) -> std::io::Result<SocketAddr> {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        let found: Vec<SocketAddr> = tokio::net::lookup_host((host, self.port)).await?.collect();
+        found
+            .iter()
+            .find(|address| address.is_ipv4())
+            .or(found.first())
+            .copied()
+            .ok_or_else(|| std::io::Error::other(format!("'{host}' has no address")))
     }
 
     /// Creates a default HTTP server config (`0.0.0.0:8000`)
@@ -113,7 +125,7 @@ async fn start_server_http(
     app: Router,
     config: &ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let addr = config.address()?;
+    let addr = config.address().await?;
     let listener = TcpListener::bind(addr).await?;
 
     warn!(
@@ -170,6 +182,53 @@ async fn start_server_http(
     Ok(())
 }
 
+/// How often the certificate files are read again. A renewed certificate
+/// replaces one with days left, so a minute is soon.
+#[cfg(feature = "tls")]
+const RENEWAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The certificate being served, and the files it came from.
+#[cfg(feature = "tls")]
+struct Certificate {
+    files: TlsConfig,
+    /// What was read last, whether or not it could be used.
+    read: (Vec<u8>, Vec<u8>),
+    serving: axum_server::tls_rustls::RustlsConfig,
+}
+
+#[cfg(feature = "tls")]
+impl Certificate {
+    async fn read(files: &TlsConfig) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            tokio::fs::read(&files.cert_path).await?,
+            tokio::fs::read(&files.key_path).await?,
+        ))
+    }
+
+    async fn load(files: &TlsConfig) -> std::io::Result<Self> {
+        let read = Self::read(files).await?;
+        let (cert, key) = read.clone();
+        Ok(Self {
+            files: files.clone(),
+            serving: axum_server::tls_rustls::RustlsConfig::from_pem(cert, key).await?,
+            read,
+        })
+    }
+
+    /// Serves what the files hold now, when that has changed. An error leaves
+    /// the certificate as it was, which is also what happens while only one of
+    /// the two files has been replaced.
+    async fn renew(&mut self) -> std::io::Result<bool> {
+        let read = Self::read(&self.files).await?;
+        if read == self.read {
+            return Ok(false);
+        }
+        self.read = read.clone();
+        self.serving.reload_from_pem(read.0, read.1).await?;
+        Ok(true)
+    }
+}
+
 /// Starts an HTTPS server with TLS.
 #[cfg(feature = "tls")]
 async fn start_server_tls(
@@ -178,18 +237,28 @@ async fn start_server_tls(
     tls_config: &TlsConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use axum_server::Handle;
-    use axum_server::tls_rustls::RustlsConfig;
 
     // Install the ring crypto provider for rustls 0.23+
     // This must be done before any TLS operations
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let addr = config.address()?;
+    let addr = config.address().await?;
 
-    // Load TLS configuration
-    let rustls_config = RustlsConfig::from_pem_file(&tls_config.cert_path, &tls_config.key_path)
+    let mut certificate = Certificate::load(tls_config)
         .await
-        .map_err(|e| format!("Failed to load TLS certificates: {}", e))?;
+        .map_err(|e| format!("Failed to load TLS certificates: {e}"))?;
+    let rustls_config = certificate.serving.clone();
+    // Ends with the server: the guard aborts it on every way out of here.
+    let _renewal = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(RENEWAL_INTERVAL).await;
+            match certificate.renew().await {
+                Ok(true) => info!("Serving the renewed TLS certificate"),
+                Ok(false) => {}
+                Err(e) => warn!("Keeping the current TLS certificate, the new one is bad: {e}"),
+            }
+        }
+    }));
 
     info!("🔐 HTTPS server starting at https://{}", addr);
     info!("   Certificate: {}", tls_config.cert_path);
@@ -346,11 +415,53 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_server_config_address() {
-        let config = ServerConfig::default_http();
-        let addr = config.address().unwrap();
-        assert_eq!(addr.port(), 8000);
+    #[tokio::test]
+    async fn a_name_binds_like_an_address() {
+        for (host, expected) in [
+            ("0.0.0.0", "0.0.0.0:8000"),
+            ("localhost", "127.0.0.1:8000"),
+            ("::1", "[::1]:8000"),
+            ("[::]", "[::]:8000"),
+        ] {
+            let config = ServerConfig {
+                host: host.to_string(),
+                ..ServerConfig::default_http()
+            };
+            let address = config.address().await.unwrap();
+            assert_eq!(address, expected.parse().unwrap(), "{host}");
+        }
+    }
+
+    /// cert-manager and certbot replace the files under a running server.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn a_renewed_certificate_is_served_without_a_restart() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let files = TlsConfig {
+            cert_path: dir.path().join("c.pem").display().to_string(),
+            key_path: dir.path().join("k.pem").display().to_string(),
+        };
+        write_self_signed_cert("localhost", &files.cert_path, &files.key_path).unwrap();
+        let mut certificate = Certificate::load(&files).await.unwrap();
+        let first = certificate.serving.get_inner();
+
+        assert!(!certificate.renew().await.unwrap());
+
+        // Half a renewal keeps the pair that works.
+        std::fs::write(&files.cert_path, "not a certificate").unwrap();
+        assert!(certificate.renew().await.is_err());
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &certificate.serving.get_inner()
+        ));
+
+        write_self_signed_cert("localhost", &files.cert_path, &files.key_path).unwrap();
+        assert!(certificate.renew().await.unwrap());
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &certificate.serving.get_inner()
+        ));
     }
 
     #[test]

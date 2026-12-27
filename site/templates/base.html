@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
 {#- `title` and `description` hang off `page` or `section`; bare, every page would describe the site. -#}
+{%- set home_url = config.base_url ~ "/" -%}
 {%- if page -%}
   {%- set page_title = page.title -%}
   {%- set seo_title = page.extra.seo_title | default(value=page.title) -%}
@@ -22,7 +23,7 @@
   {%- set page_title = config.title -%}
   {%- set seo_title = config.title ~ " — " ~ config.extra.tagline -%}
   {%- set page_desc = config.description -%}
-  {%- set page_url = config.base_url ~ "/" -%}
+  {%- set page_url = home_url -%}
   {%- set is_doc = false -%}
 {%- endif -%}
 
@@ -38,13 +39,16 @@
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ page_url }}">
 <meta property="og:image" content="{{ get_url(path=config.extra.og_image, trailing_slash=false) }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{ config.title }}: {{ config.extra.tagline }}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ seo_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
 <meta name="twitter:image" content="{{ get_url(path=config.extra.og_image, trailing_slash=false) }}">
 
 <link rel="icon" href="{{ get_url(path='favicon.svg', trailing_slash=false) }}" type="image/svg+xml">
-<link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml', trailing_slash=false) }}">
+<link rel="alternate" type="text/plain" title="Overview for language models" href="{{ get_url(path='llms.txt', trailing_slash=false) }}">
 
 {# One stylesheet. The syntax themes are compiled into it rather than linked
    separately — see sass/_syntax.scss for why they cannot be two <link>s. #}
@@ -56,23 +60,27 @@
 {%- if page %}
 {
   "@context": "https://schema.org",
-  "@type": "TechArticle",
-  "headline": {{ seo_title | json_encode | safe }},
-  "description": {{ page.description | default(value=config.description) | json_encode | safe }},
-  "url": {{ page.permalink | json_encode | safe }},
-  "inLanguage": "en",
-  "image": {{ get_url(path=config.extra.og_image, trailing_slash=false) | json_encode | safe }},
-  "author": { "@type": "Organization", "name": "Rustberg", "url": {{ config.extra.repo | json_encode | safe }} },
-  "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode | safe }}, "url": {{ config.base_url | json_encode | safe }} },
-  "about": { "@type": "SoftwareApplication", "name": "Rustberg", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS" },
-  "breadcrumb": {
-    "@type": "BreadcrumbList",
-    "itemListElement": [
-      { "@type": "ListItem", "position": 1, "name": "Rustberg", "item": {{ config.base_url | json_encode | safe }} },
-      { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ get_url(path='@/docs/_index.md') | json_encode | safe }} },
-      { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": {{ page.permalink | json_encode | safe }} }
-    ]
-  }
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": {{ seo_title | json_encode | safe }},
+      "description": {{ page_desc | json_encode | safe }},
+      "url": {{ page_url | json_encode | safe }},
+      "inLanguage": "en",
+      "image": {{ get_url(path=config.extra.og_image, trailing_slash=false) | json_encode | safe }},
+      "author": { "@type": "Organization", "name": "Rustberg", "url": {{ config.extra.repo | json_encode | safe }} },
+      "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode | safe }}, "url": {{ home_url | json_encode | safe }} },
+      "about": { "@type": "SoftwareApplication", "name": "Rustberg", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS" }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": "Rustberg", "item": {{ home_url | json_encode | safe }} },
+        { "@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ get_url(path='@/docs/_index.md') | json_encode | safe }} },
+        { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": {{ page_url | json_encode | safe }} }
+      ]
+    }
+  ]
 }
 {%- else %}
 {
@@ -85,7 +93,7 @@
       "codeRepository": {{ config.extra.repo | json_encode | safe }},
       "programmingLanguage": "Rust",
       "license": ["https://spdx.org/licenses/Apache-2.0.html", "https://spdx.org/licenses/MIT.html"],
-      "url": {{ config.base_url | json_encode | safe }}
+      "url": {{ home_url | json_encode | safe }}
     },
     {
       "@type": "SoftwareApplication",
@@ -93,14 +101,14 @@
       "description": {{ config.description | json_encode | safe }},
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Linux, macOS",
-      "url": {{ config.base_url | json_encode | safe }},
+      "url": {{ home_url | json_encode | safe }},
       "downloadUrl": "{{ config.extra.repo }}/releases/latest",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     },
     {
       "@type": "WebSite",
       "name": {{ config.title | json_encode | safe }},
-      "url": {{ config.base_url | json_encode | safe }},
+      "url": {{ home_url | json_encode | safe }},
       "description": {{ config.description | json_encode | safe }}
     }
     {%- if section and section.extra.faq %},

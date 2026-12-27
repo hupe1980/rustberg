@@ -2225,3 +2225,111 @@ async fn no_permit_means_no_effect_on_any_mutating_endpoint() {
     }
     assert_eq!(snapshot(&app, &admin).await, before);
 }
+
+// ============================================================================
+// A rename is not a way out of a policy
+// ============================================================================
+
+/// `writer` may create and update everywhere; `lab` is filtered for it and one
+/// table of `lab` is masked by name. `steward` may also manage.
+const RENAME_POLICIES: &str = r#"
+    permit(principal in Rustberg::Group::"admin", action, resource)
+      when { resource.tenant == principal.tenant };
+
+    permit(
+      principal in Rustberg::Group::"steward",
+      action,
+      resource
+    ) when { resource.tenant == principal.tenant };
+
+    permit(
+      principal in Rustberg::Group::"writer",
+      action in [Rustberg::Action::"Read", Rustberg::Action::"Create", Rustberg::Action::"Update"],
+      resource
+    ) when { resource.tenant == principal.tenant };
+
+    forbid(
+      principal in Rustberg::Group::"writer",
+      action == Rustberg::Action::"Read",
+      resource == Rustberg::Table::"acme\u{1F}lab\u{1F}secret"
+    );
+"#;
+
+async fn rename(
+    app: &App,
+    key: &str,
+    kind: &str,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> (StatusCode, String) {
+    request(
+        app,
+        Method::POST,
+        &format!("/v1/{kind}/rename"),
+        key,
+        Some(serde_json::json!({
+            "source": { "namespace": [from.0], "name": from.1 },
+            "destination": { "namespace": [to.0], "name": to.1 }
+        })),
+    )
+    .await
+}
+
+/// Policy names a table by its path, so whoever moves a table chooses which
+/// policies govern it. That is administering access, not writing data.
+#[tokio::test]
+async fn moving_out_of_a_namespace_needs_manage() {
+    let (admin_key, admin) = key("admin", "acme", &["admin"]);
+    let (writer_key, writer) = key("writer", "acme", &["writer"]);
+    let (steward_key, steward) = key("steward", "acme", &["steward"]);
+    let app = app_with(RENAME_POLICIES, vec![admin_key, writer_key, steward_key]).await;
+    seed(&app, &admin, "lab", &["orders", "secret"]).await;
+    seed(&app, &admin, "public", &[]).await;
+
+    let (status, body) = request(
+        &app,
+        Method::POST,
+        "/v1/namespaces/lab/views",
+        &admin,
+        Some(serde_json::json!({
+            "name": "recent",
+            "schema": { "type": "struct", "fields": [] },
+            "view-version": {
+                "version-id": 1, "timestamp-ms": 1_700_000_000_000_i64, "schema-id": 0,
+                "summary": {}, "default-namespace": ["lab"],
+                "representations": [{ "type": "sql", "sql": "select 1", "dialect": "spark" }]
+            },
+            "properties": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (kind, name) in [("tables", "orders"), ("views", "recent")] {
+        let (status, body) = rename(&app, &writer, kind, ("lab", name), ("public", name)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{kind}: {body}");
+        assert!(body.contains("Manage"), "says what is missing: {body}");
+
+        // Within the namespace the same policies apply, and it stays a write.
+        let (status, body) = rename(&app, &writer, kind, ("lab", name), ("lab", "renamed")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{kind}: {body}");
+        let (status, body) =
+            rename(&app, &steward, kind, ("lab", "renamed"), ("public", name)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{kind}: {body}");
+    }
+
+    // A policy may also name one table, and then a rename beside it is a way
+    // out as well: this writer could read at the new name what it may not read
+    // at this one.
+    let (status, body) = rename(&app, &writer, "tables", ("lab", "secret"), ("lab", "open")).await;
+    assert_ne!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = request(
+        &app,
+        Method::GET,
+        "/v1/namespaces/lab/tables/open",
+        &writer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

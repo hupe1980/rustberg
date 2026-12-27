@@ -20,22 +20,24 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use iceberg::io::FileIO;
-use iceberg::spec::{MetadataLog, TableMetadata, TableMetadataBuilder, ViewMetadata};
+use iceberg::spec::{
+    MetadataLog, TableMetadata, TableMetadataBuilder, TableMetadataRef, ViewMetadata,
+};
 use iceberg::table::Table;
 use iceberg::{
     Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime, TableCreation, TableIdent,
-    TableRequirement, TableUpdate,
 };
 use tokio_util::task::TaskTracker;
 
 use super::capabilities::Capabilities;
 use super::store::{CatalogStore, Page, PageRequest, StorageHealthStatus, TableCommit};
-use super::{metadata_file, purge};
+use super::{initial, metadata_file, purge};
 use crate::governance::{Governance, GovernanceEdit};
 use crate::labels::Labels;
 use crate::location::{LocationBound, LocationScope};
@@ -50,7 +52,7 @@ const COMMIT_MAX_BACKOFF: Duration = Duration::from_millis(320);
 const PREPARE_CONCURRENCY: usize = 8;
 /// How long a purge request waits for its files to go before answering anyway.
 const PURGE_WAIT: Duration = Duration::from_secs(10);
-/// How long closing waits for file deletions still running.
+/// How long closing waits for file deletions, and then for the registry.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Which of the two things a name can hold.
@@ -106,6 +108,33 @@ pub struct Shared {
     pub scope: LocationScope,
     /// File deletions that outlive the request that started them.
     cleanup: TaskTracker,
+    /// Table metadata by the location of its file.
+    ///
+    /// The registry says which file is current on every request, and a metadata
+    /// file never changes once written, so what is here is never stale. It
+    /// spares the object store a read, and this server a parse, on every load,
+    /// plan, signature and commit of a table in use.
+    documents: moka::sync::Cache<String, TableMetadataRef>,
+}
+
+/// Memory the parsed metadata kept by a catalog may take, as [`weight`] counts.
+const DOCUMENTS_BYTES: u64 = 64 * 1024 * 1024;
+
+/// About how many bytes a parsed document occupies. Snapshots dominate: each
+/// carries a summary of a dozen or more strings.
+fn weight(metadata: &TableMetadata) -> u32 {
+    let columns: usize = (metadata.schemas_iter())
+        .map(|schema| schema.field_id_to_name_map().len())
+        .sum();
+    let properties: usize = (metadata.properties().iter())
+        .map(|(key, value)| key.len() + value.len() + 64)
+        .sum();
+    let bytes = 1024
+        + metadata.snapshots().len() * 2048
+        + metadata.metadata_log().len() * 256
+        + columns * 512
+        + properties;
+    u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
 impl Shared {
@@ -117,6 +146,12 @@ impl Shared {
             warehouse: warehouse.trim_end_matches('/').to_string(),
             scope: LocationScope::default(),
             cleanup: TaskTracker::new(),
+            documents: moka::sync::Cache::builder()
+                .max_capacity(DOCUMENTS_BYTES)
+                .weigher(|location: &String, metadata: &TableMetadataRef| {
+                    weight(metadata).saturating_add(location.len() as u32)
+                })
+                .build(),
         })
     }
 }
@@ -154,7 +189,7 @@ pub trait Registry: Debug + Send + Sync {
         removals: Vec<String>,
         updates: HashMap<String, String>,
     ) -> Result<Vec<String>>;
-    /// Removes an empty namespace, and anything staged in it.
+    /// Removes an empty namespace.
     async fn remove_namespace(&self, ns: &NamespaceIdent) -> Result<()>;
 
     /// Names in a namespace that exists.
@@ -176,13 +211,14 @@ pub trait Registry: Debug + Send + Sync {
     /// the entry still points there; losing that race is a retryable conflict.
     async fn remove(&self, kind: Kind, ident: &TableIdent, expected: Option<&str>) -> Result<()>;
 
-    /// The metadata location a staged create wrote.
-    async fn staged(&self, ident: &TableIdent) -> Result<Option<String>>;
-    /// Records a staged create, replacing an earlier one of the same name.
-    async fn stage(&self, ident: &TableIdent, metadata_location: &str) -> Result<()>;
-
     /// A table's labels and grants.
     async fn governance(&self, table: &TableIdent) -> Result<Governance>;
+    /// The labels of those of `names` that carry any.
+    async fn labels(
+        &self,
+        ns: &NamespaceIdent,
+        names: Vec<String>,
+    ) -> Result<HashMap<String, Labels>>;
     /// Edits them atomically.
     async fn edit_governance(&self, table: &TableIdent, edit: GovernanceEdit)
     -> Result<Governance>;
@@ -198,8 +234,8 @@ pub trait Registry: Debug + Send + Sync {
 /// A commit whose metadata file is written and whose pointer has not moved.
 struct Prepared {
     ident: TableIdent,
-    base_location: String,
-    creates: bool,
+    /// The version the commit builds on. `None` creates the table.
+    base_location: Option<String>,
     claim: Option<String>,
     metadata: TableMetadata,
     metadata_location: String,
@@ -210,7 +246,7 @@ impl Prepared {
     fn swap(&self) -> Swap {
         Swap {
             ident: self.ident.clone(),
-            expected: (!self.creates).then(|| self.base_location.clone()),
+            expected: self.base_location.clone(),
             next: self.metadata_location.clone(),
             claim: self.claim.clone(),
             labels: Labels::default(),
@@ -382,8 +418,15 @@ trait Protocol: Registry {
         })
     }
 
-    fn table(&self, ident: TableIdent, metadata: TableMetadata, location: String) -> Result<Table> {
+    /// The table at `location`, whose document is remembered for the next reader.
+    fn table(
+        &self,
+        ident: TableIdent,
+        metadata: TableMetadataRef,
+        location: String,
+    ) -> Result<Table> {
         let shared = self.shared();
+        shared.documents.insert(location.clone(), metadata.clone());
         Table::builder()
             .runtime(shared.runtime.clone())
             .identifier(ident)
@@ -393,8 +436,16 @@ trait Protocol: Registry {
             .build()
     }
 
-    async fn read_table(&self, location: &str) -> Result<TableMetadata> {
-        TableMetadata::read_from(&self.shared().file_io, location).await
+    async fn read_table(&self, location: &str) -> Result<TableMetadataRef> {
+        if let Some(known) = self.shared().documents.get(location) {
+            return Ok(known);
+        }
+        self.read_table_file(location).await
+    }
+
+    async fn read_table_file(&self, location: &str) -> Result<TableMetadataRef> {
+        let metadata = TableMetadata::read_from(&self.shared().file_io, location).await?;
+        Ok(Arc::new(metadata))
     }
 
     /// `ViewMetadata` has no reader or writer of its own, unlike `TableMetadata`.
@@ -453,12 +504,12 @@ trait Protocol: Registry {
         }
     }
 
-    /// Writes a new table's first metadata file.
+    /// A new table's first metadata document. Nothing is written.
     async fn first_metadata(
         &self,
         ident: &TableIdent,
         creation: TableCreation,
-    ) -> Result<(TableMetadata, String)> {
+    ) -> Result<TableMetadata> {
         self.require_free(Kind::Table, ident).await?;
 
         let location = match creation.location.clone() {
@@ -471,79 +522,73 @@ trait Protocol: Registry {
             return Err(location_overlap(ident, &location));
         }
 
-        let metadata = TableMetadataBuilder::from_table_creation(TableCreation {
+        Ok(TableMetadataBuilder::from_table_creation(TableCreation {
             location: Some(location),
             ..creation
         })?
         .build()?
-        .metadata;
-        let metadata_location = metadata_file::first_table(&metadata)?;
-        metadata
-            .write_to(&self.shared().file_io, &metadata_location)
-            .await?;
-        Ok((metadata, metadata_location.to_string()))
+        .metadata)
+    }
+
+    /// What a commit is applied to: the current document, or the first one of a
+    /// table the commit creates.
+    async fn base(&self, commit: &TableCommit) -> Result<(TableMetadata, Option<String>)> {
+        let ident = &commit.table;
+        let Some(location) = self.pointer(Kind::Table, ident).await? else {
+            if !commit.creates() {
+                return Err(not_found(ident));
+            }
+            self.require_namespace(ident.namespace()).await?;
+            let location = match initial::location(&commit.updates) {
+                Some(location) => {
+                    self.bound(ident).ensure_created(location)?;
+                    location.trim_end_matches('/').to_string()
+                }
+                None => self.default_location(ident).await?,
+            };
+            return Ok((initial::document(ident, location, &commit.updates)?, None));
+        };
+
+        match self.read_table(&location).await {
+            Ok(base) => Ok((Arc::unwrap_or_clone(base), Some(location))),
+            // The file may be gone because another writer expired this version
+            // since the pointer was read.
+            Err(e) => Err(
+                if self.pointer(Kind::Table, ident).await?.as_ref() == Some(&location) {
+                    e
+                } else {
+                    lost_race(ident)
+                },
+            ),
+        }
     }
 
     /// Checks one commit against current state and writes its metadata file.
     async fn prepare(&self, commit: &TableCommit) -> Result<Prepared> {
         let ident = &commit.table;
-
-        // A commit carrying `assert-create` makes a staged table real, so there
-        // is deliberately no table yet and the staged document is the base.
-        let (base_location, creates) = match self.pointer(Kind::Table, ident).await? {
-            Some(location) => (location, false),
-            None if commit.creates() => match self.staged(ident).await? {
-                Some(location) => (location, true),
-                None => {
-                    return Err(Error::new(
-                        ErrorKind::TableNotFound,
-                        format!(
-                            "{ident} was not staged. A commit asserting the table does not \
-                             exist must follow a `stage-create`."
-                        ),
-                    ));
-                }
-            },
-            None => return Err(not_found(ident)),
-        };
-
-        let base = match self.read_table(&base_location).await {
-            Ok(base) => base,
-            Err(e) => {
-                // The file may be gone because another writer promoted the staged
-                // table, or expired this version, since the pointer was read.
-                let current = if creates {
-                    self.staged(ident).await?
-                } else {
-                    self.pointer(Kind::Table, ident).await?
-                };
-                return Err(if current.as_deref() == Some(base_location.as_str()) {
-                    e
-                } else {
-                    lost_race(ident)
-                });
-            }
-        };
+        let (base, base_location) = self.base(commit).await?;
 
         // Requirements describe the catalog's state, which for a create is nothing.
+        let current = base_location.is_some().then_some(&base);
         for requirement in &commit.requirements {
-            super::store::check_requirement(requirement, (!creates).then_some(&base))?;
+            super::store::check_requirement(requirement, current)?;
         }
+        super::store::reject_changed_uuid(ident, base.uuid(), commit.assigned_uuids())?;
         super::store::reject_stale_row_lineage(ident, &base, &commit.updates)?;
         super::store::reject_erased_column_names(ident, &base, &commit.updates)?;
         self.bound(ident)
             .ensure_commit(base.location(), &commit.updates)?;
 
         let table_location = base.location().to_string();
-        // The staged document was never the table's, so it is not logged as an
-        // earlier version. Re-applying the updates a staged create sends back is
-        // a no-op: the builder reuses an identical schema, spec or sort order.
-        let mut builder = base.into_builder((!creates).then(|| base_location.clone()));
+        // A created table has no earlier version to log. Re-applying what its first
+        // document was built from is a no-op: the builder reuses an identical
+        // schema, spec or sort order.
+        let mut builder = base.into_builder(base_location.clone());
         for update in &commit.updates {
             builder = update.clone().apply(builder)?;
         }
         let built = builder.build()?;
-        let claim = (creates || built.metadata.location() != table_location)
+        let claim = (base_location.is_none() || built.metadata.location() != table_location)
             .then(|| built.metadata.location().to_string());
         if let Some(location) = &claim
             && self.location_taken(ident, location).await?
@@ -551,7 +596,10 @@ trait Protocol: Registry {
             return Err(location_overlap(ident, location));
         }
 
-        let metadata_location = metadata_file::next_table(&base_location, &built.metadata)?;
+        let metadata_location = match &base_location {
+            Some(current) => metadata_file::next_table(current, &built.metadata)?,
+            None => metadata_file::first_table(&built.metadata)?,
+        };
         built
             .metadata
             .write_to(&self.shared().file_io, &metadata_location)
@@ -560,7 +608,6 @@ trait Protocol: Registry {
         Ok(Prepared {
             ident: ident.clone(),
             base_location,
-            creates,
             claim,
             metadata: built.metadata,
             metadata_location: metadata_location.to_string(),
@@ -597,17 +644,10 @@ trait Protocol: Registry {
         let shared = self.shared();
         let mut tables = Vec::with_capacity(prepared.len());
         for done in prepared {
-            let table = self.table(done.ident, done.metadata, done.metadata_location)?;
-            // Not awaited: the commit has landed, and neither deletion can
-            // change its answer. Closing the catalog waits for them.
-            if done.creates {
-                let file_io = shared.file_io.clone();
-                shared.cleanup.spawn(async move {
-                    if let Err(e) = file_io.delete(&done.base_location).await {
-                        tracing::warn!(location = %done.base_location, error = %e, "Could not delete a staged table's metadata file");
-                    }
-                });
-            } else if purge::expires_metadata(table.metadata()) && !done.expired.is_empty() {
+            let table = self.table(done.ident, Arc::new(done.metadata), done.metadata_location)?;
+            // Not awaited: the commit has landed, and a deletion cannot change its
+            // answer. Closing the catalog waits for them.
+            if purge::expires_metadata(table.metadata()) && !done.expired.is_empty() {
                 let table = table.clone();
                 shared.cleanup.spawn(async move {
                     purge::delete_expired_metadata(&table, &done.expired).await;
@@ -635,7 +675,13 @@ impl<R: Registry> CatalogStore for R {
                 "Closed the catalog before every file deletion finished; the files left are orphans"
             );
         }
-        self.release().await;
+        // A query that never answers must not keep the process from ending.
+        if tokio::time::timeout(CLOSE_WAIT, self.release())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Closed the catalog while an operation was still using it");
+        }
     }
 
     async fn list_namespaces(
@@ -708,7 +754,12 @@ impl<R: Registry> CatalogStore for R {
         labels: Labels,
     ) -> Result<Table> {
         let ident = TableIdent::new(namespace.clone(), creation.name.clone());
-        let (metadata, metadata_location) = self.first_metadata(&ident, creation).await?;
+        let metadata = self.first_metadata(&ident, creation).await?;
+        let metadata_location = metadata_file::first_table(&metadata)?;
+        metadata
+            .write_to(&self.shared().file_io, &metadata_location)
+            .await?;
+        let metadata_location = metadata_location.to_string();
         let swap = Swap {
             ident: ident.clone(),
             expected: None,
@@ -717,7 +768,7 @@ impl<R: Registry> CatalogStore for R {
             labels,
         };
         self.publish(Kind::Table, vec![swap]).await?;
-        self.table(ident, metadata, metadata_location)
+        self.table(ident, Arc::new(metadata), metadata_location)
     }
 
     async fn stage_create_table(
@@ -726,9 +777,14 @@ impl<R: Registry> CatalogStore for R {
         creation: TableCreation,
     ) -> Result<Table> {
         let ident = TableIdent::new(namespace.clone(), creation.name.clone());
-        let (metadata, metadata_location) = self.first_metadata(&ident, creation).await?;
-        self.stage(&ident, &metadata_location).await?;
-        self.table(ident, metadata, metadata_location)
+        let metadata = self.first_metadata(&ident, creation).await?;
+        let shared = self.shared();
+        Table::builder()
+            .runtime(shared.runtime.clone())
+            .identifier(ident)
+            .metadata(metadata)
+            .file_io(shared.file_io.clone())
+            .build()
     }
 
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {
@@ -737,6 +793,14 @@ impl<R: Registry> CatalogStore for R {
 
     async fn table_governance(&self, table: &TableIdent) -> Result<Governance> {
         self.governance(table).await
+    }
+
+    async fn table_labels(
+        &self,
+        namespace: &NamespaceIdent,
+        names: Vec<String>,
+    ) -> Result<HashMap<String, Labels>> {
+        self.labels(namespace, names).await
     }
 
     async fn update_governance(
@@ -761,7 +825,9 @@ impl<R: Registry> CatalogStore for R {
 
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table> {
         self.require_free(Kind::Table, table).await?;
-        let metadata = self.read_table(&metadata_location).await?;
+        // Read, not remembered: this file was written by somebody else, who may
+        // have replaced it since it was last registered here.
+        let metadata = self.read_table_file(&metadata_location).await?;
         self.bound(table).ensure_iceberg(metadata.location())?;
         let swap = Swap {
             ident: table.clone(),
@@ -772,19 +838,6 @@ impl<R: Registry> CatalogStore for R {
         };
         self.adopt(Kind::Table, swap).await?;
         self.table(table.clone(), metadata, metadata_location)
-    }
-
-    async fn commit_table(
-        &self,
-        table: &TableIdent,
-        requirements: Vec<TableRequirement>,
-        updates: Vec<TableUpdate>,
-    ) -> Result<Table> {
-        let commit = TableCommit::new(table.clone(), requirements, updates);
-        self.commit_tables_atomic(vec![commit])
-            .await?
-            .pop()
-            .ok_or_else(|| Error::new(ErrorKind::Unexpected, "Commit returned no table"))
     }
 
     async fn commit_tables_atomic(&self, commits: Vec<TableCommit>) -> Result<Vec<Table>> {

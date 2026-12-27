@@ -52,6 +52,14 @@ impl AwsStsConfig {
         }
     }
 
+    /// The AWS partition the role is in: `aws`, `aws-cn` or `aws-us-gov`.
+    ///
+    /// A session policy naming buckets in another partition matches nothing, so
+    /// the credential would be vended and every request made with it refused.
+    fn partition(&self) -> &str {
+        self.role_arn.split(':').nth(1).unwrap_or("aws")
+    }
+
     /// Sets the external ID for cross-account access.
     pub fn with_external_id(mut self, external_id: impl Into<String>) -> Self {
         self.external_id = Some(external_id.into());
@@ -128,16 +136,6 @@ impl AwsStsCredentialProvider {
         crate::location::is_vendable(&config.allowed_prefixes, location)
     }
 
-    /// Extracts the S3 prefix from a table location.
-    /// For a location like "s3://bucket/warehouse/ns/table", returns "s3://bucket/warehouse/ns/table/".
-    fn get_table_prefix(location: &str) -> String {
-        if location.ends_with('/') {
-            location.to_string()
-        } else {
-            format!("{}/", location)
-        }
-    }
-
     /// Splits an `s3://bucket/key/prefix` location into `(bucket, key_prefix)`.
     fn split_location(location: &str) -> Option<(&str, &str)> {
         let (bucket, key) = crate::location::split_s3(location)?;
@@ -161,6 +159,7 @@ impl AwsStsCredentialProvider {
     /// pathological location could not be scoped safely and must fail rather
     /// than fall back to an unscoped credential.
     fn session_policy(
+        partition: &str,
         location: &str,
         write_access: bool,
     ) -> Result<String, StorageCredentialVendingError> {
@@ -178,9 +177,9 @@ impl AwsStsCredentialProvider {
         let key_prefix = escape_iam(key_prefix);
 
         let object_arn = if key_prefix.is_empty() {
-            format!("arn:aws:s3:::{bucket}/*")
+            format!("arn:{partition}:s3:::{bucket}/*")
         } else {
-            format!("arn:aws:s3:::{bucket}/{key_prefix}/*")
+            format!("arn:{partition}:s3:::{bucket}/{key_prefix}/*")
         };
         let list_prefix = if key_prefix.is_empty() {
             "*".to_string()
@@ -212,7 +211,7 @@ impl AwsStsCredentialProvider {
                     "Sid": "ListTablePrefix",
                     "Effect": "Allow",
                     "Action": "s3:ListBucket",
-                    "Resource": format!("arn:aws:s3:::{bucket}"),
+                    "Resource": format!("arn:{partition}:s3:::{bucket}"),
                     "Condition": { "StringLike": { "s3:prefix": [list_prefix] } }
                 }
             ]
@@ -281,7 +280,11 @@ impl StorageCredentialProvider for AwsStsCredentialProvider {
         // Scope the credential to this table and this access level. The
         // effective permission is the intersection of the role and this policy,
         // so the result can only ever be narrower than what Rustberg holds.
-        let policy = Self::session_policy(&request.table_location, request.write_access)?;
+        let policy = Self::session_policy(
+            self.config.partition(),
+            &request.table_location,
+            request.write_access,
+        )?;
 
         let mut assume_role = self
             .sts_client
@@ -313,15 +316,16 @@ impl StorageCredentialProvider for AwsStsCredentialProvider {
         let access_key_id = credentials.access_key_id;
         let secret_access_key = credentials.secret_access_key;
         let session_token = credentials.session_token;
+        let expires_at = credentials.expiration.to_millis().ok();
 
         // Build the storage credential
-        let prefix = Self::get_table_prefix(&request.table_location);
         let credential = StorageCredential::s3(
-            prefix,
+            request.prefix(),
             access_key_id,
             secret_access_key,
             Some(session_token),
-        );
+        )
+        .expiring("s3.session-token-expires-at-ms", expires_at);
 
         Ok(vec![credential])
     }
@@ -348,18 +352,6 @@ mod tests {
         assert_eq!(config.external_id, Some("ext-123".to_string()));
         assert_eq!(config.duration_seconds, 1800);
         assert_eq!(config.allowed_prefixes.len(), 2);
-    }
-
-    #[test]
-    fn test_table_prefix() {
-        assert_eq!(
-            AwsStsCredentialProvider::get_table_prefix("s3://bucket/warehouse/ns/table"),
-            "s3://bucket/warehouse/ns/table/"
-        );
-        assert_eq!(
-            AwsStsCredentialProvider::get_table_prefix("s3://bucket/warehouse/ns/table/"),
-            "s3://bucket/warehouse/ns/table/"
-        );
     }
 
     /// A bucket prefix that merely *spells* like an allowed one is a different
@@ -404,7 +396,8 @@ mod tests {
     // ── Session policy scoping ──────────────────────────────────────────
 
     fn policy(location: &str, write: bool) -> serde_json::Value {
-        let raw = AwsStsCredentialProvider::session_policy(location, write).expect("scopable");
+        let raw =
+            AwsStsCredentialProvider::session_policy("aws", location, write).expect("scopable");
         serde_json::from_str(&raw).expect("valid JSON")
     }
 
@@ -519,14 +512,34 @@ mod tests {
     /// to an unscoped credential.
     #[test]
     fn unscopable_location_is_refused() {
-        assert!(AwsStsCredentialProvider::session_policy("gs://bucket/x", false).is_err());
+        assert!(AwsStsCredentialProvider::session_policy("aws", "gs://bucket/x", false).is_err());
+    }
+
+    /// Buckets in China and GovCloud have ARNs of their own partition; a policy
+    /// naming `arn:aws:` there grants nothing.
+    #[test]
+    fn the_policy_names_buckets_in_the_roles_partition() {
+        for (role, resource) in [
+            ("arn:aws:iam::123:role/T", "arn:aws:s3:::b/t/*"),
+            ("arn:aws-cn:iam::123:role/T", "arn:aws-cn:s3:::b/t/*"),
+            (
+                "arn:aws-us-gov:iam::123:role/T",
+                "arn:aws-us-gov:s3:::b/t/*",
+            ),
+        ] {
+            let config = AwsStsConfig::new("r", role);
+            let raw =
+                AwsStsCredentialProvider::session_policy(config.partition(), "s3://b/t", true)
+                    .expect("scopable");
+            assert!(raw.contains(&format!("\"{resource}\"")), "{raw}");
+        }
     }
 
     /// STS caps an inline session policy at 2048 characters.
     #[test]
     fn policy_fits_the_sts_limit() {
         let deep = format!("s3://bucket/{}", vec!["level"; 20].join("/"));
-        let raw = AwsStsCredentialProvider::session_policy(&deep, true).expect("scopable");
+        let raw = AwsStsCredentialProvider::session_policy("aws", &deep, true).expect("scopable");
         assert!(raw.len() <= 2048, "policy was {} characters", raw.len());
     }
 

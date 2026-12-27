@@ -1,6 +1,5 @@
 <script lang="ts">
   // ⌘K: every place, object and action by name, like Spotlight for the window — the one search location.
-  import { tick } from "svelte";
   import Symbol from "./Symbol.svelte";
 
   export type Command = { id: string; title: string; hint?: string; terms?: string; icon: string; run: () => void };
@@ -28,8 +27,12 @@
   });
   const active = $derived(shown[index]);
 
+  let dialog: HTMLDialogElement | undefined = $state();
+  const previous = document.activeElement as HTMLElement | null;
   $effect(() => {
-    void tick().then(() => input?.focus());
+    dialog?.showModal();
+    input?.focus();
+    return () => previous?.focus?.();
   });
 
   function run(c: Command) {
@@ -48,14 +51,21 @@
       e.preventDefault();
       const c = shown[index];
       if (c) run(c);
-    } else if (e.key === "Escape") {
-      onclose();
     }
   }
 </script>
 
-<div class="scrim" role="presentation" onclick={onclose}></div>
-<div class="palette glass" role="dialog" aria-modal="true" aria-label="Go to">
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<dialog
+  class="glass"
+  aria-label="Go to"
+  bind:this={dialog}
+  oncancel={(e) => {
+    e.preventDefault();
+    onclose();
+  }}
+  onmousedown={(e) => e.target === dialog && onclose()}
+>
   <div class="field">
     <Symbol name="search" size={16} />
     <input
@@ -82,26 +92,22 @@
     {/each}
   </ul>
   {#if !shown.length}<p class="none" role="status">No matches</p>{/if}
-</div>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 70;
-    background: rgba(0, 0, 0, 0.08);
-  }
-  .palette {
-    position: fixed;
-    z-index: 71;
-    left: 50%;
-    top: 16%;
-    transform: translateX(-50%);
+  dialog {
+    margin: 16vh auto 0;
+    padding: 0;
     width: min(580px, calc(100vw - 32px));
+    max-width: none;
+    color: var(--text);
     border-radius: var(--r-xl);
     border: 0.5px solid var(--separator);
     box-shadow: var(--shadow-sheet);
     overflow: hidden;
+  }
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.08);
   }
   .field {
     display: flex;

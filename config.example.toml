@@ -7,6 +7,9 @@
 host = "0.0.0.0"
 port = 8000
 
+# The operator's tenant: only its callers may administer policy. Default "default".
+# tenant_id = "acme"
+
 # Proxies whose X-Forwarded-For is believed. Empty: the TCP peer is the caller.
 # This one address feeds rate limiting, `context.source_ip` and the audit record.
 # trusted_proxies = ["10.0.0.0/8"]
@@ -21,6 +24,9 @@ enabled = true
 
 # ── Authentication ───────────────────────────────────────────────────────────
 [server.auth]
+# Cedar policy file. Replaces the built-in defaults; they are not merged.
+# policy_file = "/etc/rustberg/policies/catalog.cedar"
+
 # A key is the principal Rustberg::ApiKey::"<name>". The secret comes from the
 # environment; unset or empty is a startup failure. Two entries with one name are
 # one principal with two secrets — that is how a key is rotated.
@@ -40,9 +46,6 @@ enabled = true
 # roles_claim  = "realm_access.roles"
 # purpose_claim = "purpose"               # string or array; the default
 # oauth2_server_uri = "https://auth.example.com/oauth/token"     # advertised in /v1/config
-
-# Cedar policy file. Replaces the built-in defaults; they are not merged.
-# policy_file = "/etc/rustberg/policies/catalog.cedar"
 
 # Only for a browser app calling the catalog directly; engines need none.
 # "*" is refused in production mode.
@@ -66,7 +69,7 @@ insecure_http = true   # something in front terminates TLS
 catalog_url = "file:///var/lib/rustberg/data"
 
 # Where table data and metadata live: file://, s3://, gs:// or abfss://.
-# warehouse_location = "s3://my-bucket/warehouse"
+warehouse_location = "file:///var/lib/rustberg/warehouse"
 
 # How far a client-supplied table location may point: "table" (default,
 # <warehouse>/<namespace>/<name>) or "warehouse" (anywhere in it — then a
@@ -156,8 +159,8 @@ provider = "none"         # none | aws | gcs | azure
 # [credentials.signing]
 # enabled   = true
 # region    = "us-east-1"     # when a client sends none
-# url_style = "auto"          # auto | path | virtual-host; a wrong guess is refused
-# endpoint_host = "http://s3:9000"   # http:// for an endpoint without TLS
+# endpoint  = "http://s3:9000"   # what clients call the store; default: `s3.endpoint` above
+# path_style = true           # bucket in the path; default: true when an endpoint is named
 # presign_ttl_seconds = 900   # pre-signed URLs in restricted scan plans; keep it short
 
 # ── Federation ───────────────────────────────────────────────────────────────

@@ -115,6 +115,11 @@ render "GCS credentials" "${postgres[@]}" --set rustberg.warehouse.location=gs:/
 has 'value: /gcp/key.json'
 has 'secretName: gcp'
 
+render "a disruption budget by maxUnavailable" "${postgres[@]}" "${warehouse[@]}" \
+    --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable=1
+has 'maxUnavailable: 1'
+hasnt 'minAvailable'
+
 render "a network policy with a peer" "${postgres[@]}" "${warehouse[@]}" \
     --set networkPolicy.enabled=true --set 'networkPolicy.egress.to[0].ipBlock.cidr=10.0.0.0/8'
 has $'- to:\n- ipBlock:\ncidr: 10.0.0.0/8'
@@ -141,6 +146,10 @@ refuses "replicas that each mint a key" "mints its own admin key" \
     "${postgres[@]}" "${warehouse[@]}" --set replicaCount=2
 refuses "autoscaling without credentials" "mints its own admin key" \
     "${postgres[@]}" "${warehouse[@]}" --set autoscaling.enabled=true
+refuses "an ingress nobody is told to trust" "trusted_proxies" \
+    "${postgres[@]}" "${warehouse[@]}" --set ingress.enabled=true
+refuses "a grace period the drain outlasts" "terminationGracePeriodSeconds" \
+    "${postgres[@]}" "${warehouse[@]}" --set shutdown.drainDelaySeconds=60
 refuses "TLS without a certificate" "certSecretName" \
     "${postgres[@]}" "${warehouse[@]}" --set rustberg.server.tls.enabled=true
 refuses "a policy the config does not name" "policy_file" \

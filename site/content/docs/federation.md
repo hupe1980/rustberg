@@ -134,6 +134,8 @@ namespace supports.
 - A `rest` mount's capabilities are negotiated from the remote's own
   `/v1/config`. A remote that sends no `endpoints` list is taken to have no
   views, which is the default the REST specification sets.
+- A nested namespace is sent to the remote with the separator it asks for
+  (`namespace-separator` in its `/v1/config`), or the specification's default.
 - A `rest` mount cannot [plan scans](@/docs/api.md#scan-planning): its manifests
   live in storage this server does not manage. One such mount removes `/plan`
   from the advertised list.
@@ -184,8 +186,8 @@ Mount failures are bounded and reported as failures:
   server's request timeout; a hung remote surfaces as an error naming the mount.
 - **An error is never reported as an absence.** Only a remote `404` for a named
   namespace, table or view means "not there"; a `404` for the root listing means a
-  wrong URL or prefix, and is an error. Connection failures, `5xx` and rejected mount credentials propagate as
-  errors.
+  wrong URL or prefix, and is an error. Connection failures, `5xx` and rejected
+  mount credentials propagate as errors.
 - **`/ready` stays ready.** An unreachable mount is named in the health response
   but does not make the server unready.
 

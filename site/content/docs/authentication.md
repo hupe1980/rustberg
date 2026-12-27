@@ -4,7 +4,7 @@ description = "Set up OIDC/JWT or API keys for the Iceberg REST catalog: discove
 weight = 3
 
 [extra]
-seo_title = "Authentication: OIDC, JWT and API keys for an Iceberg catalog"
+seo_title = "Iceberg catalog authentication: OIDC, JWT, API keys"
 +++
 ## Rustberg does not issue tokens
 
@@ -26,7 +26,6 @@ with an explanation, not a bare `401`.
 When `[server.auth.jwt].oauth2_server_uri` is set, `/v1/config` advertises it as
 `oauth2-server-uri`, so a client given only the catalog URI can find where to
 authenticate.
-
 
 ## Overview
 
@@ -263,7 +262,7 @@ the principal itself.
 **A role that cannot be a Cedar group id is dropped**; the principal keeps the
 rest. Group ids match byte for byte, so a role with a zero-width space would be
 indistinguishable from `analysts` to a reviewer. Roles follow the [name](@/docs/security.md#and-from-the-identity-side) rendering rule:
-Unicode general category `C` refused, NFC, no surrounding whitespace, length
+invisible characters refused, NFC, no surrounding whitespace, length
 bound. The warning names the offending code point, not the role.
 
 A role in `[[server.auth.api_keys]]` that breaks the rule is a **startup
@@ -273,7 +272,12 @@ failure** instead.
 
 An unknown `kid` triggers an immediate JWKS refetch, so provider key rotation is
 followed within seconds. Such refetches are limited to one every 30 seconds, so
-invented key ids cannot flood your identity provider.
+invented key ids cannot flood your identity provider, and concurrent requests share
+one.
+
+**When the identity provider is down**, tokens signed with a key that is already
+cached keep working. One that needs a fetch is answered `503`, not `401`: the
+credential was not judged, so clients should retry instead of asking for another.
 
 A JWKS refresh purges every cached decoding key, so a withdrawn signing key stops
 being honoured within one cache cycle (`jwks_cache_ttl_seconds`, default one
@@ -306,7 +310,7 @@ entity id (`Table::"acme␟analytics␟web␟events"`): a tenant `acme␟analyti
 could otherwise build, for its namespace `web`, the id of a table in tenant
 `acme`.
 
-Refused: the unit separator and the rest of Unicode general category `C`,
+Refused: the unit separator and every other control or invisible character,
 non-NFC spellings, `/` and `\`, `.` and `..`, surrounding whitespace, and
 anything past 255 characters. Other Unicode is fine — `分析` is a legitimate
 tenant.
@@ -314,7 +318,7 @@ tenant.
 **The subject** becomes `User::"…"` and is never joined into a path, so `/` is
 allowed: `auth0|5f3c`, `alice@example.com` and `https://accounts.example/u/17`
 are accepted. Because it is written into every audit record and log line, only
-what changes its rendering is refused (a newline, `U+202E`): category `C`, NFC
+what changes its rendering is refused (a newline, `U+202E`): invisible characters, NFC
 and the length bound.
 
 The tenant rule also applies to `[[server.auth.api_keys]]`, as a **startup
@@ -376,18 +380,10 @@ an API key. Keys carry the `rb_` prefix, so the two never collide.
 
 ## Rate Limiting
 
-Token-bucket rate limiting:
-
-```toml
-[rate_limit]
-enabled = true
-requests_per_second = 100
-burst_size = 200
-```
-
-The limit is per client address and applied before authentication, so an
-unauthenticated flood is cheap to shed. A tenant gets ten times that, across all
-its addresses, once it has authenticated.
+Requests are limited per client address, before authentication, so an
+unauthenticated flood is cheap to shed; a tenant gets ten times that across all its
+addresses. Repeated rejected credentials lock an address out. Settings:
+[rate limiting](@/docs/configuration.md#rate-limiting).
 
 ---
 
@@ -402,20 +398,8 @@ and the audit record address. Configure it once, in `[server]`:
 trusted_proxies = ["10.0.0.0/8"]
 ```
 
-**Empty, the default, ignores forwarding headers**: the client is the TCP peer.
-
-With ranges configured, Rustberg takes `X-Forwarded-For` left to right, appends
-the TCP peer, and walks the chain **from the right**, skipping hops inside a
-trusted range. The first address that is not a trusted proxy is the client.
-
-The leftmost entry is never trusted: a client sending
-`X-Forwarded-For: 10.0.0.1` arrives as `10.0.0.1, <real client>`, and could
-otherwise pick its own `context.source_ip` and rate-limit bucket.
-
-`X-Real-IP` is honoured only when the peer is itself a trusted proxy and no
-forwarding chain was sent.
-
-A range that does not parse is a **startup failure**.
+Empty, the default, ignores forwarding headers. How the chain is read:
+[configuration](@/docs/configuration.md#trusted-proxies).
 
 ---
 

@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  /** An unsaved policy set: its text, who wrote it, and the revision it was written against. */
+  export type Draft = { by: string; base: number; source: string };
+</script>
+
 <script lang="ts">
   // The policy set as a document: Edit → Review (diff + note) → Save; a refusal keeps the draft.
   // Restore asks nothing — it is itself a revision, so Undo is the safety net.
@@ -9,7 +14,11 @@
   import { ApiError, call, get, type PolicyRevision, type RevisionSummary } from "../lib/api";
   import { ago, when } from "../lib/format";
 
-  let { versionsRequested = 0, me = "" }: { versionsRequested?: number; me?: string } = $props();
+  let {
+    versionsRequested = 0,
+    me = "",
+    draft = $bindable(null),
+  }: { versionsRequested?: number; me?: string; draft?: Draft | null } = $props();
 
   const by = (author: string) => (author === me ? "you" : /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(author) ? `${author.slice(0, 8)}…` : author);
 
@@ -18,8 +27,6 @@
   let loadError = $state("");
   let readOnly = $state(false);
 
-  let editing = $state(false);
-  let draft = $state("");
   let reviewing = $state(false);
   let note = $state("");
   let saving = $state(false);
@@ -51,23 +58,23 @@
   });
 
   function startEdit() {
-    draft = current?.source ?? "";
-    editing = true;
+    if (current) draft = { by: me, base: current.sequence, source: current.source };
   }
 
   async function save() {
+    if (!draft) return;
     saving = true;
     saveError = "";
     try {
-      const previous = current!.sequence;
+      const previous = draft.base;
       current = (await call<PolicyRevision>("PUT", "/management/v1/policies", {
-        source: draft,
+        source: draft.source,
         note: note || undefined,
         // The revision this draft was written against: a change somebody else made since is not undone unseen.
         expected_sequence: previous,
       })).data;
       reviewing = false;
-      editing = false;
+      draft = null;
       note = "";
       toast = { text: `Installed as revision ${current.sequence}.`, undoTo: previous };
     } catch (e) {
@@ -76,6 +83,7 @@
       if (err.status === 409) {
         // The draft stays; the review now compares it with what is in force.
         await load();
+        if (draft) draft.base = current!.sequence;
         saveError = `Revision ${current!.sequence} was installed while you were editing. The changes shown are now against it: check them, then save again.`;
       } else {
         saveError = err.status === 403 ? "You may read this policy set but not change it." : err.message;
@@ -107,6 +115,7 @@
       current = (
         await call<PolicyRevision>("POST", "/management/v1/policies/rollback", {
           sequence,
+          expected_sequence: previous,
           note: undo ? `Undo: back to revision ${sequence}` : undefined,
         })
       ).data;
@@ -131,7 +140,7 @@
   });
 
   function key(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key === "s" && editing) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "s" && draft) {
       e.preventDefault();
       reviewing = true;
     }
@@ -157,9 +166,9 @@
     </div>
     {#if phase === "ready"}
       <div class="actions">
-        {#if editing}
-          <button class="btn" onclick={() => (editing = false)}>Cancel</button>
-          <button class="btn primary" disabled={draft === current?.source} onclick={() => (reviewing = true)}>Review…</button>
+        {#if draft}
+          <button class="btn" onclick={() => (draft = null)}>{draft.source === current?.source ? "Cancel" : "Discard draft"}</button>
+          <button class="btn primary" disabled={draft.source === current?.source} onclick={() => (reviewing = true)}>Review…</button>
         {:else}
           <button class="btn" onclick={openVersions}><Symbol name="versions" size={14} />Versions</button>
           {#if !readOnly}<button class="btn primary" onclick={startEdit}><Symbol name="pencil" size={14} />Edit</button>{/if}
@@ -183,8 +192,8 @@
   {:else if phase === "error"}
     <div class="card empty"><Symbol name="warning" size={24} /><p>{loadError}</p></div>
   {:else if current}
-    {#if editing}
-      <textarea class="editor" bind:value={draft} spellcheck="false" aria-label="Policy text"></textarea>
+    {#if draft}
+      <textarea class="editor" bind:value={draft.source} spellcheck="false" aria-label="Policy text"></textarea>
       <p class="muted hint">⌘S to review. Nothing changes until you save, and the server checks the text and refuses a change that would lock you out.</p>
     {:else}
       <CodeView text={current.source} label="Policy text in force" />
@@ -192,10 +201,10 @@
   {/if}
 </section>
 
-{#if reviewing && current}
+{#if reviewing && current && draft}
   <Sheet title="Review changes" wide onclose={() => (reviewing = false)}>
-    <Consequences source={draft} label="What saving would change, for whom" />
-    <Diff before={current.source} after={draft} label="Changes to the policy set" />
+    <Consequences source={draft.source} label="What saving would change, for whom" />
+    <Diff before={current.source} after={draft.source} label="Changes to the policy set" />
     <label class="note">
       <span>Note</span>
       <input type="text" bind:value={note} placeholder="Why — it is kept with the revision" />

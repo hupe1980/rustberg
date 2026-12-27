@@ -17,6 +17,9 @@
 
 #![cfg(feature = "catalog-postgres")]
 
+#[path = "common/ctas.rs"]
+mod ctas;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use rustberg::App;
@@ -439,6 +442,7 @@ async fn a_table_staged_on_one_replica_commits_on_the_other() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "staging on replica A: {body}");
+    let staged = parse(&body);
 
     // Invisible on both.
     for (label, replica) in [("A", &a), ("B", &b)] {
@@ -463,10 +467,10 @@ async fn a_table_staged_on_one_replica_commits_on_the_other() {
         Method::POST,
         "/v1/namespaces/ctas/tables/summary",
         &admin,
-        Some(json!({
-            "requirements": [{ "type": "assert-create" }],
-            "updates": [{ "action": "set-properties", "updates": { "by": "replica-b" } }]
-        })),
+        Some(ctas::creating(
+            &staged,
+            vec![json!({ "action": "set-properties", "updates": { "by": "replica-b" } })],
+        )),
     )
     .await;
     assert_eq!(

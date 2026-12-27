@@ -1,43 +1,24 @@
-//! Storage Credential Vending (ICE-002)
+//! Storage access for engines: credential vending and request signing.
 //!
-//! This module implements storage credential vending as per the Iceberg REST Catalog
-//! specification. When clients load a table, the catalog can provide temporary
-//! credentials for accessing the table's data files in cloud storage (S3, GCS, Azure).
+//! # Vending
 //!
-//! # Architecture
+//! A [`StorageCredentialProvider`] exchanges the server's identity for a credential
+//! that is short-lived, scoped to one table's prefix and no wider than the caller's
+//! policy: STS `AssumeRole` with a session policy (AWS), a Credential Access Boundary
+//! (GCS), or a user-delegation SAS (Azure).
 //!
-//! The credential vending system uses a provider pattern:
-//! - `StorageCredentialProvider` - trait defining credential vending interface
-//! - `AwsStsCredentialProvider` - AWS STS AssumeRole implementation
-//! - `GcsCredentialProvider` - Google Cloud Storage OAuth2 implementation
-//! - `NoopCredentialProvider` - Default provider that returns no credentials
+//! Passing a configured secret through is *not* vending. An `adls.account-key` would
+//! give the whole storage account to whoever may read one table, so no code path here
+//! can emit one.
 //!
-//! # What "vending" requires
+//! # Signing
 //!
-//! A provider must perform a real **token exchange** and hand back a credential
-//! that is short-lived, scoped to the requested table's prefix, and no broader
-//! than the caller's own policy allows. AWS does this with STS `AssumeRole`;
-//! GCS with an OAuth2 access token.
+//! With a [`RequestSigner`] the engine holds nothing. Every object request is
+//! authorized against the policy in force and signed on its own, so a revocation takes
+//! effect on the next read, at one round trip per object.
 //!
-//! Passing a statically configured secret through to the client is *not*
-//! vending, and is worse than declining to vend: an `adls.account-key` grants
-//! full control of the entire storage account to any caller permitted to read
-//! one table.
-//!
-//! # Two delegation forms, not one
-//!
-//! Vending is the cheap form: one credential, scoped to a table prefix, valid
-//! for an hour, and Rustberg is out of the loop for its whole lifetime.
-//! [`RequestSigner`] is the strong form: the engine holds nothing, every object
-//! request is authorized against the live policy set and signed individually,
-//! and a revocation takes effect on the next read. A client chooses between
-//! them with `X-Iceberg-Access-Delegation`; a deployment chooses which it
-//! offers.
-//!
-//! Azure therefore uses **user-delegation SAS** issued through Microsoft Entra —
-//! short-lived, path-scoped, and bounded by the service principal's own RBAC —
-//! never a shared account secret. Rustberg has no code path that can emit an
-//! account key.
+//! A deployment chooses what it offers; a client chooses with
+//! `X-Iceberg-Access-Delegation`.
 
 #[cfg(feature = "aws-credentials")]
 pub mod aws;

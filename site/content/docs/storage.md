@@ -4,7 +4,7 @@ description = "Where Rustberg keeps the Iceberg catalog (an embedded redb file o
 weight = 7
 
 [extra]
-seo_title = "Iceberg catalog backends: embedded redb or Postgres, and your warehouse"
+seo_title = "Iceberg catalog backends: embedded redb or Postgres"
 +++
 Rustberg stores two different things in two places. Confusing them is the most
 common misconfiguration.
@@ -61,13 +61,13 @@ commits compare-and-swap the metadata pointer, so lost updates are impossible.
 **redb** for embedding as a library, single-node installs, and the "one binary,
 no dependencies" case. It is faster (a local B-tree read, no network round trip)
 and single-writer: redb locks the file exclusively, so a second process fails to
-start with *Database already open* instead of corrupting anything.
+start (*the catalog … is in use*) instead of corrupting anything.
 
 Both store the same data behind the same REST API. Switching means recreating
 namespaces and re-registering tables; the warehouse is untouched.
 
-If `catalog_url` is unset, Rustberg logs a warning and uses a temporary directory
-discarded on shutdown — for embedding and tests only, never a server.
+Unset, the server refuses to start. Under `--dev`, and in a program that embeds the
+crate, the catalog is then temporary and discarded on shutdown.
 
 ### Postgres
 
@@ -86,7 +86,7 @@ export RUSTBERG_CATALOG_URL="postgres://rustberg:secret@postgres.internal/rustbe
 Rustberg creates its tables on first start with `IF NOT EXISTS`, so every replica
 runs the same startup path; there is no migration step or init job:
 `rustberg_namespaces`, `rustberg_object_names`, `rustberg_tables`,
-`rustberg_views`, `rustberg_staged_tables`, `rustberg_policy_revisions`,
+`rustberg_views`, `rustberg_locations`, `rustberg_policy_revisions`,
 `rustberg_idempotency`, `rustberg_schema_version`.
 
 `rustberg_object_names` is the shared primary key that makes a name unique across
@@ -98,8 +98,8 @@ created with. Rustberg **refuses to start** against a different schema, naming
 both versions and the build that wrote it — `IF NOT EXISTS` would otherwise hide
 a schema mismatch as missing tables or columns.
 
-Rustberg is pre-release and ships no migrations. Point `catalog_url` at a fresh
-database, or drop the `rustberg_*` relations and start again.
+There are no migrations between schemas. Point `catalog_url` at a fresh database, or
+drop the `rustberg_*` relations and start again.
 
 No special database configuration is needed: the default isolation level
 suffices, since correctness rests on conditional `UPDATE`s.
@@ -118,8 +118,11 @@ Backup is a file copy of a stopped server (see [below](#backup-and-restore));
 there is no cluster to operate.
 
 The file carries the same schema stamp as Postgres, and Rustberg refuses to open
-one written with a different schema. Point `catalog_url` at a new file, or move
-this one aside.
+one written with a different schema. Point `catalog_url` at a new directory, or
+move this file aside.
+
+A new catalog is built as `.catalog.redb-*.unfinished` and renamed once it is complete,
+so a first start can be killed at any moment. The next start removes the remains.
 
 ### Permissions
 
@@ -265,7 +268,7 @@ services:
     image: ghcr.io/hupe1980/rustberg:latest
     ports: ["8000:8000"]
     environment:
-      RUSTBERG_CONFIG: /etc/rustberg/config.toml
+      RUSTBERG_INSECURE_HTTP: "true"   # nothing here has a certificate
       S3_ACCESS_KEY: rustberg-local
       S3_SECRET_KEY: rustberg-local-secret
     volumes:
@@ -281,18 +284,17 @@ The volume is required: without it the catalog file lives in the container's
 writable layer and disappears with the container. Create the bucket once (`aws
 --endpoint-url http://localhost:9000 s3 mb s3://warehouse`).
 
-**Remote signing and restricted plans against a local S3** need two more things:
-the signer's own credentials — it uses the AWS SDK's default chain
-(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), not `[storage.properties]` — and
-the endpoint's scheme, so the pre-signed URLs a restricted caller downloads are
-reachable:
+**Remote signing and restricted plans** need one more section. The endpoint, the
+region and the access key come from `[storage.properties]`:
 
 ```toml
 [credentials.signing]
-enabled       = true
-url_style     = "path"
-endpoint_host = "http://s3:9000"
+enabled = true
 ```
+
+If clients reach the store under another name than this server does — a published
+port, a public domain — add it as `endpoint = "http://localhost:9000"`, because the
+name is part of what is signed.
 
 The [five-minute proof](@/docs/getting-started.md) is this setup with two people
 and one restricted table.
@@ -366,10 +368,10 @@ points**, or the catalog points at missing metadata files:
 `warehouse_location`. A rejected `postgres://` URL means the binary lacks the
 `catalog-postgres` feature.
 
-**Catalog empty after restart** — `catalog_url` is unset (check the startup
-warning) or the path is not on a persistent volume.
+**Catalog empty after restart** — the server runs with `--dev` and no
+`catalog_url`, or the path is not on a persistent volume.
 
-**"Database already open. Cannot acquire lock."** — another Rustberg process
+**"The catalog … is in use"** — another Rustberg process
 holds the redb file. Check for a previous pod still terminating, or switch to
 Postgres.
 

@@ -104,6 +104,7 @@ pub struct Inbox {
 pub async fn ask(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    RequestFacts(request): RequestFacts,
     TablePath(table): TablePath,
     Json(ask): Json<AccessRequest>,
 ) -> Result<(StatusCode, AxumJson<Asked>)> {
@@ -125,8 +126,8 @@ pub async fn ask(
 
     let grant = Grant::request(&principal, &ask.purpose, ask.days, reason);
     let id = grant.id.clone();
-    let path = table_path(&table);
     let owner = guard::resolve_owner(&state, table.namespace()).await?;
+    let path = table_path(owner.as_deref().unwrap_or(principal.tenant_id()), &table);
     let stored = match owner {
         Some(owner) if owner == principal.tenant_id() => {
             let purpose = grant.purpose.clone();
@@ -181,16 +182,25 @@ pub async fn ask(
                 {
                     false
                 }
+                // A catalog this one fronts keeps no grants. Saying so would
+                // say the namespace is there; its operator is told instead.
+                Err(e) if e.kind() == ErrorKind::FeatureUnsupported => {
+                    tracing::warn!(
+                        table = %path,
+                        "An access request was not kept: the catalog holding the table stores no grants"
+                    );
+                    false
+                }
                 Err(e) => return Err(e.into()),
             }
         }
         _ => false,
     };
 
-    let event = AuditEvent::grant("request", &path, stored.then_some(id.as_str()))
-        .with_principal(&principal)
-        .with_tenant_id(principal.tenant_id());
-    state.auditor.record_lossy(&event);
+    let kept = stored.then_some(id.as_str());
+    state
+        .auditor
+        .record_lossy(&event("request", &path, kept, &principal, &request));
 
     Ok((
         StatusCode::ACCEPTED,
@@ -290,6 +300,14 @@ impl Verb {
         }
     }
 
+    const fn past(self) -> &'static str {
+        match self {
+            Self::Approve => "approved",
+            Self::Deny => "denied",
+            Self::Revoke => "revoked",
+        }
+    }
+
     /// The state a grant must be in for this verb, and the state it leaves.
     const fn transition(self) -> (GrantState, GrantState) {
         match self {
@@ -308,7 +326,7 @@ impl Verb {
 /// - `403` for approving one's own request.
 /// - `409` when the grant is no longer in the state the verb needs.
 /// - `400` for a longer term than was asked or allowed, or an overlong note.
-/// - `503` when access changed and the change could not be recorded.
+/// - `503` when an approval or revocation cannot be recorded; nothing changes.
 async fn decide(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -320,7 +338,7 @@ async fn decide(
 ) -> Result<AxumJson<Grant>> {
     let Json(decision) = body;
     let id = params.get("grant").cloned().unwrap_or_default();
-    guard::authorize(
+    let authorized = guard::authorize(
         &state,
         &principal,
         &request,
@@ -361,6 +379,34 @@ async fn decide(
     let note = note(decision.note)?;
 
     let (from, to) = verb.transition();
+    let not_open = move |state: GrantState| {
+        let state = format!("{state:?}").to_lowercase();
+        format!("The grant is {state}, so it cannot be {}.", verb.past())
+    };
+    if current.state != from || (verb == Verb::Revoke && !current.is_active(Utc::now())) {
+        return Err(AppError::CommitConflict(not_open(current.state)));
+    }
+
+    let event = event(
+        verb.name(),
+        &authorized.resource_path(),
+        Some(&id),
+        &principal,
+        &request,
+    );
+    if verb == Verb::Deny {
+        state.auditor.record_lossy(&event);
+    } else {
+        // Access changes, so an unrecorded one must not happen: the record
+        // comes first. If the edit then loses to another one, the trail
+        // reports an attempt too many rather than a change too few.
+        state.auditor.record(&event).map_err(|_| {
+            AppError::ServiceUnavailable(
+                "The audit trail is unavailable, so the grant was not changed.".to_string(),
+            )
+        })?;
+    }
+
     let decider = principal.id().to_string();
     let wanted = id.clone();
     let edited = state
@@ -377,12 +423,7 @@ async fn decide(
                 if grant.state != from || (verb == Verb::Revoke && !grant.is_active(now)) {
                     return Err(iceberg::Error::new(
                         ErrorKind::CatalogCommitConflicts,
-                        format!(
-                            "The grant is {:?}, so it cannot be {}d.",
-                            grant.state,
-                            verb.name()
-                        )
-                        .to_lowercase(),
+                        not_open(grant.state),
                     ));
                 }
                 grant.state = to;
@@ -407,22 +448,6 @@ async fn decide(
         .find(|g| g.id == id)
         .ok_or_else(|| AppError::Internal("grant vanished after its edit".to_string()))?;
 
-    let event = AuditEvent::grant(verb.name(), &table_path(&table), Some(&id))
-        .with_principal(&principal)
-        .with_tenant_id(principal.tenant_id())
-        .with_optional_request_id(request.request_id.as_deref());
-    if verb == Verb::Deny {
-        state.auditor.record_lossy(&event);
-    } else {
-        // Access changed: unrecorded, it did not happen. The edit is already
-        // stored, so failing here tells the operator the trail lost it.
-        state.auditor.record(&event).map_err(|_| {
-            AppError::ServiceUnavailable(
-                "The audit trail is unavailable; the grant changed but was not recorded."
-                    .to_string(),
-            )
-        })?;
-    }
     Ok(AxumJson(grant))
 }
 
@@ -498,8 +523,25 @@ async fn owns(
         .await
 }
 
-fn table_path(table: &TableIdent) -> String {
-    format!("{}/{}", table.namespace().join("/"), table.name())
+/// A table as every other audit record spells it.
+fn table_path(owner: &str, table: &TableIdent) -> String {
+    Resource::table(owner, table.namespace().to_vec(), table.name()).path()
+}
+
+/// The record of one step in a grant's life.
+fn event(
+    verb: &str,
+    table: &str,
+    id: Option<&str>,
+    principal: &Principal,
+    request: &RequestContext,
+) -> AuditEvent {
+    AuditEvent::grant(verb, table, id)
+        .with_principal(principal)
+        .with_tenant_id(principal.tenant_id())
+        .with_optional_client_ip(request.source_ip)
+        .with_optional_request_id(request.request_id.as_deref())
+        .with_optional_client_request_id(request.client_request_id.as_deref())
 }
 
 fn note(text: Option<String>) -> Result<Option<String>> {

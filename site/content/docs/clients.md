@@ -4,7 +4,7 @@ description = "Working configuration to connect PyIceberg, Spark, Trino, Flink a
 weight = 12
 
 [extra]
-seo_title = "Connect PyIceberg, Spark, Trino, Flink and DuckDB to an Iceberg REST catalog"
+seo_title = "Connect PyIceberg, Spark, Trino and DuckDB to Rustberg"
 +++
 Every client needs the server's address and a credential. An API key and a JWT
 are passed the same way: as the client's **`token`**.
